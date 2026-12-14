@@ -1,0 +1,22 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+*.egg
+.env
+.venv/
+venv/
+.mypy_cache/
+.ruff_cache/
+.corecoder_history
+.DS_Store
+.pytest_cache/
+.tmp/
+
+# 本地密钥，绝不提交（真实 key 放在仓库外的 Pro_re/secrets/key）
+key
+*.key
+secrets/

@@ -1,0 +1,435 @@
+"""Session persistence - save and resume conversations.
+
+Claude Code maintains session state via QueryEngine (1295 lines).
+CoreCoder distills this to: JSON dump of messages + model config.
+"""
+
+import json
+import logging
+import os
+import re
+import shutil
+import time
+import uuid
+from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import NamedTemporaryFile, mkdtemp
+
+from .context import ContextManager
+
+SESSIONS_DIR = Path.home() / ".corecoder" / "sessions"
+_SAFE_SESSION_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_MAX_SESSION_ID_LEN = 100  # keep filenames comfortably under the OS limit
+_MAX_SESSION_TITLE_LEN = 120
+
+
+def _validate_session_title(title: str) -> str | None:
+    title = title.strip()
+    if not title:
+        return None
+    if len(title) > _MAX_SESSION_TITLE_LEN or not title.isprintable():
+        raise ValueError("Invalid session title: use at most 120 printable characters on one line.")
+    return title
+
+
+def _normalize_session_id(session_id: str | None) -> str:
+    if not session_id:
+        return _new_session_id()
+
+    name = session_id.strip().replace("\\", "/").split("/")[-1]
+    name = _SAFE_SESSION_RE.sub("-", name).strip(".-_")
+    if len(name) > _MAX_SESSION_ID_LEN:
+        name = name[:_MAX_SESSION_ID_LEN].strip(".-_")
+    return name or _new_session_id()
+
+
+def _new_session_id() -> str:
+    return f"session_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
+
+
+def _session_path(session_id: str) -> Path:
+    path = (SESSIONS_DIR / f"{_normalize_session_id(session_id)}.json").resolve()
+    root = SESSIONS_DIR.resolve()
+    if root != path.parent:
+        raise ValueError("Invalid session id")
+    return path
+
+
+def save_session(messages: list[dict], model: str, session_id: str | None = None, *, cwd: str | None = None) -> str:
+    """Save conversation to disk. Returns the session ID."""
+    return _write_session(messages, model, _normalize_session_id(session_id), create_only=False, cwd=cwd)
+
+
+def _write_session(
+    messages: list[dict], model: str, session_id: str, *, create_only: bool, cwd: str | None,
+    pinned_at: str | None = None, preserve_pinned: bool = True,
+    title: str | None = None, preserve_title: bool = True,
+) -> str:
+    SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+    path = SESSIONS_DIR.resolve() / f"{session_id}.json" if create_only else _session_path(session_id)
+    if (preserve_pinned or preserve_title) and not create_only:
+        try:
+            existing = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            existing = {}
+        if isinstance(existing, dict):
+            if preserve_pinned and isinstance(existing.get("pinned_at"), str):
+                pinned_at = existing["pinned_at"]
+            if preserve_title and isinstance(existing.get("title"), str):
+                try:
+                    title = _validate_session_title(existing["title"])
+                except ValueError:
+                    title = None
+    data = {
+        "id": session_id,
+        "model": model,
+        "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "messages": messages,
+    }
+    if cwd:
+        data["cwd"] = cwd
+    if pinned_at:
+        data["pinned_at"] = pinned_at
+    if title:
+        data["title"] = title
+
+    payload = json.dumps(data, ensure_ascii=False, indent=2)
+    staged = None
+    try:
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent,
+            prefix=".session-", suffix=".tmp", delete=False,
+        ) as handle:
+            staged = Path(handle.name)
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if create_only:
+            os.link(staged, path)  # publish the complete file without replacing an existing name
+        else:
+            staged.replace(path)
+            staged = None
+    finally:
+        if staged is not None:
+            try:
+                staged.unlink(missing_ok=True)
+            except OSError:
+                logging.getLogger(__name__).warning("Could not remove temporary session file")
+    return session_id
+
+
+@dataclass(frozen=True)
+class SavedSession:
+    session_id: str
+    model: str
+    saved_at: str
+    messages: list[dict]
+    cwd: str | None = None
+    pinned_at: str | None = None
+    title: str | None = None
+
+    def retained_turn_starts(self) -> list[int]:
+        start = 2 if ContextManager.has_summary_prefix(self.messages) else 0
+        return [i for i in range(start, len(self.messages)) if self.messages[i]["role"] == "user"]
+
+    def retained_dialogue(self) -> Iterator[tuple[str, str]]:
+        start = 2 if ContextManager.has_summary_prefix(self.messages) else 0
+        for i in range(start, len(self.messages)):
+            message = self.messages[i]
+            role = message["role"]
+            content = message.get("content")
+            if role in ("user", "assistant") and isinstance(content, str) and content.strip():
+                yield role, content
+
+    def to_markdown(self) -> str:
+        """Export retained dialogue without including structured tool data."""
+        sections = [f"# Session {self.session_id}"]
+        for role, content in self.retained_dialogue():
+            sections.append(f"## {role.capitalize()}\n\n{content}")
+        if len(sections) == 1:
+            sections.append("No retained dialogue.")
+        return "\n\n".join(sections) + "\n"
+
+
+def fork_session(saved: SavedSession, before_turn: int) -> str:
+    starts = saved.retained_turn_starts()
+    if not 1 <= before_turn <= len(starts):
+        raise ValueError(f"Turn {before_turn} is out of range. Retained turns: {len(starts)}.")
+    prefix = saved.messages[:starts[before_turn - 1]]
+    return _write_session(prefix, saved.model, _new_session_id(), create_only=True, cwd=saved.cwd)
+
+
+def common_message_prefix(left: list[dict], right: list[dict]) -> int:
+    for index, (left_message, right_message) in enumerate(zip(left, right)):
+        if json.dumps(left_message, sort_keys=True) != json.dumps(right_message, sort_keys=True):
+            return index
+    return min(len(left), len(right))
+
+
+_FILE_TOOLS = frozenset({"read_file", "write_file", "edit_file"})
+
+
+@dataclass(frozen=True)
+class FileActivity:
+    """One stored file-tool request target and how many replies were saved."""
+
+    file_path: str
+    tool: str
+    requests: int
+    recorded_replies: int
+
+
+@dataclass(frozen=True)
+class ToolActivity:
+    """One stored tool and how many replies were saved for its requests."""
+
+    tool: str
+    requests: int
+    recorded_replies: int
+
+
+def _tool_call_batches(
+    messages: list[dict],
+) -> Iterator[tuple[list[tuple[str, dict | None, str | None]], set[str]]]:
+    """Yield (calls, reply_ids) for each stored assistant tool-call message.
+
+    calls holds the top-level tool calls whose function name is a non-empty
+    string, as (name, arguments, call_id); arguments is the parsed JSON object
+    or None. reply_ids holds the tool_call_id values from the contiguous
+    role="tool" messages that directly follow the assistant message.
+    """
+    index = 0
+    while index < len(messages):
+        message = messages[index]
+        calls = message.get("tool_calls") if message.get("role") == "assistant" else None
+        if not isinstance(calls, list):
+            index += 1
+            continue
+        parsed = []
+        for call in calls:
+            if not isinstance(call, dict):
+                continue
+            function = call.get("function")
+            if not isinstance(function, dict):
+                continue
+            name = function.get("name")
+            if not isinstance(name, str) or not name:
+                continue
+            raw = function.get("arguments")
+            try:
+                arguments = json.loads(raw) if isinstance(raw, str) else None
+            except ValueError:
+                arguments = None
+            if not isinstance(arguments, dict):
+                arguments = None
+            call_id = call.get("id") if isinstance(call.get("id"), str) else None
+            parsed.append((name, arguments, call_id))
+        reply_ids = set()
+        probe = index + 1
+        while probe < len(messages) and messages[probe].get("role") == "tool":
+            call_id = messages[probe].get("tool_call_id")
+            if isinstance(call_id, str):
+                reply_ids.add(call_id)
+            probe += 1
+        yield parsed, reply_ids
+        index = probe
+
+
+def file_activity(messages: list[dict]) -> list[FileActivity]:
+    """Summarize stored file-tool requests without opening the paths or their replies.
+
+    Only the top-level file_path of read_file, write_file and edit_file is used.
+    A reply counts when a tool message with the same call ID follows the assistant
+    message before another role; a saved reply can be a refusal or an error, so it
+    never proves the file changed. Tool output, other arguments and mangled records
+    are ignored.
+    """
+    counts: dict[tuple[str, str], list[int]] = {}
+    for calls, reply_ids in _tool_call_batches(messages):
+        valid = []
+        for tool, arguments, call_id in calls:
+            if tool not in _FILE_TOOLS or arguments is None:
+                continue
+            path = arguments.get("file_path")
+            if not isinstance(path, str) or not path:
+                continue
+            counts.setdefault((path, tool), [0, 0])[0] += 1
+            valid.append((path, tool, call_id))
+        for path, tool, call_id in valid:
+            if call_id is not None and call_id in reply_ids:
+                counts[(path, tool)][1] += 1
+    return [
+        FileActivity(path, tool, requests, replies)
+        for (path, tool), (requests, replies) in sorted(counts.items())
+    ]
+
+
+def tool_activity(messages: list[dict]) -> list[ToolActivity]:
+    """Summarize stored tool requests by name without reading arguments or replies.
+
+    Counts every assistant tool call whose function name is a non-empty string,
+    including built-in, MCP and agent tools. A reply counts when a tool message
+    with the same call ID follows the assistant message before another role; a
+    saved reply can be a refusal or an error, so it never proves the tool
+    succeeded. Arguments, tool output and mangled records are ignored.
+    """
+    counts: dict[str, list[int]] = {}
+    for calls, reply_ids in _tool_call_batches(messages):
+        for tool, _arguments, call_id in calls:
+            counts.setdefault(tool, [0, 0])[0] += 1
+            if call_id is not None and call_id in reply_ids:
+                counts[tool][1] += 1
+    return [
+        ToolActivity(tool, requests, replies)
+        for tool, (requests, replies) in sorted(counts.items())
+    ]
+
+
+class SessionFormatError(ValueError):
+    """A readable file does not contain a session."""
+
+
+def read_session(session_id: str) -> SavedSession:
+    """Read a session without changing it; raise OSError or ValueError on failure."""
+    path = _session_path(session_id)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise SessionFormatError("Expected a session object")
+
+    model = data.get("model")
+    if not isinstance(model, str) or not model.strip():
+        raise SessionFormatError("Expected a model name")
+
+    messages = data.get("messages")
+    if not isinstance(messages, list) or any(
+        not isinstance(message, dict) or not isinstance(message.get("role"), str) or not message["role"].strip()
+        for message in messages
+    ):
+        raise SessionFormatError("Expected messages with roles")
+
+    saved_at = data.get("saved_at")
+    cwd = data.get("cwd")
+    pinned_at = data.get("pinned_at")
+    raw_title = data.get("title")
+    title = None
+    if isinstance(raw_title, str):
+        try:
+            title = _validate_session_title(raw_title)
+        except ValueError:
+            pass
+    return SavedSession(
+        path.stem, model, saved_at if isinstance(saved_at, str) and saved_at else "?", messages,
+        cwd if isinstance(cwd, str) else None,
+        pinned_at if isinstance(pinned_at, str) and pinned_at else None,
+        title,
+    )
+
+
+def set_session_pinned(session_id: str, pinned: bool) -> SavedSession:
+    saved = read_session(session_id)
+    pinned_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) if pinned else None
+    _write_session(
+        saved.messages, saved.model, saved.session_id, create_only=False, cwd=saved.cwd,
+        pinned_at=pinned_at, preserve_pinned=False,
+    )
+    return read_session(saved.session_id)
+
+
+def set_session_title(session_id: str, title: str) -> SavedSession:
+    title = _validate_session_title(title)
+    saved = read_session(session_id)
+    _write_session(
+        saved.messages, saved.model, saved.session_id, create_only=False, cwd=saved.cwd,
+        pinned_at=saved.pinned_at, preserve_pinned=False, title=title, preserve_title=False,
+    )
+    return read_session(saved.session_id)
+
+
+def load_session(session_id: str) -> tuple[list[dict], str] | None:
+    """Load a saved session. Returns (messages, model) or None."""
+    try:
+        saved = read_session(session_id)
+    except (ValueError, OSError):
+        return None
+    return saved.messages, saved.model
+
+
+def list_sessions(
+    query: str = "", *, cwd: Path | None = None, search_content: bool = False,
+    pinned: bool = False, limit: int | None = 20,
+) -> list[dict]:
+    """List matching sessions, with pinned sessions ahead of recent filenames."""
+    query = query.strip().casefold()
+    if search_content and not query:
+        return []
+    sessions = []
+    for f in sorted(SESSIONS_DIR.glob("*.json"), reverse=True):
+        if f.stem != _normalize_session_id(f.stem):
+            continue
+        try:
+            saved = read_session(f.stem)
+        except (ValueError, OSError):
+            continue
+        if pinned and not saved.pinned_at:
+            continue
+        if cwd is not None and (not saved.cwd or Path(saved.cwd) != cwd):
+            continue
+
+        if search_content:
+            if not any(query in content.casefold() for _, content in saved.retained_dialogue()):
+                continue
+            preview = next((content[:80] for role, content in saved.retained_dialogue() if role == "user"), "")
+        else:
+            preview = ""
+            for message in saved.messages:
+                content = message.get("content")
+                if message["role"] == "user" and isinstance(content, str) and content:
+                    preview = content[:80]
+                    break
+            if query and not any(query in field.casefold() for field in (f.stem, saved.model, preview, saved.title or "")):
+                continue
+        record = {"id": f.stem}
+        if saved.title is not None:
+            record["title"] = saved.title
+        record.update({
+            "model": saved.model,
+            "saved_at": saved.saved_at,
+            "preview": preview,
+        })
+        sessions.append((saved.pinned_at is not None, f.stem, record))
+
+    sessions.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    records = [record for _, _, record in sessions]
+    return records[:limit] if limit is not None and limit > 0 else records
+
+
+def export_all_sessions(destination: Path, *, cwd: Path | None = None) -> list[dict]:
+    """Write every retained dialogue and an index into a new directory atomically."""
+    destination = destination.resolve()
+    if destination.exists() or destination.is_symlink():
+        raise ValueError(f"Export destination already exists: {destination}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(mkdtemp(prefix=f".{destination.name}.tmp-", dir=destination.parent))
+    try:
+        records = []
+        for metadata in list_sessions(cwd=cwd, limit=None):
+            saved = read_session(metadata["id"])
+            filename = f"{saved.session_id}.md"
+            (staging / filename).write_text(saved.to_markdown(), encoding="utf-8")
+            records.append({
+                "id": saved.session_id,
+                "model": saved.model,
+                "saved_at": saved.saved_at,
+                "file": filename,
+                "stored_messages": len(saved.messages),
+                "retained_turns": len(saved.retained_turn_starts()),
+            })
+        (staging / "index.json").write_text(
+            json.dumps(records, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
+        )
+        staging.replace(destination)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return records

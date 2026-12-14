@@ -1,0 +1,432 @@
+<div align="center">
+
+# code-agent
+
+**基于 [CoreCoder](https://github.com/he-yufeng/CoreCoder) 二次开发的终端编程 agent，加入了 Docker 沙箱、检索式代码定位、目标闭环和跨会话记忆。每项改造都有独立开关，方便和原版做对比实验。**
+
+中文 | [English](README.md) | [改造方案](docs/改造方案.md)
+
+[![Tests](https://github.com/sg222-zs/code-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/sg222-zs/code-agent/actions)
+[![Python](https://img.shields.io/badge/python-3.10+-blue)](https://python.org)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![engine](https://img.shields.io/badge/engine-1966_LoC-blue)](article/)
+
+</div>
+
+## 项目来源
+
+本项目基于 [he-yufeng/CoreCoder](https://github.com/he-yufeng/CoreCoder)（MIT 协议）二次开发。CoreCoder 是一个刻意保持最小、可读的编程 agent：一个套着大模型的 while 循环，八个工具，三层上下文压缩，外加子 agent、plan 模式、hooks、MCP 和会话管理。原版把核心写得很清楚，同时有意把更难的生产问题留给使用者。本仓库就是一项一项地把这些问题做出来。
+
+为了让每项改造都能单独衡量，定了三条规矩：
+
+- **每项改造默认关闭。** 全部关闭时，行为和上游 CoreCoder 完全一致，原有测试全部照常通过。
+- **优先用已有扩展点。** 先用新工具、system prompt 注入、hooks 和权限层，尽量不动主循环。
+- **测试不联网。** 每项功能都配有离线测试，用预先写好回复的假模型来驱动。
+
+包名和命令名保持 `corecoder` 不变，以便继续合并上游的更新。
+
+## 改造清单
+
+| | 改造 | 开关 | 状态 |
+|---|---|---|---|
+| A | **Docker 沙箱执行 bash**：每个会话一个常驻容器，工作区按原路径挂载，默认断网，去掉全部 capabilities，非 root 运行，超时在容器内强制执行，Docker 不可用时直接报错、不退回宿主机 | `CORECODER_SANDBOX=docker` | ✅ 已完成 |
+| C | **检索式代码定位**：按 AST 切块，手写 BM25 索引；可选在 system prompt 里注入仓库地图 | `CORECODER_CODE_SEARCH=1`、`CORECODER_REPO_MAP=1` | 计划中 |
+| D | **目标闭环**：模型想停下时，由独立的判断器根据对话里的实际结果，检查用户给出的完成条件 | `--goal "<条件>"`、`/goal` | 计划中 |
+| B | **跨会话记忆**：一条记忆一个文件，每轮按相关性召回，提取时过滤密钥 | `CORECODER_MEMORY=1` | 计划中 |
+| E–H | Skills 按需加载、后台任务、读写分离并发、请求前费用预估 | 各自的开关 | 选做 |
+
+功能全部完成后进入评测阶段：在自建任务集和固定抽样的 SWE-bench 题目上，对比不同开关组合的效果。每项改造的设计、取舍和实现记录都在 [docs/改造方案.md](docs/改造方案.md)。
+
+## 快速上手
+
+```bash
+git clone https://github.com/sg222-zs/code-agent
+cd code-agent
+pip install -e ".[dev]"
+
+export DEEPSEEK_API_KEY=...                   # 也可以用 OPENAI_API_KEY / CORECODER_API_KEY
+export CORECODER_BASE_URL=https://api.deepseek.com
+export CORECODER_MODEL=deepseek-flash
+
+corecoder                                     # 交互式 REPL
+corecoder -p "给 parse_config() 加上错误处理" --yes
+
+# 在 Docker 沙箱里执行 bash（默认断网；需要 pip install 时把网络设为 bridge）
+CORECODER_SANDBOX=docker CORECODER_SANDBOX_NETWORK=bridge corecoder
+```
+
+测试：`python -m pytest tests/ -q`（Docker 不可用时，集成测试会自动跳过）和 `ruff check corecoder tests`。
+
+## 许可与致谢
+
+MIT 协议。原版 CoreCoder 版权归 Yufeng He 所有（© 2026）；本仓库的改动版权归 sg222-zs 所有（© 2026）。两份声明都在 [LICENSE](LICENSE) 里。
+
+---
+
+> **以下是上游 CoreCoder 的原版 README**（作者 Yufeng He），保留作参考。它描述的是原版的设计，文中的“我”指上游作者，安装命令指向的也是上游的包。
+
+## 和谁比
+
+| | CoreCoder | Claude Code | aider | nanoGPT |
+|---|---|---|---|---|
+| 代码量 | 引擎约 1966 行 / 整包 4583 行 | 几十万行（闭源） | 数万行 Python | 约 600 行（两个文件） |
+| 读完要多久 | 一个下午 | 读不了（闭源） | 得啃几天 | 一个下午 |
+| 能不能下断点改了再跑 | 能，每一行 | 不能 | 能，但量大 | 能 |
+| 定位 | 读懂并 fork 出你自己的 agent | 生产级编程助手 | 终端结对编程 | 教学用最小 GPT |
+
+nanoGPT 那一列是拿来对照的：它最小、可读，但教的是训一个 GPT。CoreCoder 想干的是同一件事，只是把对象换成一个能真正改代码的 agent。和 Claude Code、aider 摆在一起，不是要跟它们抢用户，CoreCoder 是借它们来学、来起步的那块地基，根本不在一个赛道。
+
+## 这是什么
+
+我一直觉得 coding agent 被讲得太玄了。把 Claude Code、Cursor 这类工具扒到底，核心是一个 while 循环套着一个大模型，外加七八个让它能真正动手的工具。难的从来不是这个循环，而是循环跑进真实世界以后要兜的那些底。CoreCoder 就是把这个核心老老实实写出来的最小版本。
+
+引擎部分（循环、模型接口、上下文、工具、会话）去掉空行和注释是 1966 行。连最外层的 CLI、配置、打包一起算，整个包 27 个文件、物理 4583 行、净 3859 行，每个文件都短到能一口气读完。自 1161 行快照之后的增长都花在了看得见的功能上：plan mode、hooks、checkpoints，下文各有交代。
+
+它真能跑：读写文件、执行 shell、派子 agent、分三层压上下文，还能随时把这趟烧掉的 token 和美元数报给你。任何要动你磁盘、要跑命令的调用，都会先停下来等你点头。离线测试在 Linux、macOS 和 Windows 上都会跑，真实 API 冒烟则按需开启。但能跑不是为了劝你拿去日用，而是为了让这份「注释」不撒谎：一个解释 agent 怎么运作的范例，自己得真能运作。
+
+代码来自一次公开拆解。公开的源码分析里，Claude Code 这类生产级 agent 暴露出不少关键架构，我挑出最核心的一层，用尽量少的代码诚实地复写了一遍。所以读 CoreCoder，约等于读一份基于公开源码分析的「可运行注释版」：讲的是这类 agent 的核心思路，而它本身只是最小复写，就摆在你机器上，随你拆、随你改。
+
+<p align="center">
+  <img src="assets/demo-plan-hooks.gif" width="760"
+       alt="plan mode 实战：agent 先读 fib.py，写入被 plan mode 拦下，先给计划；批准之后才动手改文件、跑测试，Pre/PostToolUse hooks 在每次调用前后触发">
+</p>
+
+<p align="center"><sub><i>这一千行真能跑通一个完整回合：让它修 buggy.py，它自己读文件、改代码、跑一遍确认、再给结论。看完就回来读代码。</i></sub></p>
+
+这份 README 也就按这条线铺开：上半带你**读懂**（代码地图、主循环、八篇导读），下半带你 **fork** 它、再指几个能往更好里做的方向。
+
+## 先跑一次（读之前的五分钟）
+
+读源码之前，先让它在你机器上活一次，建立点体感。它是个拿来 fork 的地基，所以推荐直接 clone 下来、可编辑安装，边读边改：
+
+```bash
+git clone https://github.com/he-yufeng/CoreCoder
+cd CoreCoder
+pip install -e .
+```
+
+只想先跑起来找找感觉，直接 `pip install corecoder` 也行。
+
+给它一个模型加一把 key 就能动。默认走 OpenAI 兼容接口，换 provider 通常只是改两个环境变量：
+
+| Provider | 环境变量示例 |
+|---|---|
+| OpenAI（默认 `gpt-5.5`） | `OPENAI_API_KEY=sk-...` |
+| DeepSeek | `OPENAI_API_KEY=sk-... OPENAI_BASE_URL=https://api.deepseek.com CORECODER_MODEL=deepseek-chat` |
+| OmniRoute | `OPENAI_API_KEY=your-key OPENAI_BASE_URL=http://localhost:20128/v1 CORECODER_MODEL=auto` |
+| 本地 Ollama | `OPENAI_API_KEY=ollama OPENAI_BASE_URL=http://localhost:11434/v1 CORECODER_MODEL=qwen2.5-coder` |
+
+如果服务用 400 错误指出 `temperature` 不受支持，CoreCoder 会移除这个参数重试，采用服务端支持的默认值。Kimi 不带引号的报错也能识别，无需额外设置 `CORECODER_TEMPERATURE`。
+
+需要扛 provider 侧故障时，可以配置有序 fallback 链，例如 `CORECODER_FALLBACK_MODELS=gpt-5.4-mini,deepseek-chat`。第一个之后的模型必须也属于当前配置的 provider；LiteLLM 则沿用它自己的跨 provider 模型串。只有建连阶段的瞬时故障重试耗尽后才切换，400 不会被换模型掩盖，已经开始返回内容的流也不会换模型重放。CLI 会在 stderr 标出实际启用的备用模型，每次响应的 token 成本也按真正提供服务的模型计算。
+
+要给本地估算费用设上限，可以设 `CORECODER_MAX_COST_USD=0.25`。启用预算后，CoreCoder 会在每次请求前检查已报告的用量，并串行化共享同一个 LLM 的调用，避免子 agent 并发绕过检查。已经在途的响应可能越过上限，但下一次调用会抛出 `BudgetExceededError`。如果已有用量找不到价格，后续调用也会停下，直到在 `~/.corecoder/pricing.json` 里补齐价格。这是本地估算，不是 provider 账单或请求前的费用预留；设为 0 会挡住第一次调用。
+
+Kimi、Qwen 这些同样是改这两个变量；连 OpenAI 兼容接口都不给的 provider，装上可选的 LiteLLM 后端（`pip install "corecoder[litellm]"`）能路由一百多家。第三篇文章把这块讲得更细。思考模型也是一等公民：deepseek-reasoner、kimi-k3 这类模型的思考过程会实时流出来，CoreCoder 把它用暗色显示出来。普通回答不把思考过程放进对话历史；Kimi 和 DeepSeek 的工具调用轮则按 thinking 协议要求，把 `reasoning_content` 带进下一次请求。key 可以直接 `export`，也可以在项目根目录扔个 `.env`，启动时自动加载。然后：
+
+端到端真机冒烟过三家（读文件、改代码、跑一次确认、自己报告）：DeepSeek、Qwen3、Kimi K2，走同一个 OpenRouter 兼容端点，各自完整跑完全循环。写脚本用 one-shot 的留意：`-p` 默认拒绝一切改动类工具，要加 `--yes`，这是设计如此。
+
+```bash
+corecoder                                  # 交互式 REPL
+corecoder -p "给 parse_config() 加错误处理"   # 一次性模式，干完就退
+```
+
+## 读懂它：代码地图
+
+整个项目摊开就这么大，clone 之前扫一眼，心里就有数了。这也是它和 Claude Code 几十万行最实在的区别：你能把它当一本书的目录来读。建议从 `agent.py` 的主循环读起，那是整个 agent 的心脏。
+
+```
+corecoder/
+├── agent.py        agent 主循环 + 并行工具执行       240 行   ← 从这里开始读
+├── llm.py          流式客户端 + 重试 + 成本统计 + 预算闸   457 行
+├── context.py      三层上下文压缩与占用估算            288 行
+├── session.py      会话存盘 / 续聊 / 分支 / 导出 / 标题 / 置顶  435 行
+├── permissions.py  改动类工具的用户授权                81 行
+├── hooks.py        工具调用前后的用户 shell 钩子        87 行
+├── shell.py        POSIX shell 路由（Windows 走 Git Bash） 61 行
+├── mcp.py          MCP 工具、文本资源和提示模板         413 行
+├── mcp_http.py     远程 Streamable HTTP 连接           229 行
+├── prompt.py       系统提示词                          41 行
+├── cli.py          REPL + 斜杠命令 + 一次性模式        678 行
+├── config.py       环境变量配置                        77 行
+├── checkpoints.py  /undo 快照与回滚                     125 行
+├── demo.py         离线端到端演示                       101 行
+└── tools/
+    ├── bash.py       shell + 危险命令闸 + cd 追踪      203 行
+    ├── edit.py       唯一匹配搜索替换 + diff           117 行
+    ├── grep.py       内容搜索                           93 行
+    ├── glob_tool.py  文件名匹配                         52 行
+    ├── read.py       文件读取                           56 行
+    ├── write.py      文件写入                           48 行
+    ├── todo.py       agent 自维护的任务清单             79 行
+    ├── agent.py      子 agent 团队与隔离                224 行
+    └── base.py       工具基类                           32 行
+examples/
+├── plan_hooks_demo.py  离线 plan mode + hooks 演示（免 API key）
+└── multi_agent_demo.py  离线三角色并行演示（免 API key）
+```
+
+八个工具：`bash`、`read_file`、`write_file`、`edit_file`、`glob`、`grep`、`todo_write`（agent 自己维护的任务清单）、`agent`（派子 agent）。其余都是包在引擎核心外面的 CLI 外壳、配置和打包。存在 `~/.corecoder/mcp.json` 时，里面的 MCP 服务器会以 `mcp__*` 工具的身份并进这八件里，下面有专门一节讲。
+
+## 一个 while 循环就是 agent 的本体
+
+一个 agent 的本体，一句话就能讲清：把用户的话交给模型，模型想调工具就执行，把结果塞回上下文，再问模型，直到它不再要工具、给出回答。落到代码，也就十来行：
+
+```python
+# corecoder/agent.py · 主循环（精简骨架）
+def chat(self, user_input):
+    self.messages.append(user_input)
+
+    for _ in range(self.max_rounds):                   # 循环有上限，跑不飞
+        reply = self.llm.chat(self.messages, self.tools)   # 交给模型规划下一步
+        if not reply.tool_calls:                       # 模型不再要工具
+            return reply.text                          #   → 收工，把回答给用户
+        results = run_parallel(reply.tool_calls)       # 要工具就并发执行
+        self.messages += results                       # 结果回灌，进入下一轮
+
+    return "(已达轮次上限)"
+```
+
+就这么点。这个循环的核心骨架就二十来行，把并行执行和被 Ctrl+C 打断后的回填都算上，也才四十多行。CoreCoder 一千多行里剩下的，几乎全在收拾它真跑起来之后冒出来的岔子。`llm.py` 最后成了引擎里最大的文件，不是因为调模型有多难，而是流式返回里一个工具调用的参数会被切成好几段先后送到、得按顺序拼回去，provider 偶尔吐半截 JSON 或把 usage 填成 null，限流（429）、超时、连接中断和 5xx 都得退避重试，其余 4xx 该直接抛就别硬试。已经开始出字的流也可能半路断掉，所以重试包住的是整个请求，不只是建连。这些不起眼的脏活，而不是那个循环，才是一个 agent 从能演示走到能交付真正吃工程功夫的地方；第三篇文章顺着它拆到每一行。
+
+有三个决定值得单独看，因为它们是「先读懂别人怎么做」之后才做得出的取舍，也是你 fork 自己 agent 时可以直接抄走的判断。
+
+**`edit_file` 用唯一匹配的搜索替换，不靠行号。** 行号这东西，模型只要数偏一行，就会悄悄改错地方；锚定一段唯一的原文：匹配不到，就把文件开头甩回去让模型照着重新锚定；匹配到多处，就让它多带几行上下文再来，而不是赌一个。改成功了，连一段 diff 一起返回。失败能复位、成功能复核，闭环都收在工具自己手里。
+
+**上下文不是满了才一刀切，而是按代价从轻到重分三档退让。** 先在半满（50%）时把超长的工具输出就地截短，这一档纯机械、不花一次模型调用；到 70% 还压不下去，就把较早的轮次交给模型总结成一段摘要，最近几轮原文原样留着；逼到 90% 才进应急档，连摘要带最近几轮一起收到最紧。粗暴截断往往恰好丢掉一个长任务最依赖的早期决定；分层退让，是让它按重要性从低到高一档档地让，而不是一上来就把最老的决定整段切掉。每一档还只总结上次之后新长出来的轮次，先前那段摘要原样带过去，长会话才不会靠一遍遍「摘要的摘要」把早期的事实慢慢磨没。
+
+**约束子 agent 能干什么，靠的是不给它那把工具，而不是写一堆规则求它听话。** 派出去的子 agent 拿到隔离的上下文和自己独立的一份历史。默认 `coder` 模式只去掉 `agent` 工具本身，于是不能递归派生；显式选 `research` 则只留下只读工具，写文件、编辑、shell、MCP 和递归派生全部拿不到。限制落在真实工具集合上，不依赖提示词自律。两种模式都复用父 agent 的模型连接并合并记账，输出超过 5000 字会截短，轮次上限也比父 agent 更短。
+
+### 多 agent，不另起一套编排框架
+
+同一个 `agent` 工具现在能 fan-out 一个小团队。给每个 worker 一个名字和独立任务，它会拿到全新的消息历史和空清单；权限与 hooks 仍沿用父 agent 的契约：
+
+```python
+report = agent_tool.execute(tasks=[
+    {"name": "researcher", "task": "梳理 parser 及其失败模式", "mode": "research"},
+    {"name": "implementer", "task": "提出最小修复方案"},
+    {"name": "reviewer", "task": "用边界情况攻击这个修复方案"},
+])
+```
+
+1 到 8 个 worker、最多 4 个并发，每个仍走原来的 agent 循环。报告按输入顺序返回，不按完成顺序；单个 worker 出错不会取消其他 worker。共享的 token 记账和交互式授权提示都串行化，并发不会漏账，也不会把确认问题交错打印。没有调度器、共享消息总线、递归派生或第二个 agent 循环。`examples/multi_agent_demo.py` 用脚本化结论离线演示 researcher / implementer / reviewer，不需要 API key，也不拿它冒充真实模型质量验证。
+
+依赖关系也只有一行：给 worker 写上 `depends_on`，它会等所有指定依赖成功完成后再启动，并在自己的 prompt 里收到这些上游报告。某个依赖失败时，只跳过受影响的下游分支，同一次调用里的独立任务照常并发，最终报告仍按输入顺序返回：
+
+```python
+{"name": "implementer", "task": "结合研究结论提出修复", "depends_on": ["researcher"]},
+{"name": "reviewer", "task": "审查这个修复", "depends_on": ["implementer"]},
+```
+
+worker 名不能重复，依赖必须指向已有名字，循环依赖会在任何 worker 启动前直接拒绝。它依然是一次阻塞式工具调用，不是常驻的编排服务。
+
+每一个「为什么」，下面的文章系列都拆到了具体代码行。
+
+## 配套源码导读 · 八篇双语
+
+我还写了一套双语源码导读，一篇导言加八篇正文，每篇都配英文镜像（`_EN.md`）。它对着 CoreCoder 的真实代码，讲 Claude Code 这类 agent 的内部构造。有一条给自己立的硬规矩：每一处行数、每一段代码都从仓库里现读现核，绝不凭印象编。前六篇带你读懂，第七篇带你 fork，第八篇讲怎么不动主循环地扩展它，哪篇先读都行。
+
+- **[导言 · 用 CoreCoder 读懂 Claude Code，再造一个你自己的](article/00-index.md)**
+- **[01 一个 agent 的本体，是一个 while 循环](article/01-the-loop.md)** — `agent.py` 的主循环、打断与轮次上限
+- **[02 工具系统：让模型安全地动手](article/02-tools.md)** — `tools/` 八个工具与 bash 安全闸
+- **[03 接入任意大模型，顺便把账算清楚](article/03-llm-and-cost.md)** — `llm.py` 的 provider 包装、重试与成本统计
+- **[04 用有限的窗口扛住一个长任务](article/04-context.md)** — `context.py` 的三层压缩与孤儿 tool 消息
+- **[05 并行执行与子 agent](article/05-parallel-and-subagents.md)** — 线程池并发与子 agent 隔离
+- **[06 把它跑成一个真正的命令行工具](article/06-session-and-cli.md)** — `session.py` 与路径穿越防护
+- **[07 Fork CoreCoder，搭一个你自己的 coding agent](article/07-build-your-own.md)** — 从 fork 到加自定义工具到换模型
+- **[08 不动主循环的三种加法：MCP、钩子与计划模式](article/08-extensibility.md)** — v0.6.0 扩展三件套，以及让它们成立的那条契约
+
+## Fork 它，造个更好的
+
+读懂之后，最自然的下一步就是 fork。起手不用伤筋动骨：
+
+- **换个你常用的模型。** 就是上面那两个环境变量，`llm.py`（457 行）是所有 provider 适配的入口。
+- **加一件你自己的工具。** 照 `tools/base.py`（32 行）的工具基类写个新文件，跑测试、抓网页、调 LSP 都行，第二篇文章末尾手把手带你写第一个。
+- **改系统提示词。** `prompt.py` 才 41 行，改一句就能看到 agent 的脾气变了，是门槛最低的「改一处就有反馈」。
+- **直接当库 import。** 顶层导出了 `Agent`、`LLM`、`Config`，能嵌进你自己的程序：
+
+```python
+from corecoder import Agent, LLM
+
+llm = LLM(model="deepseek-chat", api_key="sk-...", base_url="https://api.deepseek.com")
+print(Agent(llm=llm).chat("找出项目里所有 TODO 注释并列出来"))
+```
+
+往深里做，方向也都摆在明处。下面这些 CoreCoder 都没做，是设计取舍，不是没做完；换个角度，每一条都是你能接着往下做、把它推向更强的入口：
+
+- **bash 的危险命令拦截只是正则黑名单。** 防手滑，不是安全沙箱。要面对不可信输入，就得上 seccomp 或容器隔离。这条最硬，要一路走到系统调用和隔离那一层。
+- **预算检查仍留在 provider 层。** `CORECODER_MAX_COST_USD` 按已报告用量阻止后续调用。真实 provider 账单和请求前的费用预留不在这份本地估算内，agent 主循环仍不碰价格策略。
+- **子 agent 团队会在返回前汇合。** 命名 worker 已经能带着隔离上下文并发执行，也有只读 research 预设；异步后台任务、流式进度和更多工具预设仍是扩展点，不为了多 agent 就默认再加一层编排框架。
+- **不做 RAG 或资源订阅。** MCP 文本资料和提示模板只按需获取，不建检索索引，也不跑后台同步。给大仓加检索式代码定位仍然是留给你扩展的方向。
+
+README 只给方向，每条的代码细节第七篇接着讲。挑一个动手，就是把它做得更好的开始。
+
+## 命令
+
+进了 REPL，`/help` 列全部，常用的这几个：
+
+```
+/model <名称>    切换模型
+/compact         手动压缩上下文
+/tokens          查看 token 用量和费用估算
+/context         查看当前上下文占用和压缩阈值
+/diff            查看本次会话改过的文件
+/undo            撤销最近一次文件改动
+/plan            开关计划模式（只读摸底，再交出待批准的计划）
+/save  /sessions 保存 / 列出会话
+/pin  /unpin     置顶 / 取消置顶当前已保存会话
+/mcp             MCP 服务器状态；/mcp reconnect <名字> 拉起挂掉的一台
+quit / exit      退出（Ctrl+C 取消当前回合）
+```
+
+用 `corecoder --list-sessions` 找到以前的对话。清单和 `/sessions` 一样显示模型、保存时间和简短预览，单份存档坏了不会挡住其他记录。拿到 ID 后，用 `corecoder --inspect-session ID` 看模型、时间、消息数和仍保留的用户回合数，不显示正文。这两个命令都不用 API key。用 `corecoder -r ID` 继续时，CoreCoder 会先检查存档，再连接模型或 MCP 服务。新档写完整才会替换旧档，途中写入失败仍能从上次完整的存档继续。
+
+如果旧对话已经不在最近列表里，可以试试 `corecoder --list-sessions "发布检查"`。默认按 ID、模型名、自定义标题或列表里的简短预览查找，不区分大小写，最多列出 20 条匹配结果。
+
+给旧会话起一个容易找回的标题，不改动对话正文：
+
+```bash
+corecoder --rename-session ID --title "发布检查"
+corecoder --list-sessions "发布检查"
+corecoder --rename-session ID --title ""
+```
+
+标题只是本地元数据，不会变成一条消息。标题最长 120 个可打印字符，只能占一行，传空标题就清除。改名沿用其他会话命令的原子保存，正文、目录和置顶标记都保留。再次保存同一份存档会保留标题，新建会话分支默认不带标题。有标题的清单和检查 JSON 会多出 `title` 字段，没标题的记录仍保持原来的字段形状。`--search-content` 仍然只查保留的正文，不查标题。
+
+只记得对话后面的一句话时，用 `corecoder --list-sessions "发布检查" --search-content`。它查存档里仍保留的用户和助手正文，不查工具输出、隐藏字段或自动摘要。最多列出 20 条，预览取第一条仍保留的用户消息，不输出命中正文。这条命令可离线运行，也可以和 `--here`、`--json` 一起用。
+
+脚本里用 `corecoder --list-sessions "发布检查" --json`。标准输出是包含 `id`、`model`、`saved_at` 和 `preview` 的数组，只有设了标题才增加 `title`；没有匹配就输出 `[]`。搜索范围、预览和最多 20 条的限制不变。
+
+重要对话可以用 `corecoder --pin-session ID` 置顶，不再埋在不断增加的新存档后面。置顶项排在普通最近记录之前，`corecoder --list-sessions --pinned` 只列这些会话，JSON 字段保持原样。交互界面先 `/save` 再 `/pin`，`/sessions --pinned` 看置顶清单，`/unpin` 取消标记。再次保存同一份存档会保留置顶，新建会话分支则默认不置顶。离线取消也可以用 `corecoder --unpin-session ID`。
+
+来回切换仓库时，用 `corecoder --list-sessions --here`，或者在交互界面输入 `/sessions --here`，只找从这个目录启动后保存的会话。`/save` 记的是启动交互界面时的目录，不是 Bash 工具最后一次 `cd` 的位置。筛选按目录精确匹配，先筛再取 20 条，可以和搜索词及 `--json` 一起用。没有目录记录的旧档仍能从全量清单找到；会话分支沿用源存档的目录，续聊不会替你切目录。
+
+用 `corecoder --inspect-session ID --json` 单独核对一份存档，不输出正文或预览。结果是一个包含 `id`、`model`、`saved_at`、`stored_messages` 和 `retained_turns` 的对象。存档消息数包含已有的压缩摘要和确认消息，保留回合数只统计仍能拿来分支的用户请求。找不到存档或格式不对时退出码为 1，标准输出留空。
+
+长对话快装不下了，输入 `/context` 看看空间花在哪儿：正文、压缩摘要、工具调用、工具返回和其他消息各占多少。它还列出当前预算和三层压缩的触发阈值。这个数字按消息缓冲区估算，不算另外注入的系统提示、任务清单、工具定义和协议开销，不等于请求大小或账单。要看模型累计用量，还是用 `/tokens`。
+
+对旧存档用 `corecoder --inspect-session ID --context --json` 离线盘点。新增的 `context` 对象包含估算值和未计入的结构化正文条数，不回显消息，不猜旧会话的预算。不加 `--context` 时，原来的 JSON 字段不变。
+
+想看旧会话请求过哪些文件，用 `corecoder --inspect-session ID --file-activity --json`。每条记录包含 `file_path`、`tool`、`requests` 和 `recorded_replies`；只有紧跟在发起请求的助手消息后面的工具回复才计入。存档里的回复可能是拒绝或报错，所以回复数不代表文件真的被改过。路径按模型写下的原样展示，Bash 和子 agent 的副作用不计入，也不会打开或执行磁盘上的任何文件。
+
+想看旧会话整体用过哪些工具，用 `corecoder --inspect-session ID --tool-activity --json`，它把 `--file-activity` 省略的 Bash、MCP 和 agent 工具也统计进来。每条记录包含 `tool`、`requests` 和 `recorded_replies`，配对规则相同；存档里的回复可能是拒绝或报错，所以不代表工具真的成功。参数、工具输出和损坏记录都被忽略，不会打开或执行任何东西。两个统计可以同时请求。
+
+想复盘对话但不想继续运行时，用 `corecoder --export-session ID > dialogue.md` 导出 UTF-8 Markdown。它按原序保留存档里仍有的用户和助手正文，不包括内部摘要和结构化工具数据，不修改存档，也不用 API key。已经被压缩掉的回合不会恢复，正文也不会自动脱敏。
+
+备份或迁移时，用 `corecoder --export-all-sessions ./session-backup`。每份能读取的存档各生成一个 Markdown 文件，另写 `index.json`，记录 ID、模型、保存时间、文件名、存档消息数和保留回合数。加 `--here` 只导出当前目录记录的会话。目标目录必须尚不存在：所有文件先在同级暂存目录写完整，再原子改名发布，已有路径绝不替换，导出失败也不会留下发布到一半的备份。原存档不变，正文同样不会自动脱敏。
+
+如果最后一次的方案走偏了，可以在那条请求之前另存一份，再换个问法，不把第一次的回答带给模型。比如原档显示 `Retained turns: 3`：
+
+```bash
+corecoder --inspect-session ORIGINAL_ID
+corecoder --fork-session ORIGINAL_ID --before-turn 3
+corecoder --resume NEW_ID
+```
+
+`NEW_ID` 用第二条命令打印的值。分支离线完成，原档一字不动。回合按存档里仍保留的用户消息从 1 开始编号，压缩摘要不占编号，但会和所选请求之前的消息一起留下。它不会找回已压缩掉的原文，也不会撤销文件改动或重跑旧工具。创建新档需要存档所在文件系统支持硬链接。
+
+手头有两份存档，不确定该接着用哪一份？跑 `corecoder --compare-sessions ORIGINAL_ID NEW_ID`。它只告诉你两份记录从开头共有多少条消息、各剩多少条，以及两边都还有内容时第一处不同在哪一条。不显示正文或工具结果，不改存档，也不连接模型。压缩摘要照存档里的样子参与比较；共同开头不代表两份存档一定有同一个来源。
+
+会话 ID 会先清洗成安全字符再拿去当文件名，存档统统落在 `~/.corecoder/sessions` 里，恶意会话名穿越不出去。undo 历史也一样落盘：快照写在 `~/.corecoder/checkpoints.json`，重启之后 `/undo` 照样能往回撤。每份快照还会记下这次编辑实际写出的字节；如果文件后来又被手工或 bash 改过，`/undo` 会保留后来的改动和快照，不会直接覆盖。`/tokens` 的费用估算读的是内置价目表，在 `~/.corecoder/pricing.json` 里写自己的价格就会盖掉对应条目，新模型、调价都不用等发版。
+
+## 权限
+
+只读工具（`read_file`、`glob`、`grep`、`todo_write`）模型一调就跑。会动手的那些（`edit_file`、`write_file`、`bash`，以及派生子 agent）先停下来等你点头，REPL 启动横幅里能看到当前是哪种模式：
+
+- REPL 里每次调用问一次：允许这一次、本工具一直允许、或者拒绝。「一直允许」按工具记下，写进 `~/.corecoder/permissions.json`，重启也有效；子 agent 继承同一层授权，活走到哪，许可跟到哪。
+- 一次性模式（`-p`）没人可问，改动类调用当场被拒，拒绝理由作为普通工具结果回给模型：循环绝不会卡在等一个永远不会来的输入上。要全部预授权就加 `--yes`（脚本、CI 场景）。
+- 判断本身是 `permissions.py` 里的纯逻辑，终端只是塞进来一个提问回调。不用 TTY 也能单测授权逻辑，或者直接搬进你自己的嵌入场景。
+
+## 计划模式
+
+REPL 里 `/plan` 开关计划模式。开着的时候，提示符变成 `(plan)`，一切改动类调用（写文件、编辑、bash、MCP 工具、子 agent）当场被拒：拒绝理由作为普通工具结果回给模型，让它用只读工具继续摸底，给出一份编号计划。计划看着没问题，敲 `approve`（或再敲一次 `/plan`）就把执行权交回去，agent 接着干活。机制上就是 `Agent` 身上的一个开关，加授权闸前面多出来的一支拒绝分支，授权闸本身一行没动；不落盘计划文件，会话之间也不记任何东西。
+
+## 钩子
+
+在 `~/.corecoder` 下放一个 `hooks.json`，就能让你自己的 shell 命令在每次工具调用前后跑起来，思路和 Claude Code 的 hooks 一致：
+
+```json
+{
+  "PreToolUse":  [{"matcher": "bash", "command": "cat >> ~/.corecoder/audit.jsonl"}],
+  "PostToolUse": [{"matcher": "*",    "command": "cat >> ~/.corecoder/trace.jsonl"}]
+}
+```
+
+每个钩子从 stdin 拿到这次调用的 JSON（`tool_name`、`tool_input`，post 钩子还带 `tool_response`）。matcher 是精确的工具名，留空或写 `*` 表示对所有工具生效。pre 钩子可以否决这次调用：退出码 2，它的 stderr 会作为理由回给模型，让它换条路走。post 钩子只观察，永远拦不住。钩子报错或超过十秒会被跳过并记一条警告：钩子是来帮忙的，没权力弄死循环。整个机制就是 `hooks.py` 一个文件，REPL 启动横幅会显示加载了几条。
+
+两个能直接抄走的（命令里用了 `jq`，装一下就有）：
+
+```bash
+# 1. lint 门：每次 edit/write 之后立刻对改动的文件跑快速 lint。
+#    模型同一回合就能看到输出，自己把低级错误修了，不用等 CI 回来。
+{
+  "PostToolUse": [{
+    "matcher": "edit_file",
+    "command": "f=$(jq -r .tool_input.file_path); ruff check \"$f\" 2>&1 | head -20"
+  }]
+}
+
+# 2. 写保护：指定路径一律不让 agent 碰。退出码 2 当场否决，
+#    拒绝原因会送到模型那边。
+{
+  "PreToolUse": [{
+    "matcher": "edit_file",
+    "command": "case \"$(jq -r .tool_input.file_path)\" in .env*|*/secrets/*|*.pem) echo 'that path is off-limits' >&2; exit 2;; esac"
+  }]
+}
+```
+
+两个例子都是纯 shell；除了 JSON 形状和退出码 2 否决这两个约定，没有任何 CoreCoder 特有的语法。
+
+## MCP 服务器
+
+在 `~/.corecoder` 下放一个 `mcp.json`。本地服务器填 `command`，远程 Streamable HTTP 服务器填 `url`，需要认证时再配请求头：
+
+```json
+{
+  "mcpServers": {
+    "filesystem": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]},
+    "remote": {"url": "https://your-mcp-server.example/mcp", "headers": {"Authorization": "Bearer YOUR_MCP_TOKEN"}}
+  }
+}
+```
+
+两种连接都会在启动时握手、确认服务器能力。远程工具注册成 `mcp__<服务器>__<工具>`，走原有授权闸和钩子，不会自动被当成只读操作。`/mcp` 看服务器状态，`/mcp reconnect <名字>` 新建进程或 HTTP 会话，agent 手里已有的工具仍然可用。失败的调用不会自动重放，因为服务器可能已经执行过它。
+
+声明了 `resources` 的服务器还会多一个 `mcp__<服务器>__resources` 工具，用来列资料、查 URI 模板、按需读取文本，不把整份资源目录塞进提示词。只有资源、没有 `tools/list` 的服务器也能接入。若名字与远程工具冲突，资源桥会在末尾加下划线找空位，不覆盖原有工具。
+
+声明了 `prompts` 的服务器则多一个 `mcp__<服务器>__prompts` 工具，只有提示模板、没有 `tools/list` 的服务器也能接入。用 `{"action": "list"}` 查看模板名，或用 `{"action": "get", "name": "code_review", "arguments": {"code": "print('hello')"}} 传入服务器定义的参数并渲染模板。返回的文本消息只是外部数据；非文本内容和超过 32,768 字符的结果会明确报错。
+
+例如名为 `remote` 的服务器，资源桥接受以下参数。示例里的 `project://guide` 要换成该服务器实际返回的 URI：
+
+```json
+{"action": "list"}
+{"action": "templates"}
+{"action": "read", "uri": "project://guide"}
+```
+
+翻页时，把返回的 `nextCursor` 原样放进 `cursor`，目录和模板都按页读取。URI 只传给已配置的服务器，不会被客户端拿来打开本地文件或另发 HTTP 请求。一次读取可以带回多个文本条目，保留各自 URI 和 MIME 信息；二进制资源和超过 32,768 字符的结果会明确报错，不悄悄省略或截断。资源调用仍受原有授权、plan mode 和 hooks 控制，不因为叫“读取”就自动放行。
+
+初始化请求的超时是十五秒，工具调用是六十秒。其他请求超时后，两种连接都会发送带请求 ID 和原因的 best-effort `notifications/cancelled`，随后忽略迟到回复；`initialize` 永不取消。即使旧调用等待超时的同时客户端已经重连，取消通知也只发往发起该请求的原连接。服务器可以不理会取消，原调用仍绝不自动重放。HTTP 支持 JSON 和 SSE 响应，携带协商后的协议版本与会话头，每个响应最多 4 MiB，读取正文时会检查剩余调用预算。DNS 和状态行、响应头解析仍遵循标准库的阻塞网络行为，不承诺严格的端到端截止时间。不实现旧式 SSE 地址发现、OAuth 登录或资源订阅。远程认证请用 HTTPS；客户端不跟随重定向。请求头按字面值使用，不会展开环境变量。
+
+握手和工具包装仍共用 `mcp.py`，`mcp_http.py` 只管 HTTP 传输。没有配置文件时一切照旧。可直接照着[本地文件系统示例](examples/mcp_filesystem.md)或[远程 HTTP 配置](examples/mcp_http.md)试。
+
+## 相关项目
+
+如果你读 CoreCoder 读得还顺，下面几个我做的 agent / LLM 系统方向的工具也许用得上：
+
+- **[RepoWiki](https://github.com/he-yufeng/RepoWiki)** — 被丢进一个陌生代码库？它给你一份带「从哪读起」路径的 wiki，一个可自托管的 DeepWiki 替代。
+- **[FindJobs-Agent](https://github.com/he-yufeng/FindJobs-Agent)** — 别再手动刷招聘网站：它按你的简历给岗位排序，还能跑模拟面试。
+- **[ContractGuard](https://github.com/he-yufeng/ContractGuard)** — 签字前先把有风险的条款挑出来：它读合同、标出危险点。
+- **[GitSense](https://github.com/he-yufeng/GitSense)** — 想给开源做贡献？它帮你找到值得做的 issue，还能估你的 PR 多大概率被合。
+- **[CodeABC](https://github.com/he-yufeng/CodeABC)** — 不会写代码也能看懂一个项目，专给小白做的。
+
+## 贡献 / License
+
+动手之前先跑一遍 `pytest tests/ -q`、`ruff check corecoder tests` 和 `python -m compileall -q corecoder tests`，绿了再提。MIT License，欢迎 fork 拿去造更好的东西，能在 README 里留一句出处就更好。
+
+---
+
+作者 [何宇峰](https://github.com/he-yufeng)，曾任职 Moonshot AI (Kimi)。早前写过一篇相当完整的 [Claude Code 源码分析](article/claude-code-source-analysis.md)，这个项目是它的动手版：那篇带你读懂，这个带你重建。
+
+> CoreCoder 原名 NanoCoder，为避免和 [Nano-Collective/nanocoder](https://github.com/Nano-Collective/nanocoder) 混淆而改名，旧链接会自动跳到这里。

@@ -1,0 +1,92 @@
+"""Configuration - env vars and defaults."""
+
+import math
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+
+def _load_dotenv():
+    """Load .env from cwd, walking up to home dir."""
+    from dotenv import load_dotenv
+
+    # search cwd first, then parent dirs up to ~
+    env_path = Path(".env")
+    if not env_path.exists():
+        cur = Path.cwd()
+        home = Path.home()
+        while cur != home and cur != cur.parent:
+            candidate = cur / ".env"
+            if candidate.exists():
+                env_path = candidate
+                break
+            cur = cur.parent
+    load_dotenv(env_path, override=False)
+
+
+def _optional_budget():
+    raw = os.getenv("CORECODER_MAX_COST_USD")
+    if raw is None or not raw.strip():
+        return None
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError("CORECODER_MAX_COST_USD must be a non-negative finite number") from exc
+    if not math.isfinite(value) or value < 0:
+        raise ValueError("CORECODER_MAX_COST_USD must be a non-negative finite number")
+    return value
+
+
+def _choice(name: str, default: str, allowed: tuple[str, ...]) -> str:
+    value = (os.getenv(name) or default).strip().lower()
+    if value not in allowed:
+        raise ValueError(f"{name} must be one of: {', '.join(allowed)}")
+    return value
+
+
+@dataclass
+class Config:
+    model: str = "gpt-5.5"
+    api_key: str = ""
+    base_url: str | None = None
+    max_tokens: int = 4096
+    temperature: float = 0.0
+    max_context_tokens: int = 128_000
+    provider: str = "openai"
+    fallback_models: tuple[str, ...] = ()
+    max_cost_usd: float | None = None
+    # A: where bash runs. "off" keeps the original host execution.
+    sandbox: str = "off"  # off | docker
+    sandbox_image: str = "python:3.12-slim"
+    sandbox_network: str = "none"  # none | bridge
+
+    @classmethod
+    def from_env(cls) -> "Config":
+        # load .env if present (won't override existing env vars)
+        _load_dotenv()
+        # pick up common env vars automatically
+        api_key = (
+            os.getenv("CORECODER_API_KEY")
+            or os.getenv("OPENAI_API_KEY")
+            or os.getenv("DEEPSEEK_API_KEY")
+            or ""
+        )
+        return cls(
+            model=os.getenv("CORECODER_MODEL", "gpt-5.5"),
+            api_key=api_key,
+            base_url=os.getenv("OPENAI_BASE_URL") or os.getenv("CORECODER_BASE_URL"),
+            max_tokens=int(os.getenv("CORECODER_MAX_TOKENS", "4096")),
+            temperature=float(os.getenv("CORECODER_TEMPERATURE", "0")),
+            max_context_tokens=int(os.getenv("CORECODER_MAX_CONTEXT", "128000")),
+            provider=os.getenv("CORECODER_PROVIDER", "openai"),
+            fallback_models=tuple(
+                model.strip()
+                for model in os.getenv("CORECODER_FALLBACK_MODELS", "").split(",")
+                if model.strip()
+            ),
+            max_cost_usd=_optional_budget(),
+            sandbox=_choice("CORECODER_SANDBOX", "off", ("off", "docker")),
+            sandbox_image=os.getenv("CORECODER_SANDBOX_IMAGE") or "python:3.12-slim",
+            # "host" is deliberately not offered: it would undo the isolation
+            sandbox_network=_choice("CORECODER_SANDBOX_NETWORK", "none", ("none", "bridge")),
+        )
