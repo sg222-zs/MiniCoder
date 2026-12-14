@@ -38,7 +38,9 @@ from .session import (
     set_session_title,
     tool_activity,
 )
+from .skills import SkillLoader
 from .tools import ALL_TOOLS, BashTool
+from .tools.load_skill import LoadSkillTool
 from .tools.search_code import SearchCodeTool
 
 console = Console()
@@ -380,6 +382,11 @@ def main():
     if config.code_search:
         tools.insert(len(ALL_TOOLS), SearchCodeTool(index))
     repo_map = index.repo_map() if config.repo_map else None
+    if config.skills:
+        # no skills found -> no tool and no catalog: nothing to choose from
+        loader = SkillLoader(os.getcwd())
+        if loader.skills:
+            tools.append(LoadSkillTool(loader))
     agent = Agent(
         llm=llm,
         tools=tools,
@@ -484,6 +491,25 @@ def _memory_command(agent: Agent, arg: str) -> None:
             console.print(f"  {r.name} ({r.type}): {r.description}", markup=False)
 
 
+def _skills_command(agent: Agent, config: Config) -> None:
+    """/skills: the catalog the model sees, with where each skill lives."""
+    tool = next((t for t in agent.tools if isinstance(t, LoadSkillTool)), None)
+    if tool is None and not config.skills:
+        console.print("Skills are off. Start with CORECODER_SKILLS=1 to enable them.", style="yellow", markup=False)
+        return
+    # the catalog was fixed when the session started; a fresh scan here would
+    # list skills the model cannot see, so only rescan when there is no tool
+    loader = tool._loader() if tool is not None else SkillLoader(os.getcwd())
+    if not loader.skills:
+        console.print(f"No skills found. Add <name>/SKILL.md under {loader.user_dir} "
+                      f"or {loader.project_dir}, then restart.", style="yellow", markup=False, soft_wrap=True)
+        return
+    console.print(f"Skills: {len(loader.skills)}", style="bold", markup=False)
+    for skill in loader.skills.values():
+        console.print(f"  {skill.name} ({skill.source}): {skill.description}", markup=False, soft_wrap=True)
+        console.print(f"    {skill.path}", style="dim", markup=False, soft_wrap=True)
+
+
 def _show_verdict(goal, verdict) -> None:
     """A dim line per judge call, so a blocked stop is visible as it happens."""
     if verdict.ok or verdict.impossible:
@@ -568,6 +594,7 @@ def _repl(agent: Agent, config: Config, *, session_id: str | None = None):
     perm = agent.permission
     mode = "auto-approve every tool call (--yes)" if (perm and perm.allow_all) else "ask before mutating tools"
     mcp_count = sum(1 for t in agent.tools if t.name.startswith("mcp__"))
+    skill_tool = next((t for t in agent.tools if isinstance(t, LoadSkillTool) and t.loader), None)
     console.print(Panel(
         f"[bold]CoreCoder[/bold] v{__version__}\n"
         f"Model: [cyan]{config.model}[/cyan]"
@@ -576,6 +603,7 @@ def _repl(agent: Agent, config: Config, *, session_id: str | None = None):
         + (f"\nHooks: [cyan]{len(agent.hooks.pre)} pre, {len(agent.hooks.post)} post[/cyan]"
            " from ~/.corecoder/hooks.json" if agent.hooks else "")
         + (f"\nMCP: [cyan]{mcp_count} tools[/cyan] from ~/.corecoder/mcp.json" if mcp_count else "")
+        + (f"\nSkills: [cyan]{len(skill_tool.loader.skills)}[/cyan] (/skills lists them)" if skill_tool else "")
         + "\nType [bold]/help[/bold] for commands, [bold]Ctrl+C[/bold] to cancel, [bold]quit[/bold] to exit.",
         border_style="blue",
     ))
@@ -741,6 +769,9 @@ def _repl(agent: Agent, config: Config, *, session_id: str | None = None):
         if user_input == "/mcp" or user_input.startswith("/mcp "):
             _mcp(user_input[4:].strip())
             continue
+        if user_input == "/skills":
+            _skills_command(agent, config)
+            continue
 
         # an unknown /command shouldn't be sent to the model as a prompt
         if user_input.startswith("/"):
@@ -830,6 +861,7 @@ def _show_help():
         "  /memory        List memories; /memory recalled shows what the last turn used\n"
         "  /memory forget <name>  Delete one memory\n"
         "  /remember <note>       Save a memory explicitly\n"
+        "  /skills        List skills the agent can load\n"
         "  /save          Save session to disk\n"
         "  /pin           Pin the saved session; /unpin removes the pin\n"
         "  /sessions      List saved sessions; filter with --here or --pinned\n"

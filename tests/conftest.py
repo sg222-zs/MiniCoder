@@ -5,6 +5,7 @@ import pytest
 from corecoder import Config, checkpoints, cli
 from corecoder import llm as llm_module
 from corecoder import memory as memory_module
+from corecoder import skills as skills_module
 from corecoder.tools import ALL_TOOLS
 
 
@@ -30,6 +31,12 @@ def _memory_isolated(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _skills_isolated(tmp_path, monkeypatch):
+    """User skills must never be read from the real ~/.corecoder/skills."""
+    monkeypatch.setattr(skills_module, "USER_SKILLS_DIR", tmp_path / "user-skills")
+
+
+@pytest.fixture(autouse=True)
 def _sandbox_env_isolated(monkeypatch):
     """Feature switches exported in the developer's shell must not leak into
     tests (e.g. CORECODER_SANDBOX would make CLI tests try to start Docker)."""
@@ -37,6 +44,7 @@ def _sandbox_env_isolated(monkeypatch):
         "CORECODER_SANDBOX", "CORECODER_SANDBOX_IMAGE", "CORECODER_SANDBOX_NETWORK",
         "CORECODER_CODE_SEARCH", "CORECODER_REPO_MAP",
         "CORECODER_GOAL_MAX_BLOCKS", "CORECODER_JUDGE_MODEL", "CORECODER_MEMORY",
+        "CORECODER_SKILLS",
     ):
         monkeypatch.delenv(name, raising=False)
 

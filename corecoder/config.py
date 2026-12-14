@@ -84,6 +84,8 @@ class Config:
     judge_model: str | None = None  # None: the judge reuses the main model
     # B: cross-session memory (recall every turn; extract only in the REPL)
     memory: bool = False
+    # E: skills catalog in the system prompt, full SKILL.md via load_skill
+    skills: bool = False
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -119,4 +121,5 @@ class Config:
             goal_max_blocks=_positive_int("CORECODER_GOAL_MAX_BLOCKS", 5),
             judge_model=(os.getenv("CORECODER_JUDGE_MODEL") or "").strip() or None,
             memory=_flag("CORECODER_MEMORY"),
+            skills=_flag("CORECODER_SKILLS"),
         )

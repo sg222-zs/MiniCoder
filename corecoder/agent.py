@@ -19,6 +19,7 @@ from .prompt import PLAN_MODE_PROMPT, system_prompt
 from .tools import ALL_TOOLS
 from .tools.agent import AgentTool
 from .tools.base import Tool
+from .tools.load_skill import LoadSkillTool
 from .tools.todo import TodoWriteTool
 
 
@@ -43,7 +44,12 @@ class Agent:
         self.messages: list[dict] = []
         self.context = ContextManager(max_tokens=max_context_tokens)
         self.max_rounds = max_rounds
-        self._system = system_prompt(self.tools, repo_map=repo_map)
+        # the skill catalog follows the load_skill tool, so a sub-agent that
+        # inherits the tool (research mode included) also sees the catalog
+        skills = next((t for t in self.tools if isinstance(t, LoadSkillTool)), None)
+        self._system = system_prompt(
+            self.tools, repo_map=repo_map, skills=skills.catalog() if skills is not None else None
+        )
         self.plan_mode = False  # toggled by /plan; while on, mutating tools are refused
         self.goal = goal  # GoalController or None; never handed to sub-agents
         self.memory = memory  # memory.Memory or None; sub-agents neither recall nor extract

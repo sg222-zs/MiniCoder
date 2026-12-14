@@ -22,7 +22,17 @@ It can be stale after edits: confirm with search_code, grep or read_file before 
 ```"""
 
 
-def system_prompt(tools, repo_map: str | None = None) -> str:
+# appended when CORECODER_SKILLS is on and at least one skill was found
+SKILLS_PROMPT = """\
+# Skills
+Skills are instructions written by the user or this project's maintainers for
+specific kinds of task. Only their names and descriptions are listed here.
+When the task matches one, call load_skill with its name before you start, then
+follow what it says; if it conflicts with the user's current request, the request wins.
+{catalog}"""
+
+
+def system_prompt(tools, repo_map: str | None = None, skills: str | None = None) -> str:
     cwd = os.getcwd()
     tool_list = "\n".join(f"- **{t.name}**: {t.description}" for t in tools)
     uname = platform.uname()
@@ -51,4 +61,6 @@ You help with software engineering: writing code, fixing bugs, refactoring, expl
 """
     if repo_map:
         prompt += "\n" + REPO_MAP_PROMPT.format(repo_map=repo_map) + "\n"
+    if skills:
+        prompt += "\n" + SKILLS_PROMPT.format(catalog=skills) + "\n"
     return prompt
