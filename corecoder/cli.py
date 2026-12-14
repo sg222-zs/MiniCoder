@@ -17,6 +17,7 @@ from . import __version__
 from .agent import Agent
 from .config import Config
 from .context import ContextManager, context_usage
+from .goal import CLEAR_WORDS, GoalController
 from .hooks import load_hooks
 from .llm import LLM, LiteLLM
 from .mcp import load_mcp_tools
@@ -53,6 +54,8 @@ def _parse_args():
     p.add_argument("--api-key", help="API key (default: $OPENAI_API_KEY)")
     p.add_argument("-p", "--prompt", help="One-shot prompt (non-interactive mode)")
     p.add_argument("--yes", action="store_true", help="Auto-approve every tool call (for scripts and CI)")
+    p.add_argument("--goal", metavar="CONDITION",
+                   help="Completion condition an independent judge checks before the agent may stop")
     p.add_argument("--demo", action="store_true", help="Run the offline scripted demo (no API key needed)")
     p.add_argument("-r", "--resume", metavar="ID", help="Resume a saved session")
     sessions = p.add_mutually_exclusive_group()
@@ -384,6 +387,12 @@ def main():
         hooks=load_hooks(),
         repo_map=repo_map,
     )
+    if args.goal is not None:
+        try:
+            agent.goal = _new_goal(args.goal, config, llm_cls)
+        except ValueError as e:
+            err_console.print(f"Invalid --goal: {e}", style="red", markup=False)
+            sys.exit(2)
 
     if saved is not None:
         agent.messages = saved.messages
@@ -417,6 +426,49 @@ def _start_sandbox(config: Config) -> DockerRunner:
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     err_console.print(f"Sandbox ready: container {runner.name}", style="dim", markup=False)
     return runner
+
+
+def _new_goal(condition: str, config: Config, llm_cls=LLM) -> GoalController:
+    """A goal whose judge is the main LLM, or CORECODER_JUDGE_MODEL if set."""
+    judge = None
+    if config.judge_model:
+        judge = llm_cls(
+            model=config.judge_model,
+            api_key=config.api_key,
+            base_url=config.base_url,
+            temperature=0,
+            max_tokens=1024,
+        )
+    return GoalController(condition, max_blocks=config.goal_max_blocks, judge_llm=judge,
+                          on_verdict=_show_verdict)
+
+
+def _show_verdict(goal, verdict) -> None:
+    """A dim line per judge call, so a blocked stop is visible as it happens."""
+    if verdict.ok or verdict.impossible:
+        return  # the final status line covers these
+    err_console.print(f"\n[goal check {goal.blocks}/{goal.max_blocks}] not met: {verdict.reason}",
+                      style="dim", markup=False)
+
+
+# one-shot exit codes for a goal that did not end in "met"
+# ("active" after a one-shot run means the round limit hit before the judge agreed)
+GOAL_EXIT_CODES = {"blocked": 2, "active": 2, "impossible": 3}
+
+
+def _report_goal(goal) -> None:
+    """One line on stderr after a turn that ran with a goal."""
+    if goal is None:
+        return
+    style = {"met": "green", "active": "yellow", "blocked": "yellow"}.get(goal.status, "red")
+    label = {
+        "met": "Goal met",
+        "blocked": f"Goal not met, stopped after {goal.max_blocks} retries in a row; still set (/goal clear drops it)",
+        "impossible": "Goal judged impossible",
+        "active": "Goal still active",
+        "error": "Goal could not be checked",
+    }[goal.status]
+    err_console.print(f"{label}: {goal.last_reason}" if goal.last_reason else label, style=style, markup=False)
 
 
 def _ask_permission(tool_name: str, arguments: dict) -> str:
@@ -460,6 +512,11 @@ def _run_once(agent: Agent, prompt: str):
         console.print(f"\n[red]Error: {e}[/red]")
         sys.exit(1)
     print()
+    goal = getattr(agent, "goal", None)
+    if goal is not None:
+        _report_goal(goal)
+        if goal.status in GOAL_EXIT_CODES:
+            sys.exit(GOAL_EXIT_CODES[goal.status])
 
 
 def _repl(agent: Agent, config: Config, *, session_id: str | None = None):
@@ -534,6 +591,20 @@ def _repl(agent: Agent, config: Config, *, session_id: str | None = None):
             else:
                 console.print("[yellow]Plan mode off.[/yellow]")
             continue
+        if user_input == "/goal" or user_input.startswith("/goal "):
+            arg = user_input[5:].strip()
+            if not arg:
+                console.print(agent.goal.describe() if agent.goal else "No goal set. Usage: /goal <condition>",
+                              markup=False)
+                continue
+            if arg.lower() in CLEAR_WORDS:
+                agent.goal = None
+                console.print("[yellow]Goal cleared.[/yellow]")
+                continue
+            agent.goal = _new_goal(arg, config, type(agent.llm))
+            console.print(f"Goal set: {arg}", style="yellow", markup=False)
+            # like s17: the condition itself is the task, no second message needed
+            user_input = f"Work toward this goal until it is met: {arg}"
         if agent.plan_mode and user_input.lower() in ("approve", "/approve"):
             agent.plan_mode = False
             console.print("[yellow]Plan mode off.[/yellow]")
@@ -635,6 +706,7 @@ def _repl(agent: Agent, config: Config, *, session_id: str | None = None):
             streamed.append(tok)
             console.print(f"[dim]{tok}[/dim]", end="")
 
+        checks_before = agent.goal.checks if agent.goal is not None else 0
         try:
             response = agent.chat(user_input, on_token=on_token, on_tool=on_tool,
                                   on_reasoning=on_reasoning)
@@ -643,6 +715,8 @@ def _repl(agent: Agent, config: Config, *, session_id: str | None = None):
             else:
                 # response wasn't streamed (came after tool calls)
                 console.print(Markdown(response))
+            if agent.goal is not None and agent.goal.checks > checks_before:
+                _report_goal(agent.goal)
         except KeyboardInterrupt:
             console.print("\n[yellow]Interrupted.[/yellow]")
         except Exception as e:  # noqa: BLE001
@@ -694,6 +768,8 @@ def _show_help():
         "  /diff          Show files modified this session\n"
         "  /undo          Revert the most recent file change\n"
         "  /plan          Toggle plan mode: read-only, then a plan to approve\n"
+        "  /goal <cond>   Work until an independent judge confirms the condition\n"
+        "  /goal          Show the goal; /goal clear drops it\n"
         "  /save          Save session to disk\n"
         "  /pin           Pin the saved session; /unpin removes the pin\n"
         "  /sessions      List saved sessions; filter with --here or --pinned\n"

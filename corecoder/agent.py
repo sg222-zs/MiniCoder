@@ -32,6 +32,7 @@ class Agent:
         permission=None,
         hooks=None,
         repo_map: str | None = None,
+        goal=None,
     ):
         self.llm = llm
         self.tools = tools if tools is not None else ALL_TOOLS
@@ -43,6 +44,7 @@ class Agent:
         self.max_rounds = max_rounds
         self._system = system_prompt(self.tools, repo_map=repo_map)
         self.plan_mode = False  # toggled by /plan; while on, mutating tools are refused
+        self.goal = goal  # GoalController or None; never handed to sub-agents
 
         # wire up sub-agent capability
         for t in self.tools:
@@ -57,6 +59,8 @@ class Agent:
         # between turns takes effect on the very next request
         if self.plan_mode:
             system += "\n\n" + PLAN_MODE_PROMPT
+        if self.goal is not None and self.goal.active:
+            system += "\n\n" + self.goal.prompt()
         # the task list is re-injected every round, so the model always sees the
         # current state rather than a stale copy buried in old tool results
         if self._todo is not None:
@@ -72,6 +76,8 @@ class Agent:
         """Process one user message. May involve multiple LLM/tool rounds."""
         self.messages.append({"role": "user", "content": user_input})
         self.context.maybe_compress(self.messages, self.llm)
+        if self.goal is not None:
+            self.goal.begin_turn()
 
         for _ in range(self.max_rounds):
             resp = self.llm.chat(
@@ -81,10 +87,15 @@ class Agent:
                 on_reasoning=on_reasoning,
             )
 
-            # no tool calls -> LLM is done, return text
+            # no tool calls -> the model wants to stop. With an active goal an
+            # independent judge decides first; "not yet" sends it back to work
             if not resp.tool_calls:
                 self.messages.append(resp.message)
-                return resp.content
+                verdict = self._goal_gate()
+                if verdict is None:
+                    return resp.content
+                self.messages.append({"role": "user", "content": verdict})
+                continue
 
             # tool calls -> execute (parallel when multiple, like Claude Code's
             # StreamingToolExecutor which runs independent tools concurrently)
@@ -123,6 +134,14 @@ class Agent:
             self.context.maybe_compress(self.messages, self.llm)
 
         return "(reached maximum tool-call rounds)"
+
+    def _goal_gate(self) -> str | None:
+        """None lets the model stop; a string is the judge's "keep going".
+        Plan mode skips the check: there the model is supposed to stop and
+        present a plan, and it could not execute anything anyway."""
+        if self.goal is None or not self.goal.active or self.plan_mode:
+            return None
+        return self.goal.gate(self.messages, self.llm)
 
     def _pre_hooks(self, tc) -> str | None:
         """PreToolUse hooks, fired before consent. A string return blocks the
@@ -234,6 +253,7 @@ class Agent:
     def reset(self):
         """Clear conversation history."""
         self.messages.clear()
+        self.goal = None  # a goal belongs to the conversation it was set in
         # a user-visible reset must not leak the dead conversation's checklist
         # into the next system prompt
         todo = self._tool_by_name.get("todo_write")

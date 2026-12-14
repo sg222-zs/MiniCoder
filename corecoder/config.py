@@ -44,6 +44,19 @@ def _choice(name: str, default: str, allowed: tuple[str, ...]) -> str:
     return value
 
 
+def _positive_int(name: str, default: int) -> int:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a positive integer") from exc
+    if value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
 def _flag(name: str) -> bool:
     return (os.getenv(name) or "").strip().lower() in ("1", "true", "yes", "on")
 
@@ -66,6 +79,9 @@ class Config:
     # C: retrieval-based code search and the optional repository map
     code_search: bool = False
     repo_map: bool = False
+    # D: goal loop (the goal itself comes from --goal or /goal)
+    goal_max_blocks: int = 5  # consecutive "not yet" verdicts before handing back
+    judge_model: str | None = None  # None: the judge reuses the main model
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -98,4 +114,6 @@ class Config:
             sandbox_network=_choice("CORECODER_SANDBOX_NETWORK", "none", ("none", "bridge")),
             code_search=_flag("CORECODER_CODE_SEARCH"),
             repo_map=_flag("CORECODER_REPO_MAP"),
+            goal_max_blocks=_positive_int("CORECODER_GOAL_MAX_BLOCKS", 5),
+            judge_model=(os.getenv("CORECODER_JUDGE_MODEL") or "").strip() or None,
         )
