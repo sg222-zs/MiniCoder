@@ -9,7 +9,7 @@
 [![Tests](https://github.com/sg222-zs/code-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/sg222-zs/code-agent/actions)
 [![Python](https://img.shields.io/badge/python-3.10+-blue)](https://python.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![engine](https://img.shields.io/badge/engine-2027_LoC-blue)](article/)
+[![engine](https://img.shields.io/badge/engine-2059_LoC-blue)](article/)
 
 </div>
 
@@ -32,7 +32,7 @@
 | A | **Docker 沙箱执行 bash**：每个会话一个常驻容器，工作区按原路径挂载，默认断网，去掉全部 capabilities，非 root 运行，超时在容器内强制执行，Docker 不可用时直接报错、不退回宿主机 | `CORECODER_SANDBOX=docker` | ✅ 已完成 |
 | C | **检索式代码定位**：按 AST 切块，手写 BM25 索引；可选在 system prompt 里注入仓库地图 | `CORECODER_CODE_SEARCH=1`、`CORECODER_REPO_MAP=1` | ✅ 已完成 |
 | D | **目标闭环**：模型想停下时，由独立的判断器根据对话里的实际结果，检查用户给出的完成条件 | `--goal "<条件>"`、`/goal` | ✅ 已完成 |
-| B | **跨会话记忆**：一条记忆一个文件，每轮按相关性召回，提取时过滤密钥 | `CORECODER_MEMORY=1` | 计划中 |
+| B | **跨会话记忆**：一条记忆一个文件，每轮按相关性召回，提取时过滤密钥 | `CORECODER_MEMORY=1` | ✅ 已完成 |
 | E–H | Skills 按需加载、后台任务、读写分离并发、请求前费用预估 | 各自的开关 | 选做 |
 
 功能全部完成后进入评测阶段：在自建任务集和固定抽样的 SWE-bench 题目上，对比不同开关组合的效果。每项改造的设计、取舍和实现记录都在 [docs/改造方案.md](docs/改造方案.md)。
@@ -59,6 +59,9 @@ CORECODER_CODE_SEARCH=1 CORECODER_REPO_MAP=1 corecoder
 
 # 一直干到独立判断器确认条件满足为止（放弃时退出码为 2）
 corecoder -p "修复 calc.py 里的 bug" --goal "pytest 退出码为 0，并且没有修改 tests/ 下的文件" --yes
+
+# 跨会话记住偏好和项目约定（REPL 里用 /memory、/remember 管理）
+CORECODER_MEMORY=1 corecoder
 ```
 
 测试：`python -m pytest tests/ -q`（Docker 不可用时，集成测试会自动跳过）和 `ruff check corecoder tests`。
@@ -75,7 +78,7 @@ MIT 协议。原版 CoreCoder 版权归 Yufeng He 所有（© 2026）；本仓�
 
 | | CoreCoder | Claude Code | aider | nanoGPT |
 |---|---|---|---|---|
-| 代码量 | 引擎约 2027 行 / 整包 5428 行 | 几十万行（闭源） | 数万行 Python | 约 600 行（两个文件） |
+| 代码量 | 引擎约 2059 行 / 整包 6084 行 | 几十万行（闭源） | 数万行 Python | 约 600 行（两个文件） |
 | 读完要多久 | 一个下午 | 读不了（闭源） | 得啃几天 | 一个下午 |
 | 能不能下断点改了再跑 | 能，每一行 | 不能 | 能，但量大 | 能 |
 | 定位 | 读懂并 fork 出你自己的 agent | 生产级编程助手 | 终端结对编程 | 教学用最小 GPT |
@@ -86,7 +89,7 @@ nanoGPT 那一列是拿来对照的：它最小、可读，但教的是训一个
 
 我一直觉得 coding agent 被讲得太玄了。把 Claude Code、Cursor 这类工具扒到底，核心是一个 while 循环套着一个大模型，外加七八个让它能真正动手的工具。难的从来不是这个循环，而是循环跑进真实世界以后要兜的那些底。CoreCoder 就是把这个核心老老实实写出来的最小版本。
 
-引擎部分（循环、模型接口、上下文、工具、会话）去掉空行和注释是 2027 行。连最外层的 CLI、配置、打包一起算，整个包 30 个文件、物理 5428 行、净 4564 行，每个文件都短到能一口气读完。自 1161 行快照之后的增长都花在了看得见的功能上：plan mode、hooks、checkpoints，下文各有交代。
+引擎部分（循环、模型接口、上下文、工具、会话）去掉空行和注释是 2059 行。连最外层的 CLI、配置、打包一起算，整个包 31 个文件、物理 6084 行、净 5115 行，每个文件都短到能一口气读完。自 1161 行快照之后的增长都花在了看得见的功能上：plan mode、hooks、checkpoints，下文各有交代。
 
 它真能跑：读写文件、执行 shell、派子 agent、分三层压上下文，还能随时把这趟烧掉的 token 和美元数报给你。任何要动你磁盘、要跑命令的调用，都会先停下来等你点头。离线测试在 Linux、macOS 和 Windows 上都会跑，真实 API 冒烟则按需开启。但能跑不是为了劝你拿去日用，而是为了让这份「注释」不撒谎：一个解释 agent 怎么运作的范例，自己得真能运作。
 

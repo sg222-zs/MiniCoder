@@ -33,6 +33,7 @@ class Agent:
         hooks=None,
         repo_map: str | None = None,
         goal=None,
+        memory=None,
     ):
         self.llm = llm
         self.tools = tools if tools is not None else ALL_TOOLS
@@ -45,6 +46,7 @@ class Agent:
         self._system = system_prompt(self.tools, repo_map=repo_map)
         self.plan_mode = False  # toggled by /plan; while on, mutating tools are refused
         self.goal = goal  # GoalController or None; never handed to sub-agents
+        self.memory = memory  # memory.Memory or None; sub-agents neither recall nor extract
 
         # wire up sub-agent capability
         for t in self.tools:
@@ -61,6 +63,10 @@ class Agent:
             system += "\n\n" + PLAN_MODE_PROMPT
         if self.goal is not None and self.goal.active:
             system += "\n\n" + self.goal.prompt()
+        if self.memory is not None:
+            recalled = self.memory.prompt()
+            if recalled:
+                system += "\n\n" + recalled
         # the task list is re-injected every round, so the model always sees the
         # current state rather than a stale copy buried in old tool results
         if self._todo is not None:
@@ -74,10 +80,12 @@ class Agent:
 
     def chat(self, user_input: str, on_token=None, on_tool=None, on_reasoning=None) -> str:
         """Process one user message. May involve multiple LLM/tool rounds."""
-        self.messages.append({"role": "user", "content": user_input})
+        turn_start = {"role": "user", "content": user_input}
+        self.messages.append(turn_start)
         self.context.maybe_compress(self.messages, self.llm)
         if self.goal is not None:
             self.goal.begin_turn()
+        self._recall()
 
         for _ in range(self.max_rounds):
             resp = self.llm.chat(
@@ -93,6 +101,7 @@ class Agent:
                 self.messages.append(resp.message)
                 verdict = self._goal_gate()
                 if verdict is None:
+                    self._extract_memories(turn_start)
                     return resp.content
                 self.messages.append({"role": "user", "content": verdict})
                 continue
@@ -142,6 +151,30 @@ class Agent:
         if self.goal is None or not self.goal.active or self.plan_mode:
             return None
         return self.goal.gate(self.messages, self.llm)
+
+    def _recall(self) -> None:
+        """Once per user message, not per model call: pick the memories
+        relevant to this message for the whole turn. The two user messages
+        before it go along as context, for follow-ups like "ok, do it"."""
+        if self.memory is None:
+            return
+        recent = [str(m["content"]) for m in self.messages if m.get("role") == "user" and m.get("content")][-3:]
+        try:
+            self.memory.recall(recent[-1], self.llm, context="\n".join(recent[:-1]))
+        except Exception:  # noqa: BLE001 -- a broken memory store must not break the turn
+            self.memory.last_recalled = []
+
+    def _extract_memories(self, turn_start: dict) -> None:
+        """After a normal end of turn: offer this turn's dialogue to the memory."""
+        if self.memory is None or not self.memory.extract_enabled:
+            return
+        # find this turn's first message; compaction may have rewritten it away
+        start = next((i for i in range(len(self.messages) - 1, -1, -1) if self.messages[i] is turn_start), None)
+        dialogue = self.messages[start:] if start is not None else self.messages[-12:]
+        try:
+            self.memory.extract(dialogue, self.llm)
+        except Exception as exc:  # noqa: BLE001 -- e.g. a disk error; the answer still stands
+            self.memory.notify(f"memory extraction failed: {exc}")
 
     def _pre_hooks(self, tc) -> str | None:
         """PreToolUse hooks, fired before consent. A string return blocks the
@@ -254,6 +287,8 @@ class Agent:
         """Clear conversation history."""
         self.messages.clear()
         self.goal = None  # a goal belongs to the conversation it was set in
+        if self.memory is not None:
+            self.memory.last_recalled = []  # stored memories stay; only this conversation's recall goes
         # a user-visible reset must not leak the dead conversation's checklist
         # into the next system prompt
         todo = self._tool_by_name.get("todo_write")

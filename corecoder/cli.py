@@ -21,6 +21,7 @@ from .goal import CLEAR_WORDS, GoalController
 from .hooks import load_hooks
 from .llm import LLM, LiteLLM
 from .mcp import load_mcp_tools
+from .memory import Memory
 from .permissions import DEFAULT_STORE, Permission
 from .repomap import RepoIndex
 from .sandbox import DockerRunner, SandboxError
@@ -386,6 +387,9 @@ def main():
         permission=permission,
         hooks=load_hooks(),
         repo_map=repo_map,
+        # one-shot runs only recall: scripts and batch jobs should not
+        # accumulate memories that make every later run behave differently
+        memory=Memory(os.getcwd(), extract=not args.prompt, on_event=_show_memory_event) if config.memory else None,
     )
     if args.goal is not None:
         try:
@@ -441,6 +445,43 @@ def _new_goal(condition: str, config: Config, llm_cls=LLM) -> GoalController:
         )
     return GoalController(condition, max_blocks=config.goal_max_blocks, judge_llm=judge,
                           on_verdict=_show_verdict)
+
+
+def _show_memory_event(text: str) -> None:
+    err_console.print(f"[{text}]", style="dim", markup=False)
+
+
+def _memory_command(agent: Agent, arg: str) -> None:
+    """/memory, /memory recalled, /memory forget <name>."""
+    memory = agent.memory
+    if memory is None:
+        console.print("Memory is off. Start with CORECODER_MEMORY=1 to enable it.", style="yellow", markup=False)
+        return
+    if arg == "recalled":
+        recalled = memory.last_recalled
+        if not recalled:
+            console.print("No memories were recalled for the last message.", markup=False)
+        for r in recalled:
+            console.print(f"  {r.name} ({r.type}, {r.store}): {r.description}", markup=False)
+        return
+    if arg.startswith("forget"):
+        name = arg[len("forget"):].strip()
+        if not name:
+            console.print("Usage: /memory forget <name>", style="yellow", markup=False)
+        elif memory.forget(name):
+            console.print(f"Forgot: {name}", style="yellow", markup=False)
+        else:
+            console.print(f"No memory named {name}", style="yellow", markup=False)
+        return
+    if arg:
+        console.print("Usage: /memory [recalled | forget <name>]", style="yellow", markup=False)
+        return
+    for store in (memory.user, memory.project):
+        records = store.records()
+        console.print(f"{store.label} memories: {len(records)}  ({store.dir})", style="bold", markup=False,
+                      soft_wrap=True)
+        for r in records:
+            console.print(f"  {r.name} ({r.type}): {r.description}", markup=False)
 
 
 def _show_verdict(goal, verdict) -> None:
@@ -590,6 +631,22 @@ def _repl(agent: Agent, config: Config, *, session_id: str | None = None):
                 )
             else:
                 console.print("[yellow]Plan mode off.[/yellow]")
+            continue
+        if user_input == "/memory" or user_input.startswith("/memory "):
+            _memory_command(agent, user_input[len("/memory"):].strip())
+            continue
+        if user_input == "/remember" or user_input.startswith("/remember "):
+            note = user_input[len("/remember"):].strip()
+            if agent.memory is None:
+                _memory_command(agent, "")
+            elif not note:
+                console.print("Usage: /remember <what to remember>", style="yellow", markup=False)
+            else:
+                rec = agent.memory.remember(note, agent.llm)
+                if rec is None:
+                    console.print("Not saved: it was empty or looked like a secret.", style="yellow", markup=False)
+                else:
+                    console.print(f"Remembered: {rec.name} ({rec.type}, {rec.store})", style="yellow", markup=False)
             continue
         if user_input == "/goal" or user_input.startswith("/goal "):
             arg = user_input[5:].strip()
@@ -770,6 +827,9 @@ def _show_help():
         "  /plan          Toggle plan mode: read-only, then a plan to approve\n"
         "  /goal <cond>   Work until an independent judge confirms the condition\n"
         "  /goal          Show the goal; /goal clear drops it\n"
+        "  /memory        List memories; /memory recalled shows what the last turn used\n"
+        "  /memory forget <name>  Delete one memory\n"
+        "  /remember <note>       Save a memory explicitly\n"
         "  /save          Save session to disk\n"
         "  /pin           Pin the saved session; /unpin removes the pin\n"
         "  /sessions      List saved sessions; filter with --here or --pinned\n"

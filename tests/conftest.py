@@ -4,6 +4,7 @@ import pytest
 
 from corecoder import Config, checkpoints, cli
 from corecoder import llm as llm_module
+from corecoder import memory as memory_module
 from corecoder.tools import ALL_TOOLS
 
 
@@ -23,13 +24,19 @@ def _pricing_isolated(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _memory_isolated(tmp_path, monkeypatch):
+    """Memories must never be read from or written to the real ~/.corecoder."""
+    monkeypatch.setattr(memory_module, "MEMORY_ROOT", tmp_path / "memory")
+
+
+@pytest.fixture(autouse=True)
 def _sandbox_env_isolated(monkeypatch):
     """Feature switches exported in the developer's shell must not leak into
     tests (e.g. CORECODER_SANDBOX would make CLI tests try to start Docker)."""
     for name in (
         "CORECODER_SANDBOX", "CORECODER_SANDBOX_IMAGE", "CORECODER_SANDBOX_NETWORK",
         "CORECODER_CODE_SEARCH", "CORECODER_REPO_MAP",
-        "CORECODER_GOAL_MAX_BLOCKS", "CORECODER_JUDGE_MODEL",
+        "CORECODER_GOAL_MAX_BLOCKS", "CORECODER_JUDGE_MODEL", "CORECODER_MEMORY",
     ):
         monkeypatch.delenv(name, raising=False)
 

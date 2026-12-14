@@ -82,6 +82,8 @@ class Config:
     # D: goal loop (the goal itself comes from --goal or /goal)
     goal_max_blocks: int = 5  # consecutive "not yet" verdicts before handing back
     judge_model: str | None = None  # None: the judge reuses the main model
+    # B: cross-session memory (recall every turn; extract only in the REPL)
+    memory: bool = False
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -116,4 +118,5 @@ class Config:
             repo_map=_flag("CORECODER_REPO_MAP"),
             goal_max_blocks=_positive_int("CORECODER_GOAL_MAX_BLOCKS", 5),
             judge_model=(os.getenv("CORECODER_JUDGE_MODEL") or "").strip() or None,
+            memory=_flag("CORECODER_MEMORY"),
         )
