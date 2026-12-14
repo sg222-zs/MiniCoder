@@ -9,7 +9,7 @@
 [![Tests](https://github.com/sg222-zs/code-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/sg222-zs/code-agent/actions)
 [![Python](https://img.shields.io/badge/python-3.10+-blue)](https://python.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![engine](https://img.shields.io/badge/engine-1966_LoC-blue)](article/)
+[![engine](https://img.shields.io/badge/engine-2009_LoC-blue)](article/)
 
 </div>
 
@@ -30,7 +30,7 @@
 | | 改造 | 开关 | 状态 |
 |---|---|---|---|
 | A | **Docker 沙箱执行 bash**：每个会话一个常驻容器，工作区按原路径挂载，默认断网，去掉全部 capabilities，非 root 运行，超时在容器内强制执行，Docker 不可用时直接报错、不退回宿主机 | `CORECODER_SANDBOX=docker` | ✅ 已完成 |
-| C | **检索式代码定位**：按 AST 切块，手写 BM25 索引；可选在 system prompt 里注入仓库地图 | `CORECODER_CODE_SEARCH=1`、`CORECODER_REPO_MAP=1` | 计划中 |
+| C | **检索式代码定位**：按 AST 切块，手写 BM25 索引；可选在 system prompt 里注入仓库地图 | `CORECODER_CODE_SEARCH=1`、`CORECODER_REPO_MAP=1` | ✅ 已完成 |
 | D | **目标闭环**：模型想停下时，由独立的判断器根据对话里的实际结果，检查用户给出的完成条件 | `--goal "<条件>"`、`/goal` | 计划中 |
 | B | **跨会话记忆**：一条记忆一个文件，每轮按相关性召回，提取时过滤密钥 | `CORECODER_MEMORY=1` | 计划中 |
 | E–H | Skills 按需加载、后台任务、读写分离并发、请求前费用预估 | 各自的开关 | 选做 |
@@ -53,6 +53,9 @@ corecoder -p "给 parse_config() 加上错误处理" --yes
 
 # 在 Docker 沙箱里执行 bash（默认断网；需要 pip install 时把网络设为 bridge）
 CORECODER_SANDBOX=docker CORECODER_SANDBOX_NETWORK=bridge corecoder
+
+# 加上 search_code 工具，并在 system prompt 里注入仓库地图
+CORECODER_CODE_SEARCH=1 CORECODER_REPO_MAP=1 corecoder
 ```
 
 测试：`python -m pytest tests/ -q`（Docker 不可用时，集成测试会自动跳过）和 `ruff check corecoder tests`。
@@ -69,7 +72,7 @@ MIT 协议。原版 CoreCoder 版权归 Yufeng He 所有（© 2026）；本仓�
 
 | | CoreCoder | Claude Code | aider | nanoGPT |
 |---|---|---|---|---|
-| 代码量 | 引擎约 1966 行 / 整包 4583 行 | 几十万行（闭源） | 数万行 Python | 约 600 行（两个文件） |
+| 代码量 | 引擎约 2009 行 / 整包 5085 行 | 几十万行（闭源） | 数万行 Python | 约 600 行（两个文件） |
 | 读完要多久 | 一个下午 | 读不了（闭源） | 得啃几天 | 一个下午 |
 | 能不能下断点改了再跑 | 能，每一行 | 不能 | 能，但量大 | 能 |
 | 定位 | 读懂并 fork 出你自己的 agent | 生产级编程助手 | 终端结对编程 | 教学用最小 GPT |
@@ -80,7 +83,7 @@ nanoGPT 那一列是拿来对照的：它最小、可读，但教的是训一个
 
 我一直觉得 coding agent 被讲得太玄了。把 Claude Code、Cursor 这类工具扒到底，核心是一个 while 循环套着一个大模型，外加七八个让它能真正动手的工具。难的从来不是这个循环，而是循环跑进真实世界以后要兜的那些底。CoreCoder 就是把这个核心老老实实写出来的最小版本。
 
-引擎部分（循环、模型接口、上下文、工具、会话）去掉空行和注释是 1966 行。连最外层的 CLI、配置、打包一起算，整个包 27 个文件、物理 4583 行、净 3859 行，每个文件都短到能一口气读完。自 1161 行快照之后的增长都花在了看得见的功能上：plan mode、hooks、checkpoints，下文各有交代。
+引擎部分（循环、模型接口、上下文、工具、会话）去掉空行和注释是 2009 行。连最外层的 CLI、配置、打包一起算，整个包 29 个文件、物理 5085 行、净 4272 行，每个文件都短到能一口气读完。自 1161 行快照之后的增长都花在了看得见的功能上：plan mode、hooks、checkpoints，下文各有交代。
 
 它真能跑：读写文件、执行 shell、派子 agent、分三层压上下文，还能随时把这趟烧掉的 token 和美元数报给你。任何要动你磁盘、要跑命令的调用，都会先停下来等你点头。离线测试在 Linux、macOS 和 Windows 上都会跑，真实 API 冒烟则按需开启。但能跑不是为了劝你拿去日用，而是为了让这份「注释」不撒谎：一个解释 agent 怎么运作的范例，自己得真能运作。
 
@@ -242,7 +245,7 @@ worker 名不能重复，依赖必须指向已有名字，循环依赖会在任�
 
 - **换个你常用的模型。** 就是上面那两个环境变量，`llm.py`（457 行）是所有 provider 适配的入口。
 - **加一件你自己的工具。** 照 `tools/base.py`（32 行）的工具基类写个新文件，跑测试、抓网页、调 LSP 都行，第二篇文章末尾手把手带你写第一个。
-- **改系统提示词。** `prompt.py` 才 41 行，改一句就能看到 agent 的脾气变了，是门槛最低的「改一处就有反馈」。
+- **改系统提示词。** `prompt.py` 才 54 行，改一句就能看到 agent 的脾气变了，是门槛最低的「改一处就有反馈」。
 - **直接当库 import。** 顶层导出了 `Agent`、`LLM`、`Config`，能嵌进你自己的程序：
 
 ```python

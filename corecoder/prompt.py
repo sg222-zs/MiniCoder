@@ -12,12 +12,22 @@ task, present the plan as a numbered list and stop. Do not execute any of it
 until the user approves."""
 
 
-def system_prompt(tools) -> str:
+# appended when CORECODER_REPO_MAP is on; the map itself is built by repomap.py
+REPO_MAP_PROMPT = """\
+# Repository map
+Top-level classes and functions per file, generated when the session started.
+It can be stale after edits: confirm with search_code, grep or read_file before relying on it.
+```
+{repo_map}
+```"""
+
+
+def system_prompt(tools, repo_map: str | None = None) -> str:
     cwd = os.getcwd()
     tool_list = "\n".join(f"- **{t.name}**: {t.description}" for t in tools)
     uname = platform.uname()
 
-    return f"""\
+    prompt = f"""\
 You are CoreCoder, an AI coding assistant running in the user's terminal.
 You help with software engineering: writing code, fixing bugs, refactoring, explaining code, running commands, and more.
 
@@ -39,3 +49,6 @@ You help with software engineering: writing code, fixing bugs, refactoring, expl
 7. **Respect existing style.** Match the project's coding conventions.
 8. **Ask when unsure.** If the request is ambiguous, ask for clarification rather than guessing.
 """
+    if repo_map:
+        prompt += "\n" + REPO_MAP_PROMPT.format(repo_map=repo_map) + "\n"
+    return prompt

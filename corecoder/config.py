@@ -44,6 +44,10 @@ def _choice(name: str, default: str, allowed: tuple[str, ...]) -> str:
     return value
 
 
+def _flag(name: str) -> bool:
+    return (os.getenv(name) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 @dataclass
 class Config:
     model: str = "gpt-5.5"
@@ -59,6 +63,9 @@ class Config:
     sandbox: str = "off"  # off | docker
     sandbox_image: str = "python:3.12-slim"
     sandbox_network: str = "none"  # none | bridge
+    # C: retrieval-based code search and the optional repository map
+    code_search: bool = False
+    repo_map: bool = False
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -89,4 +96,6 @@ class Config:
             sandbox_image=os.getenv("CORECODER_SANDBOX_IMAGE") or "python:3.12-slim",
             # "host" is deliberately not offered: it would undo the isolation
             sandbox_network=_choice("CORECODER_SANDBOX_NETWORK", "none", ("none", "bridge")),
+            code_search=_flag("CORECODER_CODE_SEARCH"),
+            repo_map=_flag("CORECODER_REPO_MAP"),
         )

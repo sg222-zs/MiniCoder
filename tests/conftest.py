@@ -24,9 +24,12 @@ def _pricing_isolated(tmp_path, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _sandbox_env_isolated(monkeypatch):
-    """A CORECODER_SANDBOX exported in the developer's shell must not make
-    CLI tests try to start Docker."""
-    for name in ("CORECODER_SANDBOX", "CORECODER_SANDBOX_IMAGE", "CORECODER_SANDBOX_NETWORK"):
+    """Feature switches exported in the developer's shell must not leak into
+    tests (e.g. CORECODER_SANDBOX would make CLI tests try to start Docker)."""
+    for name in (
+        "CORECODER_SANDBOX", "CORECODER_SANDBOX_IMAGE", "CORECODER_SANDBOX_NETWORK",
+        "CORECODER_CODE_SEARCH", "CORECODER_REPO_MAP",
+    ):
         monkeypatch.delenv(name, raising=False)
 
 

@@ -21,6 +21,7 @@ from .hooks import load_hooks
 from .llm import LLM, LiteLLM
 from .mcp import load_mcp_tools
 from .permissions import DEFAULT_STORE, Permission
+from .repomap import RepoIndex
 from .sandbox import DockerRunner, SandboxError
 from .session import (
     SavedSession,
@@ -36,6 +37,7 @@ from .session import (
     tool_activity,
 )
 from .tools import ALL_TOOLS, BashTool
+from .tools.search_code import SearchCodeTool
 
 console = Console()
 err_console = Console(stderr=True)
@@ -369,12 +371,18 @@ def main():
     if runner is not None:
         # a fresh BashTool, never a mutated ALL_TOOLS singleton
         tools = [BashTool(runner=runner) if t.name == "bash" else t for t in tools]
+    # one index serves both the search tool and the startup repo map
+    index = RepoIndex(os.getcwd()) if (config.code_search or config.repo_map) else None
+    if config.code_search:
+        tools.insert(len(ALL_TOOLS), SearchCodeTool(index))
+    repo_map = index.repo_map() if config.repo_map else None
     agent = Agent(
         llm=llm,
         tools=tools,
         max_context_tokens=config.max_context_tokens,
         permission=permission,
         hooks=load_hooks(),
+        repo_map=repo_map,
     )
 
     if saved is not None:
