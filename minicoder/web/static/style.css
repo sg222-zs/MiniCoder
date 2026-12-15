@@ -132,6 +132,20 @@ details > summary::-webkit-details-marker { display: none; }
 #composer .row { margin-top: 8px; font-size: 13px; color: var(--dim); }
 #model { width: 11.5em; min-width: 0; padding: 3px 6px; margin-left: -6px; border: 1px solid transparent; border-radius: 6px; background: none; font-size: 13px; }
 #model:hover, #model:focus { border-color: var(--line); }
+#mode { position: relative; flex: none; }
+#mode-button { padding-inline: 6px; }
+#mode-button::after { content: "▾"; margin-left: 4px; font-size: 11px; }
+#mode-button[data-mode=full] { color: var(--bad); }
+#mode-menu {
+  position: absolute; bottom: calc(100% + 8px); left: -8px; z-index: 1; width: min(340px, calc(100vw - 48px)); padding: 6px;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--bg); box-shadow: 0 4px 20px rgb(0 0 0 / .15);
+}
+#mode-menu button { display: block; width: 100%; padding: 7px 10px; border: 0; background: none; text-align: left; white-space: normal; }
+#mode-menu button:hover, #mode-menu button:focus-visible { background: var(--panel); }
+#mode-menu button[aria-checked=true] strong { color: var(--accent); }
+#mode-menu strong { display: block; font-size: 14px; font-weight: 500; color: var(--text); }
+#mode-menu span { color: var(--dim); }
+#mode-menu p { margin: 6px 0 0; padding: 8px 10px 4px; border-top: 1px solid var(--line); font-size: 12px; overflow-wrap: anywhere; }
 #plan { display: flex; align-items: center; gap: 5px; flex: none; cursor: pointer; }
 #plan input { margin: 0; accent-color: var(--accent); }
 #plan:has(:checked) { color: var(--accent); }
@@ -162,6 +176,9 @@ dialog p { margin: 0 0 16px; }
   #toggle-sidebar { display: block; margin-left: -8px; }
   #scroll { padding-inline: 16px; }
   #composer { padding-inline: 12px; }
+  #composer .box { position: relative; }
+  #mode { position: static; } /* the menu is as wide as the box */
+  #mode-menu { left: -1px; right: -1px; width: auto; }
   #usage { display: none; }
   #composer .row { justify-content: space-between; }
 }

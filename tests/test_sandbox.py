@@ -342,9 +342,9 @@ def test_subagent_copy_shares_the_runner():
 
 # --- config -------------------------------------------------------------------
 
-def test_config_defaults_keep_sandbox_off():
+def test_config_defaults_do_not_start_docker():
     config = Config.from_env()
-    assert (config.sandbox, config.sandbox_image, config.sandbox_network) == ("off", "python:3.12-slim", "none")
+    assert (config.sandbox, config.sandbox_image, config.sandbox_network) == ("auto", "python:3.12-slim", "none")
 
 
 def test_config_reads_sandbox_env(monkeypatch):

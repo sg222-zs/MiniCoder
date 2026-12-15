@@ -30,13 +30,15 @@ class BackgroundBashTool(BashTool):
         "required": ["command"],
     }
 
-    def __init__(self, runner: Runner | None = None, manager: BackgroundManager | None = None):
-        super().__init__(runner)
+    def __init__(self, runner: Runner | None = None, manager: BackgroundManager | None = None, outside=None, confined=None):
+        super().__init__(runner, outside, confined)
         self.manager = manager or BackgroundManager(self.runner)
 
-    def execute(self, command: str, timeout: int | None = None, run_in_background: bool = False) -> str:
+    def execute(
+        self, command: str, timeout: int | None = None, run_in_background: bool = False, outside_sandbox: bool = False,
+    ) -> str:
         if not run_in_background:
-            return super().execute(command, timeout or 120)
+            return super().execute(command, timeout or 120, outside_sandbox)
         blocked = blocked_message(command)
         if blocked:
             return blocked
@@ -44,7 +46,7 @@ class BackgroundBashTool(BashTool):
         # stays inside it: it ends at some later moment, not in call order
         cwd = get_tracked_cwd() or os.getcwd()
         try:
-            task = self.manager.start(command, cwd, timeout or DEFAULT_TIMEOUT)
+            task = self.manager.start(command, cwd, timeout or DEFAULT_TIMEOUT, self._runner_for(outside_sandbox))
         except (BackgroundError, SandboxError, OSError) as e:
             return f"Error: background task not started: {e}"
         return (

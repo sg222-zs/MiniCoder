@@ -9,10 +9,21 @@ for a yes first. ~/.minicoder/permissions.json refines that with rules:
      "ask":   ["edit_file:*"],
      "deny":  ["read_file:~/.ssh/**", "read_file:**/secrets/**"]}
 
+How often the user is asked depends on the mode, which can change at any time:
+
+    review  the default described above, except that bash does not ask
+            while it runs in a sandbox. Leaving the sandbox asks
+    auto    also changes files in the working directory without asking
+    full    asks for nothing and uses no sandbox (--yes)
+
+A sandbox and a question are two answers to the same risk: one limits what a
+command can do, the other lets a person judge it. Where one works, the other is
+only a nuisance.
+
 A rule is `tool` or `tool:pattern`. What the pattern means depends on the tool:
 a path for the file tools, a host for web_fetch, the beginning of the command
-for bash (or, written `bash:=command`, all of it). Precedence: deny, --yes,
-ask, allow, then the default above.
+for bash (or, written `bash:=command`, all of it). Precedence: deny, full mode,
+ask, allow, then the mode's default.
 
 One principle decides every doubtful case: rules that stop a call reach wide,
 rules that let one through reach narrow.
@@ -27,7 +38,8 @@ rules that let one through reach narrow.
     bash             any part of a compound command   only commands without shell syntax
 
 File rules bind the file tools only. bash reads files too, and no pattern on
-a command line can prevent that: for real isolation there is the sandbox.
+a command line can prevent that. The sandbox can: protected() tells it which
+files the deny rules mean.
 
 When there is nobody to ask (one-shot -p mode, or a library embedding with
 no callback), a call that needs a yes is refused instead of blocking on input
@@ -43,6 +55,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
+from .sandbox import SandboxError
 from .webpage import host_of
 
 DEFAULT_STORE = Path.home() / ".minicoder" / "permissions.json"
@@ -50,6 +63,11 @@ DEFAULT_STORE = Path.home() / ".minicoder" / "permissions.json"
 FILE_READERS = frozenset({"read_file", "read_document", "grep", "glob"})
 FILE_WRITERS = frozenset({"edit_file", "write_file"})
 KINDS = ("allow", "ask", "deny")
+MODES = ("review", "auto", "full")
+# in auto mode these still ask: git runs what .git says, and .env says where
+# minicoder sends the API key when it starts. The sandbox protects them too
+CONTROL_FILES = (".git", ".env")
+MAX_WALK = 200_000  # files looked at to find those a deny rule protects
 _OTHER_TOOLS = frozenset({"search_code", "load_skill", "todo_write", "web_search", "web_fetch", "bash", "agent"})
 
 # what makes a command more than one program with its arguments
@@ -95,10 +113,12 @@ class Permission:
     CHANGES_NOTHING = READ_ONLY | {"web_fetch"}
 
     def __init__(self, ask=None, allow_all: bool = False, persist_path: Path | None = None,
-                 workspace: str | Path | None = None, readable=None):
+                 workspace: str | Path | None = None, readable=None, mode: str = "review"):
         # ask(tool_name, arguments) -> "once" | "always" | "deny"
         self.ask = ask
-        self.allow_all = allow_all
+        self.mode = "full" if allow_all else mode
+        self.sandboxed = False  # bash has a sandbox that is good enough to run in without a question
+        self.sandbox: dict = {}  # to show: "sandbox", its name, and "sandbox_problem", why it is not good enough
         self.workspace = Path(workspace).resolve() if workspace is not None else None
         # readable() -> directories outside the workspace that the agent itself
         # points the model to (skills, logs of background tasks)
@@ -113,7 +133,35 @@ class Permission:
             except (OSError, ValueError) as e:
                 self.problem = f"{persist_path}: {e}"
 
+    @property
+    def allow_all(self) -> bool:
+        return self.mode == "full"
+
     # -- deciding ----------------------------------------------------------------
+
+    def confined(self, outside_sandbox=False) -> bool:
+        """Does a bash call with this argument run in the sandbox? BashTool asks
+        the same question, so what was not approved never runs outside."""
+        return self.sandboxed and self.mode != "full" and not outside_sandbox
+
+    def _needs_no_question(self, tool_name: str, arguments: dict) -> bool:
+        """The default of the current mode, for a call that no rule covers."""
+        if tool_name in self.READ_ONLY:
+            return not self.outside(tool_name, arguments)
+        if tool_name == "bash":
+            return self.confined(arguments.get("outside_sandbox"))
+        if self.mode != "auto":
+            return False
+        if tool_name in FILE_WRITERS:
+            return self.workspace is not None and not self.outside(tool_name, arguments) \
+                and not self._is_control_file(tool_name, arguments)
+        return tool_name == "agent"  # each of its calls is checked by itself
+
+    def _is_control_file(self, tool_name: str, arguments: dict) -> bool:
+        path = _path_of(tool_name, arguments)
+        if path is None:
+            return True
+        return any(part.lower() in CONTROL_FILES for part in _resolve(path).relative_to(self.workspace).parts)
 
     def check(self, tool_name: str, arguments: dict) -> str | None:
         """Decide one call. None lets it through; a string is the refusal
@@ -131,7 +179,7 @@ class Permission:
         if self.allow_all:
             return None
         if self._stopped_by("ask", tool_name, arguments) is None:
-            if tool_name in self.READ_ONLY and not self.outside(tool_name, arguments):
+            if self._needs_no_question(tool_name, arguments):
                 return None
             if any(self._allows(rule, tool_name, arguments) for rule in self.rules["allow"]):
                 return None
@@ -142,6 +190,8 @@ class Permission:
                 reason = "sends a request to a site no rule allows"
             elif tool_name in self.READ_ONLY:
                 reason = "needs the user's approval"
+            elif tool_name == "bash" and self.sandboxed and arguments.get("outside_sandbox"):
+                reason = "would leave the sandbox"
             else:
                 reason = "mutates state"
             return (
@@ -257,6 +307,55 @@ class Permission:
             return real.is_relative_to(real_base) or not self._is_outside(real)
 
         return is_visible
+
+    def protected(self) -> tuple[list[str], list[str]]:
+        """What the deny rules mean for a program that opens files by itself:
+        the paths to hide, and those not to change. Only paths that exist.
+
+        Rules without a directory (`.env`, `**/secrets/**`) are looked up in the
+        workspace; the rest of the disk is too large to search. Raises
+        SandboxError if the rules cannot be translated."""
+        hidden: list[str] = []
+        readonly: list[str] = []
+        for rule in self.rules["deny"]:
+            if rule.tool == "read_file":
+                if rule.pattern == "*":
+                    raise SandboxError(f'no command can work under the rule "{rule}"')
+                hidden += self._existing(rule.pattern)
+            elif rule.tool in FILE_WRITERS:
+                readonly += [str(self._base())] if rule.pattern == "*" else self._existing(rule.pattern)
+        return hidden, readonly
+
+    def _existing(self, pattern: str) -> list[str]:
+        """The files and directories a deny pattern covers, without what is below them."""
+        base = self._base()
+        regexes = _path_regexes(pattern, base, True)
+
+        def hit(path: str) -> bool:
+            return any(regex.fullmatch(Path(path).as_posix()) for regex in regexes)
+
+        fixed = re.match(r"(?:[^*?/]*/)*", pattern).group() if "/" in pattern else ""
+        if "/" in pattern and not re.search(r"[*?]", pattern.removesuffix("/**")):
+            fixed = pattern.removesuffix("/**")  # names one place
+        start = os.path.realpath(base / Path(fixed).expanduser())
+        if hit(start):
+            return [start] if os.path.exists(start) else []
+        found, level, seen = [], [start], 0
+        while level:
+            try:
+                entries = list(os.scandir(level.pop()))
+            except OSError:
+                continue
+            seen += len(entries)
+            if seen > MAX_WALK:
+                raise SandboxError(f'too many files to find those that the rule "{pattern}" protects')
+            for entry in entries:
+                real = os.path.realpath(entry.path) if entry.is_symlink() else entry.path
+                if hit(entry.path) or hit(real):
+                    found.append(real)
+                elif entry.name != ".git" and entry.is_dir(follow_symlinks=False):
+                    level.append(entry.path)
+        return found
 
     # -- remembering ---------------------------------------------------------------
 

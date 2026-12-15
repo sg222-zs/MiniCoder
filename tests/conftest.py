@@ -52,9 +52,16 @@ def _sandbox_env_isolated(monkeypatch):
         "MINICODER_GOAL_MAX_BLOCKS", "MINICODER_JUDGE_MODEL", "MINICODER_MEMORY",
         "MINICODER_SKILLS", "MINICODER_SAFE_PARALLEL", "MINICODER_BACKGROUND",
         "MINICODER_AUTOSAVE", "MINICODER_PROJECT_DOC",
-        "MINICODER_WEB", "MINICODER_SEARCH", "MINICODER_SEARXNG_URL", "MINICODER_DOCS",
+        "MINICODER_WEB", "MINICODER_SEARCH", "MINICODER_SEARXNG_URL", "MINICODER_DOCS", "MINICODER_MODE",
     ):
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_local_sandbox(monkeypatch):
+    """In-process CLI tests must not depend on what this machine offers. Those
+    that start a real minicoder do get its sandbox, if there is one."""
+    monkeypatch.setattr(cli, "_start_local_sandbox", lambda permission: None)
 
 
 def get_tool(name: str):

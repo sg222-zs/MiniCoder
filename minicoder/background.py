@@ -90,8 +90,9 @@ class BackgroundManager:
 
     # -- starting and finishing ------------------------------------------------
 
-    def start(self, command: str, cwd: str, timeout: int = DEFAULT_TIMEOUT) -> Task:
-        """Spawn the command. Raises BackgroundError, SandboxError or OSError."""
+    def start(self, command: str, cwd: str, timeout: int = DEFAULT_TIMEOUT, runner=None) -> Task:
+        """Spawn the command, on `runner` if it is not the usual one. Raises
+        BackgroundError, SandboxError or OSError."""
         with self._changed:
             if len(self.running()) >= self.max_running:
                 raise BackgroundError(
@@ -103,7 +104,7 @@ class BackgroundManager:
             task_id = f"bg_{self._counter}"
             log = self._log_dir / f"{task_id}.log"
             with log.open("wb") as out:
-                proc, kill = self.runner.spawn(command, cwd=cwd, timeout=timeout, stdout=out)
+                proc, kill = (runner or self.runner).spawn(command, cwd=cwd, timeout=timeout, stdout=out)
             task = self._tasks[task_id] = Task(task_id, command, timeout, log, proc, kill)
         threading.Thread(target=self._watch, args=(task,), name=task_id, daemon=True).start()
         return task

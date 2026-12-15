@@ -28,7 +28,7 @@ from ..tools.edit import unified_diff
 from .engine import Engine, coalesce
 
 STATIC = Path(__file__).parent / "static"
-FORWARDED = {"user_message", "approval_response", "interrupt", "set_plan_mode", "set_model", "undo"}
+FORWARDED = {"user_message", "approval_response", "interrupt", "set_plan_mode", "set_mode", "set_model", "undo"}
 HELLO_TIMEOUT = 5  # seconds an unidentified connection may stay open
 MAX_FILE = 256 * 1024  # larger files are listed without a diff
 

@@ -9,6 +9,7 @@ engine this way; `echo '{"type": "user_message", "text": "hi"}' | minicoder
     {"type": "approval_response", "request_id": "...", "decision": "once|always|deny"}
     {"type": "interrupt"}                          stop the running turn
     {"type": "set_plan_mode", "enabled": true}     at once, also mid-turn
+    {"type": "set_mode", "mode": "review|auto|full"}   from the next tool call on
     {"type": "set_model", "model": "..."}          from the next model call on
     {"type": "undo"}                               after the turns queued before it
     {"type": "shutdown"}                           interrupt, then exit
@@ -36,6 +37,7 @@ from pathlib import Path
 
 from .checkpoints import pending, undo
 from .events import EventStream
+from .permissions import MODES
 from .tools.edit import unified_diff
 
 PROTOCOL_VERSION = 1
@@ -77,14 +79,15 @@ class Server:
         self._armed = False  # the main thread is in a turn and may be interrupted
         self._eof = self._closing = self._gone = False
         self._exit_code = 0
-        self._agent = self._runner = None
+        self._agent, self._runners = None, ()
 
     # -- main thread ---------------------------------------------------------------
 
-    def run(self, agent, runner=None, save=None, **info) -> int:
+    def run(self, agent, *runners, save=None, **info) -> int:
         """Serve until shutdown or the end of stdin. Returns the exit code.
+        runners: the InterruptibleRunners that commands may be running on.
         save() runs after every turn and returns the session ID if it worked."""
-        self._agent, self._runner = agent, runner
+        self._agent, self._runners = agent, [r for r in runners if r is not None]
         agent.check_interrupt = self.check
         handlers = {
             signal.SIGINT: signal.signal(signal.SIGINT, self._on_sigint),
@@ -92,7 +95,8 @@ class Server:
         }
         try:
             self.events.emit("ready", protocol=PROTOCOL_VERSION, model=agent.llm.model, cwd=os.getcwd(),
-                             plan_mode=agent.plan_mode, messages=len(agent.messages), **info)
+                             plan_mode=agent.plan_mode, mode=agent.permission.mode if agent.permission else "full",
+                             messages=len(agent.messages), **info)
             threading.Thread(target=self._read_loop, name="stdin", daemon=True).start()
             while (command := self._commands.get()) is not None and not self._closing:
                 if command["type"] == "undo":
@@ -119,8 +123,8 @@ class Server:
         with self._lock:  # an interrupt() halfway through completes first
             self._unfinished -= 1
             self._requested = self._cancelled = False
-            if self._runner is not None:
-                self._runner.resume()
+            for runner in self._runners:
+                runner.resume()
         # normally chat() has done this; not if the interrupt hit its last lines
         self.events.end_turn("interrupted")
 
@@ -168,8 +172,8 @@ class Server:
             self._cancelled = True
             for answer in list(self._approvals.values()):
                 answer.put(None)
-            if self._runner is not None:
-                self._runner.kill_running()
+            for runner in self._runners:
+                runner.kill_running()
 
     def shutdown(self) -> None:
         self._closing = True
@@ -187,7 +191,10 @@ class Server:
             self.events.emit("approval_requested", request_id=request_id, name=name, arguments=arguments,
                              preview=change_preview(name, arguments),
                              always=permission.always_rule(name, arguments),
-                             outside=permission.outside(name, arguments))
+                             outside=permission.outside(name, arguments),
+                             # does bash leave a sandbox? False also if there is none to leave
+                             leaves_sandbox=name == "bash" and permission.sandboxed and not permission.confined(
+                                 arguments.get("outside_sandbox")))
             if self._cancelled:
                 self.check()
             # registered before this look at _eof, and _read_loop sets _eof
@@ -260,6 +267,13 @@ class Server:
                 return "set_plan_mode needs a boolean 'enabled'"
             self._agent.plan_mode = command["enabled"]
             self.events.emit("plan_mode_changed", enabled=command["enabled"])
+        elif kind == "set_mode":
+            if command.get("mode") not in MODES:
+                return f"set_mode needs a 'mode': {', '.join(MODES)}"
+            if self._agent.permission is None:
+                return "this session has no permissions to set a mode for"
+            self._agent.permission.mode = command["mode"]
+            self.events.emit("mode_changed", mode=command["mode"])
         elif kind == "set_model":
             model = command.get("model")
             if not isinstance(model, str) or not model.strip():

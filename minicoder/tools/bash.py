@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import threading
+from collections.abc import Callable
 from typing import ClassVar
 
 from ..sandbox import HostRunner, Runner, SandboxError
@@ -52,6 +53,17 @@ _DANGEROUS_PATTERNS = [
     (r"\bwget\b.*\|\s*(sudo\s+)?(ba)?sh\b", "pipe wget to shell"),
 ]
 
+OUTSIDE_PARAMETER = {
+    "type": "boolean",
+    "description": "Run outside the sandbox. The user is asked first, so only for commands that cannot work inside it",
+}
+
+# how a command that met the sandbox's boundary usually fails
+_BOUNDARY_SIGNS = re.compile(
+    r"Read-only file system|EROFS|Operation not permitted|Permission denied|Network is unreachable|resolve host|"
+    r"name resolution|nodename nor servname|EAI_AGAIN|ENOTFOUND|Cannot connect to the Docker daemon"
+)
+
 
 class BashTool(Tool):
     name = "bash"
@@ -74,15 +86,28 @@ class BashTool(Tool):
         "required": ["command"],
     }
 
-    def __init__(self, runner: Runner | None = None):
+    def __init__(
+        self, runner: Runner | None = None, outside: Runner | None = None,
+        confined: Callable[[bool], bool] | None = None,
+    ):
+        """outside: where a command goes that leaves the sandbox `runner`; None
+        if none may. confined(outside_sandbox) decides it, see Permission."""
         # HostRunner reproduces the original behavior. Subagents copy.copy
         # this tool, so they share the runner (and its container).
         self.runner = runner or HostRunner()
+        self.outside = outside
+        self.confined = confined or (lambda outside_sandbox: not outside_sandbox)
         note = getattr(self.runner, "description_note", "")
         if note:
             self.description = type(self).description + note
+        if outside is not None:
+            properties = {**self.parameters["properties"], "outside_sandbox": OUTSIDE_PARAMETER}
+            self.parameters = {**self.parameters, "properties": properties}
 
-    def execute(self, command: str, timeout: int = 120) -> str:
+    def _runner_for(self, outside_sandbox: bool) -> Runner:
+        return self.runner if self.outside is None or self.confined(outside_sandbox) else self.outside
+
+    def execute(self, command: str, timeout: int = 120, outside_sandbox: bool = False) -> str:
         # safety check
         blocked = blocked_message(command)
         if blocked:
@@ -92,7 +117,8 @@ class BashTool(Tool):
         cwd = get_tracked_cwd() or os.getcwd()
 
         try:
-            proc = self.runner.run(command, cwd=cwd, timeout=timeout)
+            runner = self._runner_for(outside_sandbox)
+            proc = runner.run(command, cwd=cwd, timeout=timeout)
 
             # track cd commands so next command runs in the right place
             if proc.returncode == 0:
@@ -100,7 +126,12 @@ class BashTool(Tool):
             out = proc.stdout
             if proc.stderr:
                 out += f"\n[stderr]\n{proc.stderr}"
-            if proc.returncode != 0:
+            # a pipe hides the exit code: `pip install x | tail` succeeds
+            if self.outside is not None and runner is self.runner and (proc.returncode != 0 or "|" in command) \
+                    and _BOUNDARY_SIGNS.search(out):
+                out += ("\n[This ran in the sandbox. If that is why it failed, call it again with "
+                        "outside_sandbox=true.]")
+            if proc.returncode != 0:  # stays last, events.py looks for it there
                 out += f"\n[exit code: {proc.returncode}]"
             # keep head + tail to preserve the most useful info
             if len(out) > 15_000:
@@ -113,8 +144,10 @@ class BashTool(Tool):
         except subprocess.TimeoutExpired:
             return f"Error: timed out after {timeout}s"
         except SandboxError as e:
-            # never retried on the host: the sandbox fails closed
-            return f"Error: sandbox: {e}"
+            # never retried on the host: the sandbox fails closed. A directory
+            # it does not have would fail every later command as well
+            set_tracked_cwd(os.getcwd())
+            return f"Error: sandbox: {e}. The next command starts in {os.getcwd()}."
         except Exception as e:  # noqa: BLE001
             # anything else from the OS (spawn failure etc.) also comes back as text
             return f"Error running command: {e}"

@@ -1,4 +1,5 @@
-"""Where bash commands run: the host (default) or a Docker sandbox.
+"""Where bash commands run: the host or a Docker sandbox. The light sandbox,
+which needs no Docker, is in local_sandbox.py.
 
 The regex blacklist in tools/bash.py only catches slips of the hand;
 `python -c "import shutil; shutil.rmtree(...)"` walks right past it. A
@@ -28,7 +29,7 @@ import subprocess
 import tempfile
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Protocol
 
@@ -157,6 +158,7 @@ class DockerRunner:
         memory: str = "2g",
         cpus: str = "2",
         pids_limit: int = 256,
+        mounts: Sequence[str] = (),
         docker: str = "docker",
         exec_fn: Callable[..., subprocess.CompletedProcess] = subprocess.run,
         clock: Callable[[], float] = time.monotonic,
@@ -168,6 +170,7 @@ class DockerRunner:
         self.memory = memory
         self.cpus = cpus
         self.pids_limit = pids_limit
+        self.mounts = mounts  # further arguments that cover parts of the workspace, see Boundary
         self.docker = docker
         self._exec = exec_fn
         self._clock = clock
@@ -204,7 +207,7 @@ class DockerRunner:
             # the host uid usually has no passwd entry in the image; give it a
             # writable HOME so pip falls back to a --user install
             "-e", "HOME=/tmp",
-            "-v", f"{self.workspace}:{self.workspace}",
+            "-v", f"{self.workspace}:{self.workspace}", *self.mounts,
             "-w", self.workspace,
             self.image, "sleep", "infinity",
         ]

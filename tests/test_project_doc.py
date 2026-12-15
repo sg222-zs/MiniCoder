@@ -14,6 +14,7 @@ from minicoder.tools.agent import AgentTool
 def repo(tmp_path):
     root = tmp_path / "repo"
     (root / ".git").mkdir(parents=True)
+    (root / ".git" / "HEAD").write_text("ref: refs/heads/main")
     (root / "pkg" / "deep").mkdir(parents=True)
     (tmp_path / "AGENTS.md").write_text("outside")
     (root / "AGENTS.md").write_text("root rule")
@@ -32,6 +33,11 @@ def test_files_run_from_git_root_to_cwd(repo):
 def test_worktree_git_file_marks_the_root(repo):
     (repo / "pkg" / ".git").write_text("gitdir: elsewhere")
     assert find_project_docs(str(repo / "pkg" / "deep")) == [repo / "pkg" / "deep" / "AGENTS.md"]
+
+
+def test_an_empty_git_directory_is_not_a_repository(repo):
+    (repo / "pkg" / "deep" / ".git").mkdir()  # what the sandbox puts where there is none
+    assert find_project_docs(str(repo / "pkg" / "deep"))[0] == repo / "AGENTS.md"
 
 
 def test_without_git_only_cwd_counts(tmp_path):

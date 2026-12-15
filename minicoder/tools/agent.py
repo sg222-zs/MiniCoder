@@ -96,7 +96,7 @@ class AgentTool(Tool):
             if isinstance(original, BackgroundBashTool):
                 # results are delivered to the parent's conversation, and a
                 # worker may be gone by then: workers run bash in the foreground
-                original = BashTool(runner=original.runner)
+                original = BashTool(original.runner, original.outside, original.confined)
             tool = copy.copy(original)
             if isinstance(tool, TodoWriteTool):
                 tool._tasks = []

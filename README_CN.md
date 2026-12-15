@@ -28,13 +28,14 @@
 - **扩展**：MCP 服务器、Skills、Hooks、`AGENTS.md`
 
 **安全和成本**
-- **Docker 沙箱**：bash 在断网、非 root 的容器里执行；Docker 不可用时直接报错，不会退回本机
-- **审批和权限规则**：改文件、跑命令、打开网页、读工作目录以外的文件，默认都要你确认；可以按路径、命令、域名写规则
+- **轻量沙箱**：命令在断网、只能写工作目录的沙箱里直接运行，凭据不可见；要离开沙箱时先问你。Linux 用 bubblewrap，macOS 用 Seatbelt，没有沙箱时逐条询问。也可以换成 Docker
+- **三档权限模式**：请求批准、自动、完全放行，对话中途可以切换
+- **审批和权限规则**：改文件、离开沙箱、打开网页、读工作目录以外的文件，默认都要你确认；可以按路径、命令、域名写规则
 - **费用上限**：发送请求之前先估算，可能超出预算就不发
 
 ## 快速开始
 
-需要 Python 3.10 以上，以及一个兼容 OpenAI 接口的模型服务。支持 Linux、macOS 和 Windows：Windows 上请先安装 [Git for Windows](https://gitforwindows.org/)，bash 命令通过它执行；Docker 沙箱只支持 Linux 和 macOS。
+需要 Python 3.10 以上，以及一个兼容 OpenAI 接口的模型服务。支持 Linux、macOS 和 Windows：Windows 上请先安装 [Git for Windows](https://gitforwindows.org/)，bash 命令通过它执行。沙箱只支持 Linux 和 macOS，Linux 上需要安装 `bubblewrap`（例如 `sudo apt install bubblewrap`）。
 
 ```bash
 git clone https://github.com/sg222-zs/code-agent
@@ -52,7 +53,7 @@ export MINICODER_MODEL=deepseek-flash
 ```bash
 minicoder-web                                 # 网页界面，自动打开浏览器
 minicoder                                     # 命令行对话，/help 查看全部命令
-minicoder -p "给 parse_config() 加上错误处理" --yes   # 执行一次就退出；--yes 表示不再逐项确认
+minicoder -p "给 parse_config() 加上错误处理" --yes   # 执行一次就退出；--yes 表示完全放行
 minicoder --demo                              # 离线演示，不需要 API key
 ```
 
@@ -62,7 +63,8 @@ minicoder --demo                              # 离线演示，不需要 API key
 
 | 环境变量 | 作用 |
 |---|---|
-| `MINICODER_SANDBOX=docker` | bash 在 Docker 容器里执行。需要联网时加 `MINICODER_SANDBOX_NETWORK=bridge` |
+| `MINICODER_MODE=auto` | 启动时的权限模式：`review`（默认）、`auto`、`full` |
+| `MINICODER_SANDBOX=docker` | 用 Docker 容器代替轻量沙箱。需要联网时加 `MINICODER_SANDBOX_NETWORK=bridge`，命令会改为逐条询问。`off` 表示不用沙箱，逐条询问 |
 | `MINICODER_CODE_SEARCH=1` | 增加 `search_code` 检索工具 |
 | `MINICODER_REPO_MAP=1` | 把仓库地图放进 system prompt |
 | `MINICODER_MEMORY=1` | 跨会话记忆，用 `/memory`、`/remember` 管理 |
@@ -107,13 +109,23 @@ echo '{"type": "user_message", "text": "这个项目是做什么的？"}' | mini
 | `minicoder/tools/` | 内置工具：读写和修改文件、bash、glob、grep、待办、子 agent 等 |
 | `minicoder/context.py` | 三层上下文压缩 |
 | `minicoder/llm.py` | 模型接口、重试、备用模型、费用估算 |
-| `minicoder/permissions.py` | 审批和权限规则 |
+| `minicoder/permissions.py`、`local_sandbox.py` | 权限模式、审批和规则、轻量沙箱 |
 | `minicoder/webpage.py`、`documents.py` | 下载网页并提取正文、解析文档 |
 | `minicoder/events.py`、`serve.py` | 事件流和 JSONL 协议 |
 | `minicoder/web/` | 网页的服务端和页面 |
 | `minicoder/sandbox.py`、`goal.py`、`memory.py`、`repomap.py`、`skills.py`、`background.py` | 各项可选功能，一个文件一项 |
 
 每项功能为什么这么设计、放弃了哪些做法、实际测试的结果，都写在设计文档里：[基础能力](docs/改造方案.md)、[事件流和网页界面](docs/mini桌面版方案.md)。
+
+## 权限模式
+
+| 模式 | 命令 | 改工作目录里的文件 | 工作目录以外的文件、新网站、MCP |
+|---|---|---|---|
+| `review` 请求批准（默认） | 沙箱里直接跑，要出沙箱就问 | 问，显示 diff | 问 |
+| `auto` 自动 | 同上 | 直接改，可撤销 | 问 |
+| `full` 完全放行 | 不用沙箱，直接跑 | 直接改 | 直接放行 |
+
+网页里用输入框旁的菜单切换，命令行里用 `/mode`。没有沙箱时，前两档的命令逐条询问。
 
 ## 权限规则
 
@@ -127,7 +139,7 @@ echo '{"type": "user_message", "text": "这个项目是做什么的？"}' | mini
 }
 ```
 
-`deny` 优先级最高，`--yes` 也不能绕过。`read_file` 的 `deny` 对所有文件工具有效，包括搜索。
+`deny` 优先级最高，`--yes` 也不能绕过。`read_file` 的 `deny` 对所有文件工具有效，包括搜索；沙箱里的命令也看不到这些文件。
 
 ## 配置 Hooks 和 MCP
 
@@ -154,9 +166,10 @@ echo '{"type": "user_message", "text": "这个项目是做什么的？"}' | mini
 
 ## 安全边界
 
-- 不开沙箱时，bash 直接在本机执行。内置的危险命令拦截只能防手滑，不能当作安全隔离；处理不可信的代码时请打开沙箱
-- 沙箱只约束 bash。读写文件和联网的工具仍在本机运行
-- 权限规则里的路径只约束文件工具，bash 同样能读文件。要真正隔离请打开沙箱
+- 没有沙箱时，或者你批准了离开沙箱，命令直接在本机执行，能读写你能访问的一切。内置的危险命令拦截只能防手滑
+- 沙箱只约束 bash。读写文件和联网的工具、MCP 服务器、Hooks 仍在本机运行
+- 沙箱里能读到家目录里的大部分文件，只遮住常见的凭据位置。密钥放在别处时，请加绝对路径的 `deny` 规则
+- 沙箱里的命令可以改工作目录里的代码。之后你在沙箱外运行这些代码时，沙箱管不到
 - 工作目录里的文件可以不经确认读取，包括 `.env`。不想让它读的，请加 `deny` 规则
 - 网页服务只监听 `127.0.0.1`，并校验来源和启动时生成的 token。启动时打印的地址包含 token，不要分享
 
@@ -164,11 +177,11 @@ echo '{"type": "user_message", "text": "这个项目是做什么的？"}' | mini
 
 ```bash
 pip install -e ".[dev]"
-python -m pytest tests/ -q        # 不访问外网，不需要 API key；没有 Docker 时跳过沙箱集成测试
+python -m pytest tests/ -q        # 不访问外网，不需要 API key；没有 bubblewrap 或 Docker 时跳过对应的沙箱测试
 ruff check minicoder tests
 ```
 
-接下来要做的：文档知识库、多会话并行、任务集评测。进度见[方案第 10 节](docs/mini桌面版方案.md#10-进度)。
+接下来要做的：图片和文档上传、文档检索、多会话并行、任务集评测。进度见[方案第 12 节](docs/mini桌面版方案.md#12-进度)。
 
 ## 许可
 

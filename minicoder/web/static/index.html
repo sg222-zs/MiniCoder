@@ -27,7 +27,7 @@
 
     <div id="scroll">
       <div id="log" role="log" aria-label="对话"></div>
-      <p id="empty" hidden>想让它做什么？它会在这个目录里读代码、改文件、跑命令，改动之前先问你。</p>
+      <p id="empty" hidden>想让它做什么？它会在这个目录里读代码、改文件、跑命令。</p>
     </div>
 
     <div id="notice" role="alert" hidden><span></span><button type="button" hidden></button></div>
@@ -39,6 +39,10 @@
         <div class="row">
           <input id="model" list="models" aria-label="模型" title="模型，改完按 Enter" spellcheck="false" autocomplete="off">
           <datalist id="models"></datalist>
+          <div id="mode">
+            <button id="mode-button" class="quiet" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="mode-menu" title="权限模式，只对当前会话有效" disabled></button>
+            <div id="mode-menu" role="menu" aria-label="权限模式" hidden></div>
+          </div>
           <label id="plan" title="只读调查并给出计划，不做任何改动"><input type="checkbox"> 计划模式</label>
           <span id="usage"></span>
           <button id="send" type="submit">发送</button>
@@ -57,8 +61,8 @@
   </aside>
 
   <dialog id="confirm">
-    <p>当前回复还没结束，切换会话会中断它。</p>
-    <div class="row"><button type="button" value="yes">中断并切换</button><button type="button" value="" class="quiet">留在这里</button></div>
+    <p></p>
+    <div class="row"><button type="button" value="yes"></button><button type="button" value="" class="quiet"></button></div>
   </dialog>
   <div id="toast" role="status" hidden></div>
 </body>

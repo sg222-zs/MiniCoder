@@ -31,8 +31,18 @@ jobs:
           python -m pip install -U pip
           python -m pip install -e ".[dev]"
 
+      # Ubuntu 24.04 lets only programs with an AppArmor profile create user namespaces
+      - name: Enable bubblewrap
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
       - name: Run tests
         run: python -m pytest tests/ -v
+        env:
+          # the sandbox tests must run here, not be skipped (Windows has no sandbox)
+          MINICODER_REQUIRE_SANDBOX: ${{ runner.os != 'Windows' && '1' || '' }}
 
       - name: Compile
         run: python -m compileall -q minicoder tests

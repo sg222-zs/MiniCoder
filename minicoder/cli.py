@@ -27,9 +27,10 @@ from .events import RunStats
 from .goal import CLEAR_WORDS, GoalController
 from .hooks import load_hooks
 from .llm import LLM, LiteLLM
+from .local_sandbox import Boundary, LocalSandbox
 from .mcp import load_mcp_tools
 from .memory import Memory
-from .permissions import DEFAULT_STORE, Permission
+from .permissions import DEFAULT_STORE, MODES, Permission
 from .project_doc import find_project_docs, load_project_doc
 from .repomap import RepoIndex
 from .sandbox import DockerRunner, HostRunner, InterruptibleRunner, SandboxError
@@ -76,7 +77,7 @@ def _parse_args():
     p.add_argument("--serve", action="store_true",
                    help="Read commands from stdin and write events to stdout as JSON lines (for UIs and scripts)")
     p.add_argument("--stats-json", metavar="PATH", help="With --prompt, write token, cost and tool counts of the run")
-    p.add_argument("--yes", action="store_true", help="Auto-approve every tool call (for scripts and CI)")
+    p.add_argument("--yes", action="store_true", help="Full mode: approve every tool call, without a sandbox (for scripts and CI)")
     p.add_argument("--goal", metavar="CONDITION",
                    help="Completion condition an independent judge checks before the agent may stop")
     p.add_argument("--demo", action="store_true", help="Run the offline scripted demo (no API key needed)")
@@ -389,11 +390,11 @@ def main():
         max_cost_usd=config.max_cost_usd,
         on_fallback=lambda model: err_console.print(f"[dim]Using fallback model: {model}[/dim]"),
     )
-    # consent layer: ask in the REPL, refuse in one-shot mode, --yes skips it
-    # (but not the deny rules, which hold in every mode)
+    # consent layer: ask in the REPL, refuse in one-shot mode, full mode (--yes)
+    # skips it (but not the deny rules, which hold in every mode)
     own_dirs: list = []  # functions that name a directory outside cwd the model is sent to, or None
     permission = Permission(
-        allow_all=args.yes, persist_path=DEFAULT_STORE, workspace=os.getcwd(),
+        mode="full" if args.yes else config.mode, persist_path=DEFAULT_STORE, workspace=os.getcwd(),
         readable=lambda: [d for d in (get() for get in own_dirs) if d is not None],
     )
     if permission.problem:
@@ -402,24 +403,35 @@ def main():
         sys.exit(1)
     if server is not None:
         permission.ask = server.ask
-    elif not args.prompt and not args.yes:
+    elif not args.prompt:
         permission.ask = lambda name, arguments: _ask_permission(
-            name, arguments, permission.always_rule(name, arguments), permission.outside(name, arguments))
-    # start the sandbox before anything else spawns processes: if it was asked
-    # for and cannot start, stop here rather than run bash on the host
-    runner = _start_sandbox(config) if config.sandbox == "docker" else None
+            name, arguments, permission.always_rule(name, arguments), permission.outside(name, arguments),
+            leaves_sandbox=permission.sandboxed and not permission.confined(arguments.get("outside_sandbox")))
+    # start the sandbox before anything else spawns processes: if Docker was
+    # asked for and cannot start, stop here rather than run bash on the host
+    # with nobody to leave full mode later, the light one would never be used
+    if config.sandbox == "docker":
+        runner = _start_docker(config, permission)
+    elif config.sandbox == "auto" and not (args.prompt and permission.allow_all):
+        runner = _start_local_sandbox(permission)
+    else:
+        runner = None
+    # nothing leaves Docker, in no mode: whoever asked for it wants it always
+    outside = HostRunner() if isinstance(runner, LocalSandbox) else None
     if server is not None:
         runner = InterruptibleRunner(runner or HostRunner())
+        outside = InterruptibleRunner(outside) if outside is not None else None
     tools = [*ALL_TOOLS, *load_mcp_tools()]
     if runner is not None:
         # a fresh BashTool, never a mutated ALL_TOOLS singleton
-        tools = [BashTool(runner=runner) if t.name == "bash" else t for t in tools]
+        tools = [BashTool(runner, outside, permission.confined) if t.name == "bash" else t for t in tools]
     searches = {"grep": GrepTool, "glob": GlobTool}
     tools = [searches[t.name](visible=permission.visible) if t.name in searches else t for t in tools]
     if config.background:
         manager = _background_manager(runner or HostRunner(), one_shot=bool(args.prompt))
         own_dirs.append(lambda: manager.log_dir)
-        tools = [BackgroundBashTool(runner=manager.runner, manager=manager) if t.name == "bash" else t for t in tools]
+        tools = [BackgroundBashTool(manager.runner, manager, outside, permission.confined) if t.name == "bash" else t
+                 for t in tools]
     # one index serves both the search tool and the startup repo map
     index = RepoIndex(os.getcwd(), visible=permission.visible) if (config.code_search or config.repo_map) else None
     if config.code_search:
@@ -473,7 +485,7 @@ def main():
         return
 
     if server is not None:
-        sys.exit(_serve(server, agent, runner, config, saved))
+        sys.exit(_serve(server, agent, (runner, outside), config, saved))
 
     # interactive REPL
     if saved is not None:
@@ -481,13 +493,14 @@ def main():
     _repl(agent, config)
 
 
-def _serve(server: Server, agent: Agent, runner, config: Config, saved: SavedSession | None) -> int:
+def _serve(server: Server, agent: Agent, runners, config: Config, saved: SavedSession | None) -> int:
+    sandbox = {"sandbox": None, **agent.permission.sandbox}
     if not config.autosave:
-        return server.run(agent, runner, session_id=None)
+        return server.run(agent, *runners, session_id=None, **sandbox)
     # the client hears the ID before the first turn, so it can list the session
     session_id = saved.session_id if saved is not None else _new_session_id()
     checkpoints.use_session(session_id)
-    return server.run(agent, runner, save=lambda: _autosave(agent, session_id), session_id=session_id)
+    return server.run(agent, *runners, save=lambda: _autosave(agent, session_id), session_id=session_id, **sandbox)
 
 
 def _autosave(agent: Agent, session_id: str | None) -> str | None:
@@ -520,9 +533,37 @@ def _web_tools(config: Config) -> list:
     return [WebFetchTool(), *([WebSearchTool(search)] if search else [])]
 
 
-def _start_sandbox(config: Config) -> DockerRunner:
+def _start_local_sandbox(permission: Permission) -> LocalSandbox | None:
+    """What the operating system offers. Without it every command asks first,
+    so nothing runs on the host that the user has not seen."""
+    if os.name == "nt":
+        return None
+    runner = LocalSandbox(os.getcwd(), permission.protected)
+    try:
+        runner.start()
+    except SandboxError as e:
+        permission.sandbox = {"sandbox_problem": str(e)}
+        return None
+    permission.sandboxed, permission.sandbox = True, {"sandbox": runner.name}
+    # like for Docker below: a `kill` must not leave the private /tmp behind
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    return runner
+
+
+def _start_docker(config: Config, permission: Permission) -> DockerRunner:
     """Start the per-session container, or exit: the sandbox fails closed."""
-    runner = DockerRunner(os.getcwd(), image=config.sandbox_image, network=config.sandbox_network)
+    boundary = Boundary(os.getcwd(), permission.protected)
+    info = permission.sandbox = {"sandbox": "Docker"}
+    try:
+        mounts = boundary.docker_mounts()
+        # with a network, a command could send away what it reads
+        permission.sandboxed = config.sandbox_network == "none"
+        if not permission.sandboxed:
+            info["sandbox_problem"] = "the container has network access"
+    except (SandboxError, OSError) as e:
+        mounts, info["sandbox_problem"] = [], str(e)
+    atexit.register(boundary.clean_up)
+    runner = DockerRunner(os.getcwd(), image=config.sandbox_image, network=config.sandbox_network, mounts=mounts)
     err_console.print(f"Starting Docker sandbox ({config.sandbox_image}, network={config.sandbox_network})...", style="dim", markup=False)
     try:
         runner.start()
@@ -677,10 +718,14 @@ def _printable(text: str) -> str:
     return "".join(c if c.isprintable() else "?" for c in text)
 
 
-def _ask_permission(tool_name: str, arguments: dict, always: str | None = None, outside: bool = False) -> str:
+def _ask_permission(
+    tool_name: str, arguments: dict, always: str | None = None, outside: bool = False, leaves_sandbox: bool = False,
+) -> str:
     """REPL consent prompt. Anything but a clear yes counts as a no.
     always: the rule that an "always" answer would add, if there is one."""
     console.print(f"\n[bold yellow]permission requested:[/] [cyan]{tool_name}[/cyan]({escape(_brief(arguments))})")
+    if leaves_sandbox:
+        console.print(_printable(f"  outside the sandbox: {arguments.get('command')}"), markup=False, soft_wrap=True)
     if tool_name == "web_fetch" or outside:
         # what is being approved must not be hidden by the shortening above
         target = arguments.get("url") or arguments.get("file_path") or arguments.get("path")
@@ -704,7 +749,8 @@ def _run_once(agent: Agent, prompt: str):
     """Non-interactive: run one prompt and exit."""
     perm = agent.permission
     if perm is not None and perm.ask is None and not perm.allow_all:
-        console.print("[dim]one-shot mode: mutating tools are refused unless a rule allows them or you pass --yes[/dim]")
+        console.print("[dim]one-shot mode: tools that would ask are refused unless a rule allows them or you pass --yes\n"
+                      f"{escape(_mode_text(perm))}[/dim]")
 
     def on_token(tok):
         print(tok, end="", flush=True)
@@ -733,20 +779,49 @@ def _run_once(agent: Agent, prompt: str):
             sys.exit(GOAL_EXIT_CODES[goal.status])
 
 
+def _mode_text(perm: Permission | None) -> str:
+    """What the current mode means on this machine."""
+    sandbox = perm.sandbox if perm is not None else {}
+    if perm is None or perm.mode == "full":
+        return "full: nothing asks first" + (", commands run in Docker" if sandbox.get("sandbox") == "Docker" else "")
+    edits = "file changes ask first" if perm.mode == "review" else "file changes here do not ask"
+    if perm.sandboxed:
+        return f"{perm.mode}: {edits}, commands run in a sandbox ({sandbox.get('sandbox')})"
+    problem = sandbox.get("sandbox_problem")
+    return f"{perm.mode}: {edits}, commands ask first" + (f" ({problem})" if problem else "")
+
+
+def _mode_command(perm: Permission | None, arg: str) -> None:
+    """/mode, /mode <name>."""
+    if arg and (perm is None or arg not in MODES):
+        console.print(f"Usage: /mode {'|'.join(MODES)}", style="yellow", markup=False)
+        return
+    if arg == "full" and perm.mode != "full":
+        console.print("Full mode asks for nothing and runs commands without the sandbox. Only deny rules still hold.",
+                      style="yellow", markup=False)
+        try:
+            if pt_prompt("  Switch to full mode? [y/N]: ").strip().lower() not in ("y", "yes"):
+                return
+        except (EOFError, KeyboardInterrupt):
+            return
+    if arg:
+        perm.mode = arg
+    console.print(f"Mode: {_mode_text(perm)}", markup=False, soft_wrap=True)
+
+
 def _repl(agent: Agent, config: Config, *, session_id: str | None = None):
     if session_id is None:
         session_id = getattr(agent, "session_id", None)
     """Interactive read-eval-print loop."""
     cwd = Path.cwd()
     perm = agent.permission
-    mode = "auto-approve every tool call (--yes)" if (perm and perm.allow_all) else "ask before mutating tools"
     mcp_count = sum(1 for t in agent.tools if t.name.startswith("mcp__"))
     skill_tool = next((t for t in agent.tools if isinstance(t, LoadSkillTool) and t.loader), None)
     console.print(Panel(
         f"[bold]MiniCoder[/bold] v{__version__}\n"
         f"Model: [cyan]{config.model}[/cyan]"
         + (f"  Base: [dim]{config.base_url}[/dim]" if config.base_url else "")
-        + f"\nPermissions: [cyan]{mode}[/cyan]"
+        + f"\nMode: [cyan]{escape(_mode_text(perm))}[/cyan]"
         + (f"\nHooks: [cyan]{len(agent.hooks.pre)} pre, {len(agent.hooks.post)} post[/cyan]"
            " from ~/.minicoder/hooks.json" if agent.hooks else "")
         + (f"\nMCP: [cyan]{mcp_count} tools[/cyan] from ~/.minicoder/mcp.json" if mcp_count else "")
@@ -809,6 +884,9 @@ def _repl(agent: Agent, config: Config, *, session_id: str | None = None):
                 )
             else:
                 console.print("[yellow]Plan mode off.[/yellow]")
+            continue
+        if user_input == "/mode" or user_input.startswith("/mode "):
+            _mode_command(perm, user_input[len("/mode"):].strip().lower())
             continue
         if user_input == "/memory" or user_input.startswith("/memory "):
             _memory_command(agent, user_input[len("/memory"):].strip())
@@ -1015,6 +1093,7 @@ def _show_help():
         "  /diff          Show files modified this session\n"
         "  /undo          Revert the most recent file change\n"
         "  /plan          Toggle plan mode: read-only, then a plan to approve\n"
+        "  /mode          Show the permission mode; /mode review, auto or full switches it\n"
         "  /goal <cond>   Work until an independent judge confirms the condition\n"
         "  /goal          Show the goal; /goal clear drops it\n"
         "  /memory        List memories; /memory recalled shows what the last turn used\n"

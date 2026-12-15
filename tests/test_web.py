@@ -53,6 +53,7 @@ def replies(monkeypatch):
         if name.startswith(("MINICODER_", "OPENAI_")):
             monkeypatch.delenv(name)
     monkeypatch.setenv("OPENAI_API_KEY", "test")
+    monkeypatch.setenv("MINICODER_SANDBOX", "off")  # these tests need a command that asks first
     monkeypatch.setenv("OPENAI_BASE_URL", f"http://127.0.0.1:{api.server_port}/v1")
     monkeypatch.setenv("PYTHONPATH", str(Path(__file__).parent.parent))
     yield api.replies

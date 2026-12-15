@@ -16,7 +16,8 @@ def _directories(cwd: Path) -> list[Path]:
     """Git root first, cwd last. Outside a repository only cwd counts: the
     parents could be anything, e.g. a shared /tmp."""
     for root in (cwd, *cwd.parents):
-        if (root / ".git").exists():  # a directory, or a file in a worktree
+        git = root / ".git"  # a directory, or a file in a worktree
+        if git.is_file() or (git.is_dir() and any(git.iterdir())):  # empty: see Boundary in local_sandbox.py
             between = [p for p in (cwd, *cwd.parents) if p.is_relative_to(root)]
             return between[::-1]
     return [cwd]

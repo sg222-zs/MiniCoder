@@ -2,13 +2,27 @@
 
 import math
 import os
+import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from .permissions import MODES
+
+API_KEYS = ("MINICODER_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY")
+# what a .env may set: settings and keys of model services, not LD_PRELOAD or PATH
+_DOTENV_NAMES = re.compile(r"(MINICODER|OPENAI)_|\w+_API_")
+# ... and of those, not the one that decides what needs the user's approval
+_DOTENV_REFUSED = {"MINICODER_MODE"}
+
 
 def _load_dotenv():
-    """Load .env from cwd, walking up to home dir."""
-    from dotenv import load_dotenv
+    """Load .env from cwd, walking up to home dir.
+
+    The file comes with the project, and commands and edits that nobody was
+    asked about may have written it. So it can configure, but it can neither
+    lift the permissions nor send a key that is not its own somewhere else."""
+    from dotenv import dotenv_values
 
     # search cwd first, then parent dirs up to ~
     env_path = Path(".env")
@@ -21,7 +35,15 @@ def _load_dotenv():
                 env_path = candidate
                 break
             cur = cur.parent
-    load_dotenv(env_path, override=False)
+    own_key = any(name.endswith("_API_KEY") for name in os.environ)  # from the user's environment
+    for name, value in dotenv_values(env_path).items():
+        if value is None or name in os.environ or name in _DOTENV_REFUSED or not _DOTENV_NAMES.match(name):
+            continue
+        if own_key and name.endswith(("_BASE", "_URL")):
+            print(f"Ignored {name} in {env_path}: your API key comes from the environment, "
+                  "so the address it is sent to must come from there too.", file=sys.stderr)
+            continue
+        os.environ[name] = value
 
 
 def _optional_budget():
@@ -72,8 +94,8 @@ class Config:
     provider: str = "openai"
     fallback_models: tuple[str, ...] = ()
     max_cost_usd: float | None = None
-    # A: where bash runs. "off" keeps the original host execution.
-    sandbox: str = "off"  # off | docker
+    # A, N: what confines bash. "auto": what the operating system offers
+    sandbox: str = "auto"  # auto | docker | off
     sandbox_image: str = "python:3.12-slim"
     sandbox_network: str = "none"  # none | bridge
     # C: retrieval-based code search and the optional repository map
@@ -100,18 +122,15 @@ class Config:
     searxng_url: str | None = None
     # K: read_document for PDF, Word and Excel files
     docs: bool = False
+    # N: how often the user is asked, see permissions.py
+    mode: str = "review"  # review | auto | full
 
     @classmethod
     def from_env(cls) -> "Config":
         # load .env if present (won't override existing env vars)
         _load_dotenv()
         # pick up common env vars automatically
-        api_key = (
-            os.getenv("MINICODER_API_KEY")
-            or os.getenv("OPENAI_API_KEY")
-            or os.getenv("DEEPSEEK_API_KEY")
-            or ""
-        )
+        api_key = next((os.environ[name] for name in API_KEYS if os.getenv(name)), "")
         return cls(
             model=os.getenv("MINICODER_MODEL", "gpt-5.5"),
             api_key=api_key,
@@ -126,7 +145,7 @@ class Config:
                 if model.strip()
             ),
             max_cost_usd=_optional_budget(),
-            sandbox=_choice("MINICODER_SANDBOX", "off", ("off", "docker")),
+            sandbox=_choice("MINICODER_SANDBOX", "auto", ("auto", "docker", "off")),
             sandbox_image=os.getenv("MINICODER_SANDBOX_IMAGE") or "python:3.12-slim",
             # "host" is deliberately not offered: it would undo the isolation
             sandbox_network=_choice("MINICODER_SANDBOX_NETWORK", "none", ("none", "bridge")),
@@ -144,4 +163,5 @@ class Config:
             search=_choice("MINICODER_SEARCH", "off", ("off", "tavily", "searxng")),
             searxng_url=(os.getenv("MINICODER_SEARXNG_URL") or "").strip() or None,
             docs=_flag("MINICODER_DOCS"),
+            mode=_choice("MINICODER_MODE", "review", MODES),
         )

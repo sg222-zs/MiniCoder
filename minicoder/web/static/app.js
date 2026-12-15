@@ -77,6 +77,7 @@ function reset(message) {
   after = 0;
   state = {
     session: message.session_id, up: false, stopped: null, running: false, sent: false, plan: false, planned: false, live: false,
+    mode: "review", sandbox: null, sandboxProblem: "",
     text: null, thinking: null, tools: new Map(), approvals: new Map(),
   };
   log.replaceChildren();
@@ -111,6 +112,7 @@ const handlers = {
     state.up = true;
     state.session = e.session_id;
     state.plan = e.plan_mode;
+    Object.assign(state, { mode: e.mode, sandbox: e.sandbox, sandboxProblem: e.sandbox_problem ?? "" });
     $("model").value = e.model;
     refreshChanges();
     refreshSessions();
@@ -187,6 +189,7 @@ const handlers = {
     state.plan = e.enabled;
     if (!e.enabled) state.planned = false;
   },
+  mode_changed: (e) => (state.mode = e.mode),
   model_changed: (e) => ($("model").value = e.model),
   undo_finished(e) {
     const done = /^(Restored|Removed) /.test(e.message);
@@ -266,7 +269,7 @@ function finishTool({ row, arguments: args }, e) {
 }
 
 function describe(args) {
-  if (typeof args.command === "string") return `$ ${args.command}`;
+  if (typeof args.command === "string") return `$ ${args.command}${args.outside_sandbox ? "\n（申请在沙箱外运行）" : ""}`;
   return Object.entries(args).map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`).join("\n");
 }
 
@@ -296,6 +299,7 @@ function approvalCard(e) {
   };
   const button = (label, decision, props = {}) => el("button", { type: "button", onclick: decide(decision), ...props }, label);
   const title = e.preview ? `要修改 ${shorten(e.arguments.file_path)}，可以吗？`
+    : e.leaves_sandbox ? "要在沙箱外运行这条命令，可以吗？"
     : e.name === "bash" ? "要运行这条命令，可以吗？"
     : e.name === "web_fetch" ? "要打开这个网页，可以吗？"
     : e.outside ? `${e.name} 要访问工作目录以外的文件，可以吗？` : `要使用 ${e.name}，可以吗？`;
@@ -305,7 +309,8 @@ function approvalCard(e) {
   const card = el("div", { className: "approval", role: "group", "aria-label": title },
     el("p", {}, title),
     ...(e.outside && e.preview ? [el("p", { className: "warning" }, "这个文件在工作目录以外")] : []),
-    e.preview ? diffView(e.preview) : el("pre", {}, describe(e.arguments)),
+    ...(e.leaves_sandbox ? [el("p", { className: "warning" }, "它可以联网，也可以改动工作目录以外的文件")] : []),
+    e.preview ? diffView(e.preview) : el("pre", {}, e.leaves_sandbox ? `$ ${e.arguments.command}` : describe(e.arguments)),
     el("div", { className: "row" },
       button("允许一次", "once", { className: "main" }),
       ...(rule ? [button(alwaysLabel(rule), "always", { title: `以后所有会话都不再询问。添加规则：${rule}` })] : []),
@@ -402,15 +407,19 @@ $("scroll").addEventListener("click", () => toggleSidebar(false));
 async function openSession(id) {
   toggleSidebar(false);
   if (!state || (id !== null && id === state.session && state.up)) return;
-  if (state.running && !(await confirmSwitch())) return;
+  if (state.running && !(await confirmed("当前回复还没结束，切换会话会中断它。", "中断并切换", "留在这里"))) return;
   if (send({ type: "open_session", session_id: id })) input.focus();
 }
 $("new-session").onclick = () => openSession(null);
 
-function confirmSwitch() {
-  const dialog = $("confirm");
+function confirmed(question, yes, no) {
+  const dialog = $("confirm"), [yesButton, noButton] = dialog.querySelectorAll("button");
+  dialog.querySelector("p").textContent = question;
+  yesButton.textContent = yes;
+  noButton.textContent = no;
   dialog.returnValue = "";
   dialog.showModal();
+  noButton.focus(); // Enter must not be enough for the choice that cannot be taken back
   return new Promise((resolve) => (dialog.onclose = () => resolve(dialog.returnValue === "yes")));
 }
 for (const button of $("confirm").querySelectorAll("button")) button.onclick = () => $("confirm").close(button.value);
@@ -452,6 +461,53 @@ input.oninput = resize;
 $("plan").querySelector("input").onchange = (e) => {
   if (!send({ type: "set_plan_mode", enabled: e.target.checked })) e.target.checked = state.plan;
 };
+// -- permission mode: a menu rather than a <select>, so that each choice can say what it means
+
+const modeNames = { review: "请求批准", auto: "自动", full: "完全放行" };
+
+function modeText(mode) {
+  const docker = state.sandbox === "Docker", sandboxed = state.sandbox && !state.sandboxProblem;
+  if (mode === "full") return docker ? "什么都不问，命令仍在 Docker 里运行" : "什么都不问，命令不进沙箱，直接在本机运行";
+  const commands = !sandboxed ? "运行命令前先问你" : docker ? "命令在 Docker 里直接运行" : "命令在沙箱里直接运行，要离开沙箱时先问你";
+  return mode === "auto" ? `直接改工作目录里的文件，可以撤销；${commands}` : `改文件前先给你看差异；${commands}`;
+}
+
+function toggleModes(open) {
+  const menu = $("mode-menu");
+  if (open === !menu.hidden) return;
+  $("mode-button").setAttribute("aria-expanded", open);
+  menu.hidden = !open;
+  if (!open) return;
+  const status = state.sandbox ? `沙箱：${state.sandbox}${state.sandboxProblem && `（${state.sandboxProblem}）`}`
+    : state.sandboxProblem && `没有可用的沙箱：${state.sandboxProblem}`;
+  menu.replaceChildren(
+    ...Object.entries(modeNames).map(([mode, name]) => el("button", {
+      type: "button", role: "menuitemradio", "aria-checked": String(mode === state.mode), onclick: () => chooseMode(mode),
+    }, el("strong", {}, name), el("span", {}, modeText(mode)))),
+    ...(status ? [el("p", {}, status)] : []));
+  menu.querySelector("[aria-checked=true]").focus();
+}
+
+async function chooseMode(mode) {
+  toggleModes(false);
+  $("mode-button").focus();
+  if (mode === state.mode) return;
+  if (mode === "full" && !(await confirmed(
+    `完全放行以后，改文件、${state.sandbox === "Docker" ? "" : "在本机"}运行命令、打开网站都不再问你，只有 deny 规则仍然有效。`, "完全放行", "取消"))) return;
+  send({ type: "set_mode", mode });
+}
+
+$("mode-button").onclick = () => toggleModes($("mode-menu").hidden);
+$("mode").onkeydown = (e) => {
+  const items = [...$("mode-menu").querySelectorAll("button")], at = items.indexOf(document.activeElement);
+  if (e.key === "Escape" && !$("mode-menu").hidden) { toggleModes(false); $("mode-button").focus(); }
+  else if (at >= 0 && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+    e.preventDefault();
+    items.at((at + (e.key === "ArrowDown" ? 1 : -1)) % items.length).focus();
+  }
+};
+document.addEventListener("click", (e) => { if (!$("mode").contains(e.target)) toggleModes(false); });
+
 $("model").onkeydown = (e) => {
   if (e.key === "Enter") { e.preventDefault(); input.focus(); }
 };
@@ -466,6 +522,9 @@ function updateControls() {
   $("send").textContent = running ? "停止" : up ? "发送" : "启动中";
   $("send").className = running ? "" : "main";
   $("send").disabled = !up || sent;
+  $("mode-button").textContent = modeNames[state.mode];
+  $("mode-button").dataset.mode = state.mode;
+  $("mode-button").disabled = !up;
   $("plan").querySelector("input").checked = plan;
   $("plan").querySelector("input").disabled = $("model").disabled = !up;
   $("undo").disabled = running || !up;
