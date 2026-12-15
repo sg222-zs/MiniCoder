@@ -4,10 +4,10 @@ import os
 
 import pytest
 
-from corecoder import Agent
-from corecoder.demo import ScriptedLLM
-from corecoder.project_doc import find_project_docs, load_project_doc
-from corecoder.tools.agent import AgentTool
+from minicoder import Agent
+from minicoder.demo import ScriptedLLM
+from minicoder.project_doc import find_project_docs, load_project_doc
+from minicoder.tools.agent import AgentTool
 
 
 @pytest.fixture

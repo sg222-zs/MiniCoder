@@ -6,12 +6,12 @@ from typing import ClassVar
 
 import pytest
 
-from corecoder import Agent, Config, cli
-from corecoder.demo import ScriptedLLM
-from corecoder.goal import GoalController, GoalError, parse_verdict, transcript
-from corecoder.llm import LLMResponse, ToolCall
-from corecoder.tools.agent import AgentTool
-from corecoder.tools.base import Tool
+from minicoder import Agent, Config, cli
+from minicoder.demo import ScriptedLLM
+from minicoder.goal import GoalController, GoalError, parse_verdict, transcript
+from minicoder.llm import LLMResponse, ToolCall
+from minicoder.tools.agent import AgentTool
+from minicoder.tools.base import Tool
 from tests.conftest import repl_with
 
 
@@ -95,7 +95,7 @@ def test_judge_is_a_tool_free_call_on_the_agents_own_llm():
     assert payload["completion_condition"] == "pytest exits 0"
     assert "ASSISTANT:\ndone" in payload["conversation"]
     # the worker's system prompt is not part of the evidence
-    assert "You are CoreCoder" not in payload["conversation"]
+    assert "You are MiniCoder" not in payload["conversation"]
 
 
 def test_a_separate_judge_llm_is_used_when_given():
@@ -245,12 +245,12 @@ def test_goal_controller_validates_input():
 def test_config_goal_settings(monkeypatch):
     config = Config.from_env()
     assert (config.goal_max_blocks, config.judge_model) == (5, None)
-    monkeypatch.setenv("CORECODER_GOAL_MAX_BLOCKS", "3")
-    monkeypatch.setenv("CORECODER_JUDGE_MODEL", "deepseek-v4-pro")
+    monkeypatch.setenv("MINICODER_GOAL_MAX_BLOCKS", "3")
+    monkeypatch.setenv("MINICODER_JUDGE_MODEL", "deepseek-v4-pro")
     config = Config.from_env()
     assert (config.goal_max_blocks, config.judge_model) == (3, "deepseek-v4-pro")
-    monkeypatch.setenv("CORECODER_GOAL_MAX_BLOCKS", "0")
-    with pytest.raises(ValueError, match="CORECODER_GOAL_MAX_BLOCKS"):
+    monkeypatch.setenv("MINICODER_GOAL_MAX_BLOCKS", "0")
+    with pytest.raises(ValueError, match="MINICODER_GOAL_MAX_BLOCKS"):
         Config.from_env()
 
 
@@ -285,8 +285,8 @@ def test_one_shot_exit_codes(script, code, capsys):
 
 
 def test_cli_goal_flag_sets_the_goal(monkeypatch):
-    monkeypatch.setenv("CORECODER_API_KEY", "test-key")
-    monkeypatch.setattr(sys, "argv", ["corecoder", "-p", "fix it", "--goal", "pytest exits 0"])
+    monkeypatch.setenv("MINICODER_API_KEY", "test-key")
+    monkeypatch.setattr(sys, "argv", ["minicoder", "-p", "fix it", "--goal", "pytest exits 0"])
     monkeypatch.setattr(cli, "load_mcp_tools", list)
     captured = {}
     monkeypatch.setattr(cli, "_run_once", lambda agent, prompt: captured.setdefault("agent", agent))

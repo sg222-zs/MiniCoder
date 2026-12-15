@@ -1,5 +1,5 @@
 """The bash tool with run_in_background. Replaces BashTool when
-CORECODER_BACKGROUND is on; without it the original schema is untouched."""
+MINICODER_BACKGROUND is on; without it the original schema is untouched."""
 
 import os
 from typing import ClassVar

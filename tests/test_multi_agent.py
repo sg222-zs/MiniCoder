@@ -5,12 +5,12 @@ import threading
 import time
 from types import SimpleNamespace
 
-from corecoder.agent import Agent
-from corecoder.llm import LLM
-from corecoder.permissions import Permission
-from corecoder.tools.agent import AgentTool
-from corecoder.tools.todo import TodoWriteTool
 from examples.multi_agent_demo import run_demo
+from minicoder.agent import Agent
+from minicoder.llm import LLM
+from minicoder.permissions import Permission
+from minicoder.tools.agent import AgentTool
+from minicoder.tools.todo import TodoWriteTool
 
 
 def parent_agent():
@@ -280,7 +280,7 @@ def test_permission_prompt_is_serialized_for_agent_workers():
 
 
 def test_research_mode_exposes_only_read_only_tools(monkeypatch, tmp_path):
-    from corecoder.tools.write import WriteFileTool
+    from minicoder.tools.write import WriteFileTool
 
     agent_tool = AgentTool()
     Agent(llm=LLM.__new__(LLM), tools=[agent_tool, TodoWriteTool(), WriteFileTool()])
@@ -306,7 +306,7 @@ def test_research_mode_exposes_only_read_only_tools(monkeypatch, tmp_path):
 
 
 def test_coder_default_and_mixed_team_preserve_tool_boundaries(monkeypatch):
-    from corecoder.tools.write import WriteFileTool
+    from minicoder.tools.write import WriteFileTool
 
     agent_tool = AgentTool()
     Agent(llm=LLM.__new__(LLM), tools=[agent_tool, TodoWriteTool(), WriteFileTool()])

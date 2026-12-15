@@ -1,4 +1,4 @@
-# code-agent
+# MiniCoder
 
 一个在本机运行的 AI 编程 agent，有网页界面和命令行两种用法。它能读代码、改文件、跑命令，改动之前先给你看 diff、等你确认。
 
@@ -42,40 +42,40 @@ pip install -e ".[web]"
 
 # 以 DeepSeek 为例，也可以用 OPENAI_API_KEY
 export DEEPSEEK_API_KEY=...
-export CORECODER_BASE_URL=https://api.deepseek.com
-export CORECODER_MODEL=deepseek-flash
+export MINICODER_BASE_URL=https://api.deepseek.com
+export MINICODER_MODEL=deepseek-flash
 ```
 
 然后进入你的项目目录：
 
 ```bash
-corecoder-web                                 # 网页界面，自动打开浏览器
-corecoder                                     # 命令行对话，/help 查看全部命令
-corecoder -p "给 parse_config() 加上错误处理" --yes   # 执行一次就退出；--yes 表示不再逐项确认
-corecoder --demo                              # 离线演示，不需要 API key
+minicoder-web                                 # 网页界面，自动打开浏览器
+minicoder                                     # 命令行对话，/help 查看全部命令
+minicoder -p "给 parse_config() 加上错误处理" --yes   # 执行一次就退出；--yes 表示不再逐项确认
+minicoder --demo                              # 离线演示，不需要 API key
 ```
 
 ## 开关
 
-下面的功能默认关闭，用环境变量打开，可以任意组合。例如 `CORECODER_MEMORY=1 CORECODER_SKILLS=1 corecoder-web`。
+下面的功能默认关闭，用环境变量打开，可以任意组合。例如 `MINICODER_MEMORY=1 MINICODER_SKILLS=1 minicoder-web`。
 
 | 环境变量 | 作用 |
 |---|---|
-| `CORECODER_SANDBOX=docker` | bash 在 Docker 容器里执行。需要联网时加 `CORECODER_SANDBOX_NETWORK=bridge` |
-| `CORECODER_CODE_SEARCH=1` | 增加 `search_code` 检索工具 |
-| `CORECODER_REPO_MAP=1` | 把仓库地图放进 system prompt |
-| `CORECODER_MEMORY=1` | 跨会话记忆，用 `/memory`、`/remember` 管理 |
-| `CORECODER_SKILLS=1` | 按需加载 `~/.corecoder/skills/` 和 `<项目>/.corecoder/skills/` 里的技能 |
-| `CORECODER_BACKGROUND=1` | bash 支持后台执行，用 `/tasks` 查看 |
-| `CORECODER_SAFE_PARALLEL=1` | 同一批工具调用里只并行只读操作，其余按顺序执行 |
-| `CORECODER_PROJECT_DOC=1` | 读取从 git 根目录到当前目录的 `AGENTS.md` |
-| `CORECODER_AUTOSAVE=1` | 命令行里每轮自动保存会话（网页界面始终开启） |
-| `CORECODER_MAX_COST_USD=0.25` | 费用上限，单位美元 |
+| `MINICODER_SANDBOX=docker` | bash 在 Docker 容器里执行。需要联网时加 `MINICODER_SANDBOX_NETWORK=bridge` |
+| `MINICODER_CODE_SEARCH=1` | 增加 `search_code` 检索工具 |
+| `MINICODER_REPO_MAP=1` | 把仓库地图放进 system prompt |
+| `MINICODER_MEMORY=1` | 跨会话记忆，用 `/memory`、`/remember` 管理 |
+| `MINICODER_SKILLS=1` | 按需加载 `~/.minicoder/skills/` 和 `<项目>/.minicoder/skills/` 里的技能 |
+| `MINICODER_BACKGROUND=1` | bash 支持后台执行，用 `/tasks` 查看 |
+| `MINICODER_SAFE_PARALLEL=1` | 同一批工具调用里只并行只读操作，其余按顺序执行 |
+| `MINICODER_PROJECT_DOC=1` | 读取从 git 根目录到当前目录的 `AGENTS.md` |
+| `MINICODER_AUTOSAVE=1` | 命令行里每轮自动保存会话（网页界面始终开启） |
+| `MINICODER_MAX_COST_USD=0.25` | 费用上限，单位美元 |
 
 目标闭环用命令行参数打开：
 
 ```bash
-corecoder -p "修复 calc.py 里的 bug" --goal "pytest 退出码为 0，并且没有修改 tests/ 下的文件" --yes
+minicoder -p "修复 calc.py 里的 bug" --goal "pytest 退出码为 0，并且没有修改 tests/ 下的文件" --yes
 ```
 
 ## 工作原理
@@ -83,9 +83,9 @@ corecoder -p "修复 calc.py 里的 bug" --goal "pytest 退出码为 0，并且�
 ```
 浏览器页面
    │  WebSocket：事件下行，指令上行
-corecoder-web          管理引擎进程，保存事件，断线后按序号补发
+minicoder-web          管理引擎进程，保存事件，断线后按序号补发
    │  stdin / stdout，一行一个 JSON
-corecoder --serve      agent 主循环、工具、审批
+minicoder --serve      agent 主循环、工具、审批
    │
 沙箱 · MCP · 记忆 · 代码检索
 ```
@@ -93,27 +93,27 @@ corecoder --serve      agent 主循环、工具、审批
 引擎和界面是两个进程，之间只有一份 JSONL 协议，所以不开界面也能驱动它：
 
 ```bash
-echo '{"type": "user_message", "text": "这个项目是做什么的？"}' | corecoder --serve
+echo '{"type": "user_message", "text": "这个项目是做什么的？"}' | minicoder --serve
 ```
 
 读代码可以按这个顺序：
 
 | 文件 | 内容 |
 |---|---|
-| `corecoder/agent.py` | 主循环：调用模型、执行工具、处理中断 |
-| `corecoder/tools/` | 内置工具：读写和修改文件、bash、glob、grep、待办、子 agent 等 |
-| `corecoder/context.py` | 三层上下文压缩 |
-| `corecoder/llm.py` | 模型接口、重试、备用模型、费用估算 |
-| `corecoder/permissions.py` | 审批 |
-| `corecoder/events.py`、`serve.py` | 事件流和 JSONL 协议 |
-| `corecoder/web/` | 网页的服务端和页面 |
-| `corecoder/sandbox.py`、`goal.py`、`memory.py`、`repomap.py`、`skills.py`、`background.py` | 各项可选功能，一个文件一项 |
+| `minicoder/agent.py` | 主循环：调用模型、执行工具、处理中断 |
+| `minicoder/tools/` | 内置工具：读写和修改文件、bash、glob、grep、待办、子 agent 等 |
+| `minicoder/context.py` | 三层上下文压缩 |
+| `minicoder/llm.py` | 模型接口、重试、备用模型、费用估算 |
+| `minicoder/permissions.py` | 审批 |
+| `minicoder/events.py`、`serve.py` | 事件流和 JSONL 协议 |
+| `minicoder/web/` | 网页的服务端和页面 |
+| `minicoder/sandbox.py`、`goal.py`、`memory.py`、`repomap.py`、`skills.py`、`background.py` | 各项可选功能，一个文件一项 |
 
 每项功能为什么这么设计、放弃了哪些做法、实际测试的结果，都写在设计文档里：[基础能力](docs/改造方案.md)、[事件流和网页界面](docs/mini桌面版方案.md)。
 
 ## 配置 Hooks 和 MCP
 
-**Hooks** 在工具调用前后执行你的命令，写在 `~/.corecoder/hooks.json`。命令从 stdin 收到这次调用的 JSON；`PreToolUse` 以退出码 2 结束会拦下调用，stderr 作为理由交给模型。
+**Hooks** 在工具调用前后执行你的命令，写在 `~/.minicoder/hooks.json`。命令从 stdin 收到这次调用的 JSON；`PreToolUse` 以退出码 2 结束会拦下调用，stderr 作为理由交给模型。
 
 ```json
 {
@@ -123,7 +123,7 @@ echo '{"type": "user_message", "text": "这个项目是做什么的？"}' | core
 }
 ```
 
-**MCP 服务器**写在 `~/.corecoder/mcp.json`，支持本地进程和 HTTP 两种连接。示例见 [examples/](examples/)。
+**MCP 服务器**写在 `~/.minicoder/mcp.json`，支持本地进程和 HTTP 两种连接。示例见 [examples/](examples/)。
 
 ```json
 {
@@ -145,7 +145,7 @@ echo '{"type": "user_message", "text": "这个项目是做什么的？"}' | core
 ```bash
 pip install -e ".[dev]"
 python -m pytest tests/ -q        # 不访问外网，不需要 API key；没有 Docker 时跳过沙箱集成测试
-ruff check corecoder tests
+ruff check minicoder tests
 ```
 
 接下来要做的：任务集评测、联网和文档读取、细粒度权限、文档知识库、多会话并行。进度见[方案第 10 节](docs/mini桌面版方案.md#10-进度)。

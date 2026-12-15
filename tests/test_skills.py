@@ -8,17 +8,17 @@ import textwrap
 
 import pytest
 
-from corecoder import Agent, Config, cli
-from corecoder import skills as skills_module
-from corecoder.demo import ScriptedLLM
-from corecoder.llm import LLMResponse, ToolCall
-from corecoder.permissions import Permission
-from corecoder.prompt import system_prompt
-from corecoder.skills import SkillLoader, parse_frontmatter, scan_dir
-from corecoder.tools import ALL_TOOLS
-from corecoder.tools.agent import AgentTool
-from corecoder.tools.load_skill import LoadSkillTool
-from corecoder.tools.write import WriteFileTool
+from minicoder import Agent, Config, cli
+from minicoder import skills as skills_module
+from minicoder.demo import ScriptedLLM
+from minicoder.llm import LLMResponse, ToolCall
+from minicoder.permissions import Permission
+from minicoder.prompt import system_prompt
+from minicoder.skills import SkillLoader, parse_frontmatter, scan_dir
+from minicoder.tools import ALL_TOOLS
+from minicoder.tools.agent import AgentTool
+from minicoder.tools.load_skill import LoadSkillTool
+from minicoder.tools.write import WriteFileTool
 
 from .conftest import repl_with
 
@@ -57,7 +57,7 @@ def project(tmp_path):
 
 
 def _project_skills(project):
-    return project / ".corecoder" / "skills"
+    return project / ".minicoder" / "skills"
 
 
 # --- frontmatter -----------------------------------------------------------------
@@ -268,16 +268,16 @@ def test_agent_puts_the_catalog_in_the_system_prompt(user_dir, project):
 
 def test_config_flag(monkeypatch):
     assert Config.from_env().skills is False
-    monkeypatch.setenv("CORECODER_SKILLS", "1")
+    monkeypatch.setenv("MINICODER_SKILLS", "1")
     assert Config.from_env().skills is True
 
 
 def _run_main(monkeypatch, cwd, **env):
     monkeypatch.chdir(cwd)
-    monkeypatch.setenv("CORECODER_API_KEY", "test-key")
+    monkeypatch.setenv("MINICODER_API_KEY", "test-key")
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    monkeypatch.setattr(sys, "argv", ["corecoder", "-p", "hi"])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "-p", "hi"])
     monkeypatch.setattr(cli, "load_mcp_tools", list)
     captured = {}
     monkeypatch.setattr(cli, "_run_once", lambda agent, prompt: captured.setdefault("agent", agent))
@@ -294,13 +294,13 @@ def test_cli_default_has_no_skills(monkeypatch, user_dir, project):
 
 def test_cli_adds_load_skill_when_skills_exist(monkeypatch, user_dir, project):
     _skill(user_dir, "code-review", REVIEW)
-    agent = _run_main(monkeypatch, project, CORECODER_SKILLS="1")
+    agent = _run_main(monkeypatch, project, MINICODER_SKILLS="1")
     assert [t.name for t in agent.tools] == [t.name for t in ALL_TOOLS] + ["load_skill"]
     assert "- code-review:" in agent._system
 
 
 def test_cli_with_no_skills_adds_nothing(monkeypatch, project):
-    agent = _run_main(monkeypatch, project, CORECODER_SKILLS="1")
+    agent = _run_main(monkeypatch, project, MINICODER_SKILLS="1")
     assert "load_skill" not in agent._tool_by_name
     assert "# Skills" not in agent._system
 
@@ -322,6 +322,6 @@ def test_repl_skills_command_when_off_or_empty(monkeypatch, capsys, project):
     agent = Agent(llm=ScriptedLLM([]), tools=[])
     repl_with(monkeypatch, agent, ["/skills", "quit"])
     assert "Skills are off" in capsys.readouterr().out
-    monkeypatch.setenv("CORECODER_SKILLS", "1")
+    monkeypatch.setenv("MINICODER_SKILLS", "1")
     repl_with(monkeypatch, agent, ["/skills", "quit"])
     assert "No skills found" in capsys.readouterr().out

@@ -15,30 +15,30 @@ from pathlib import Path, PurePosixPath
 def main():
     wheel = Path(sys.argv[1]).resolve()
     checkout = Path(__file__).resolve().parent.parent
-    import corecoder
+    import minicoder
 
-    package = Path(corecoder.__file__).resolve().parent
-    assert not package.is_relative_to(checkout / "corecoder"), "checkout shadows the installed wheel"
-    assert corecoder.__version__ == metadata.version("corecoder")
+    package = Path(minicoder.__file__).resolve().parent
+    assert not package.is_relative_to(checkout / "minicoder"), "checkout shadows the installed wheel"
+    assert minicoder.__version__ == metadata.version("minicoder")
     with zipfile.ZipFile(wheel) as archive:
-        sources = [name for name in archive.namelist() if name.startswith("corecoder/") and name.endswith(".py")]
-        expected = {path.relative_to(checkout).as_posix() for path in (checkout / "corecoder").rglob("*.py")}
+        sources = [name for name in archive.namelist() if name.startswith("minicoder/") and name.endswith(".py")]
+        expected = {path.relative_to(checkout).as_posix() for path in (checkout / "minicoder").rglob("*.py")}
         assert set(sources) == expected and len(sources) == len(expected), "wheel source inventory differs"
         for name in sources:
             relative = PurePosixPath(name)
             assert ".." not in relative.parts
             assert (checkout / relative).read_bytes() == archive.read(name), name
             assert (package.parent / relative).read_bytes() == archive.read(name), name
-    with tempfile.TemporaryDirectory(prefix="corecoder-wheel-") as work:
-        cli = shutil.which("corecoder")
+    with tempfile.TemporaryDirectory(prefix="minicoder-wheel-") as work:
+        cli = shutil.which("minicoder")
         assert cli, "installed console entry point is missing"
         help_result = subprocess.run([cli, "--help"], cwd=work, capture_output=True, text=True, check=True)
-        assert "corecoder" in help_result.stdout.lower()
+        assert "minicoder" in help_result.stdout.lower()
         env = os.environ.copy()
-        for key in ("OPENAI_API_KEY", "DEEPSEEK_API_KEY", "CORECODER_API_KEY", "PYTHONPATH"):
+        for key in ("OPENAI_API_KEY", "DEEPSEEK_API_KEY", "MINICODER_API_KEY", "PYTHONPATH"):
             env.pop(key, None)
         env.update(HOME=work, USERPROFILE=work)
-        sessions = Path(work) / ".corecoder" / "sessions"
+        sessions = Path(work) / ".minicoder" / "sessions"
         sessions.mkdir(parents=True)
         original = sessions / "wheel-session.json"
         prefix = [
@@ -250,7 +250,7 @@ def main():
         assert "Exported 6 sessions" in exported_all.stdout and not exported_all.stderr
         assert original.read_bytes() == before and transcript.read_bytes() == original_transcript
         version = subprocess.run([cli, "--version"], cwd=work, env=env, capture_output=True, text=True, check=True)
-        assert version.stdout.strip() == f"corecoder {corecoder.__version__}"
+        assert version.stdout.strip() == f"minicoder {minicoder.__version__}"
         invalid = subprocess.run([cli, "--resume", "corrupt-session"], cwd=work, env=env,
                                  capture_output=True, text=True, check=False)
         assert invalid.returncode == 1 and "invalid session file" in invalid.stderr.lower(), invalid
@@ -275,9 +275,9 @@ def main():
             )
         )
         loaded = {name: Path(module.__file__).resolve() for name, module in list(sys.modules.items())
-                  if (name == "corecoder" or name.startswith("corecoder.")) and getattr(module, "__file__", None)}
+                  if (name == "minicoder" or name.startswith("minicoder.")) and getattr(module, "__file__", None)}
         assert all(path.is_relative_to(package) for path in loaded.values()), loaded
-    print(json.dumps({"version": corecoder.__version__, "wheelSha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
+    print(json.dumps({"version": minicoder.__version__, "wheelSha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
                       "packageRoot": str(package), "matchingPythonFiles": len(sources),
                       "consoleExit": help_result.returncode, "sessionCatalogExit": catalog.returncode,
                       "sessionFilterExit": filtered.returncode, "sessionHereExit": here.returncode,

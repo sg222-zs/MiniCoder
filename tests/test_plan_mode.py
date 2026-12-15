@@ -1,10 +1,10 @@
 """Plan mode: read-only investigation, then a plan the user approves."""
 
-from corecoder import Agent
-from corecoder.demo import ScriptedLLM
-from corecoder.llm import LLMResponse, ToolCall
-from corecoder.permissions import Permission
-from corecoder.tools.write import WriteFileTool
+from minicoder import Agent
+from minicoder.demo import ScriptedLLM
+from minicoder.llm import LLMResponse, ToolCall
+from minicoder.permissions import Permission
+from minicoder.tools.write import WriteFileTool
 from tests.conftest import get_tool, repl_with
 
 

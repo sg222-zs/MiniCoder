@@ -6,14 +6,14 @@ import time
 
 import pytest
 
-from corecoder import Agent, Config, cli
-from corecoder.demo import ScriptedLLM
-from corecoder.llm import LLMResponse, ToolCall
-from corecoder.permissions import Permission
-from corecoder.tools.agent import AgentTool
-from corecoder.tools.base import Tool
-from corecoder.tools.bash import BashTool, get_tracked_cwd, set_tracked_cwd
-from corecoder.tools.todo import TodoWriteTool
+from minicoder import Agent, Config, cli
+from minicoder.demo import ScriptedLLM
+from minicoder.llm import LLMResponse, ToolCall
+from minicoder.permissions import Permission
+from minicoder.tools.agent import AgentTool
+from minicoder.tools.base import Tool
+from minicoder.tools.bash import BashTool, get_tracked_cwd, set_tracked_cwd
+from minicoder.tools.todo import TodoWriteTool
 
 
 class _Recorder(Tool):
@@ -160,14 +160,14 @@ def test_subagents_inherit_the_setting():
 
 def test_config_and_cli_flag(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("CORECODER_API_KEY", "test-key")
-    monkeypatch.setattr(sys, "argv", ["corecoder", "-p", "hi"])
+    monkeypatch.setenv("MINICODER_API_KEY", "test-key")
+    monkeypatch.setattr(sys, "argv", ["minicoder", "-p", "hi"])
     monkeypatch.setattr(cli, "load_mcp_tools", list)
     seen = []
     monkeypatch.setattr(cli, "_run_once", lambda agent, prompt: seen.append(agent.safe_parallel))
     assert Config.from_env().safe_parallel is False
     cli.main()
-    monkeypatch.setenv("CORECODER_SAFE_PARALLEL", "1")
+    monkeypatch.setenv("MINICODER_SAFE_PARALLEL", "1")
     assert Config.from_env().safe_parallel is True
     cli.main()
     assert seen == [False, True]

@@ -12,7 +12,7 @@ task, present the plan as a numbered list and stop. Do not execute any of it
 until the user approves."""
 
 
-# appended when CORECODER_REPO_MAP is on; the map itself is built by repomap.py
+# appended when MINICODER_REPO_MAP is on; the map itself is built by repomap.py
 REPO_MAP_PROMPT = """\
 # Repository map
 Top-level classes and functions per file, generated when the session started.
@@ -22,7 +22,7 @@ It can be stale after edits: confirm with search_code, grep or read_file before 
 ```"""
 
 
-# appended when CORECODER_SKILLS is on and at least one skill was found
+# appended when MINICODER_SKILLS is on and at least one skill was found
 SKILLS_PROMPT = """\
 # Skills
 Skills are instructions written by the user or this project's maintainers for
@@ -32,7 +32,7 @@ follow what it says; if it conflicts with the user's current request, the reques
 {catalog}"""
 
 
-# appended when CORECODER_PROJECT_DOC is on and an AGENTS.md was found
+# appended when MINICODER_PROJECT_DOC is on and an AGENTS.md was found
 PROJECT_DOC_PROMPT = """\
 # Project instructions
 From the AGENTS.md files of this project, written by its maintainers. Follow
@@ -50,7 +50,7 @@ def system_prompt(
     uname = platform.uname()
 
     prompt = f"""\
-You are CoreCoder, an AI coding assistant running in the user's terminal.
+You are MiniCoder, an AI coding assistant running in the user's terminal.
 You help with software engineering: writing code, fixing bugs, refactoring, explaining code, running commands, and more.
 
 # Environment

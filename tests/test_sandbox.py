@@ -16,11 +16,11 @@ import uuid
 
 import pytest
 
-from corecoder import Config, cli
-from corecoder.background import BackgroundManager
-from corecoder.sandbox import LABEL, PID_LABEL, DockerRunner, HostRunner, InterruptibleRunner, SandboxError
-from corecoder.tools import ALL_TOOLS, BashTool
-from corecoder.tools import bash as bash_module
+from minicoder import Config, cli
+from minicoder.background import BackgroundManager
+from minicoder.sandbox import LABEL, PID_LABEL, DockerRunner, HostRunner, InterruptibleRunner, SandboxError
+from minicoder.tools import ALL_TOOLS, BashTool
+from minicoder.tools import bash as bash_module
 
 
 def _done(argv, returncode=0, stdout="", stderr=""):
@@ -71,7 +71,7 @@ def workspace(tmp_path):
 @pytest.fixture
 def started(workspace):
     fake = FakeDocker()
-    runner = DockerRunner(str(workspace), name="corecoder-test", exec_fn=fake)
+    runner = DockerRunner(str(workspace), name="minicoder-test", exec_fn=fake)
     runner.started = True
     return runner, fake
 
@@ -146,7 +146,7 @@ def test_run_execs_in_container_with_mapped_cwd(started, workspace):
 
     assert proc.stdout == "hello\n"
     argv = fake.calls[-1]
-    assert argv[:5] == ["docker", "exec", "-w", os.path.realpath(workspace), "corecoder-test"]
+    assert argv[:5] == ["docker", "exec", "-w", os.path.realpath(workspace), "minicoder-test"]
     assert argv[5:9] == ["timeout", "-s", "KILL", "7"]
     # host-side client gets a grace period beyond the in-container timeout
     assert fake.kwargs[-1]["timeout"] > 7
@@ -190,7 +190,7 @@ def test_run_outside_workspace_never_reaches_docker(started, tmp_path):
 
 def test_start_runs_container_and_stop_removes_it(workspace, monkeypatch):
     registered = []
-    monkeypatch.setattr("corecoder.sandbox.atexit.register", registered.append)
+    monkeypatch.setattr("minicoder.sandbox.atexit.register", registered.append)
     fake = FakeDocker()
     runner = DockerRunner(str(workspace), name="cc-life", exec_fn=fake)
 
@@ -209,7 +209,7 @@ def test_start_runs_container_and_stop_removes_it(workspace, monkeypatch):
 
 
 def test_start_pulls_missing_image(workspace, monkeypatch):
-    monkeypatch.setattr("corecoder.sandbox.atexit.register", lambda f: None)
+    monkeypatch.setattr("minicoder.sandbox.atexit.register", lambda f: None)
     fake = FakeDocker({"image inspect": lambda argv: _done(argv, 1, "", "No such image")})
     DockerRunner(str(workspace), image="img:2", exec_fn=fake).start()
     assert ["docker", "pull", "img:2"] in fake.calls
@@ -241,7 +241,7 @@ def test_start_without_docker_binary_fails_closed(workspace):
 
 
 def test_start_refuses_home_as_workspace(tmp_path, monkeypatch):
-    monkeypatch.setattr("corecoder.sandbox.Path.home", lambda: tmp_path)
+    monkeypatch.setattr("minicoder.sandbox.Path.home", lambda: tmp_path)
     fake = FakeDocker()
     with pytest.raises(SandboxError, match="refusing to mount"):
         DockerRunner(str(tmp_path), exec_fn=fake).start()
@@ -249,15 +249,15 @@ def test_start_refuses_home_as_workspace(tmp_path, monkeypatch):
 
 
 def test_start_reaps_containers_of_dead_processes(workspace, monkeypatch):
-    monkeypatch.setattr("corecoder.sandbox.atexit.register", lambda f: None)
-    monkeypatch.setattr("corecoder.sandbox._pid_alive", lambda pid: pid == 111)
-    listing = "corecoder-111-aaaa 111\ncorecoder-222-bbbb 222\nweird-line\n"
+    monkeypatch.setattr("minicoder.sandbox.atexit.register", lambda f: None)
+    monkeypatch.setattr("minicoder.sandbox._pid_alive", lambda pid: pid == 111)
+    listing = "minicoder-111-aaaa 111\nminicoder-222-bbbb 222\nweird-line\n"
     fake = FakeDocker({"ps": lambda argv: _done(argv, 0, listing)})
 
     DockerRunner(str(workspace), exec_fn=fake).start()
 
     removed = [c[3] for c in fake.calls if c[1] == "rm"]
-    assert removed == ["corecoder-222-bbbb"]
+    assert removed == ["minicoder-222-bbbb"]
 
 
 # --- BashTool integration (runner injected) -------------------------------------
@@ -295,7 +295,7 @@ def test_bash_tool_tracks_cd_through_runner(tmp_path, monkeypatch):
 def test_bash_tool_reports_sandbox_errors_without_host_fallback(tmp_path, monkeypatch):
     monkeypatch.setattr(bash_module._local, "cwd", str(tmp_path), raising=False)
     host_calls = []
-    monkeypatch.setattr("corecoder.sandbox.run_shell", lambda *a, **k: host_calls.append(a))
+    monkeypatch.setattr("minicoder.sandbox.run_shell", lambda *a, **k: host_calls.append(a))
     tool = BashTool(runner=RecordingRunner(exc=SandboxError("outside the sandbox workspace")))
 
     out = tool.execute("ls")
@@ -331,14 +331,14 @@ def test_config_defaults_keep_sandbox_off():
 
 
 def test_config_reads_sandbox_env(monkeypatch):
-    monkeypatch.setenv("CORECODER_SANDBOX", "Docker")
-    monkeypatch.setenv("CORECODER_SANDBOX_IMAGE", "python:3.11")
-    monkeypatch.setenv("CORECODER_SANDBOX_NETWORK", "bridge")
+    monkeypatch.setenv("MINICODER_SANDBOX", "Docker")
+    monkeypatch.setenv("MINICODER_SANDBOX_IMAGE", "python:3.11")
+    monkeypatch.setenv("MINICODER_SANDBOX_NETWORK", "bridge")
     config = Config.from_env()
     assert (config.sandbox, config.sandbox_image, config.sandbox_network) == ("docker", "python:3.11", "bridge")
 
 
-@pytest.mark.parametrize("name, value", [("CORECODER_SANDBOX", "podman"), ("CORECODER_SANDBOX_NETWORK", "host")])
+@pytest.mark.parametrize("name, value", [("MINICODER_SANDBOX", "podman"), ("MINICODER_SANDBOX_NETWORK", "host")])
 def test_config_rejects_unknown_sandbox_values(monkeypatch, name, value):
     monkeypatch.setenv(name, value)
     with pytest.raises(ValueError, match=name):
@@ -348,9 +348,9 @@ def test_config_rejects_unknown_sandbox_values(monkeypatch, name, value):
 # --- CLI assembly -------------------------------------------------------------
 
 def _run_main(monkeypatch, start):
-    monkeypatch.setenv("CORECODER_API_KEY", "test-key")
-    monkeypatch.setenv("CORECODER_SANDBOX", "docker")
-    monkeypatch.setattr(sys, "argv", ["corecoder", "-p", "hi", "--yes"])
+    monkeypatch.setenv("MINICODER_API_KEY", "test-key")
+    monkeypatch.setenv("MINICODER_SANDBOX", "docker")
+    monkeypatch.setattr(sys, "argv", ["minicoder", "-p", "hi", "--yes"])
     monkeypatch.setattr(cli, "load_mcp_tools", list)
     monkeypatch.setattr("signal.signal", lambda *a: None)
     monkeypatch.setattr(DockerRunner, "start", start)
@@ -400,8 +400,8 @@ needs_docker = pytest.mark.skipif(not _docker_usable(), reason="Docker daemon no
 
 @pytest.fixture
 def container(workspace):
-    image = os.getenv("CORECODER_TEST_SANDBOX_IMAGE", "python:3.12-slim")
-    runner = DockerRunner(str(workspace), image=image, name=f"corecoder-test-{uuid.uuid4().hex[:8]}")
+    image = os.getenv("MINICODER_TEST_SANDBOX_IMAGE", "python:3.12-slim")
+    runner = DockerRunner(str(workspace), image=image, name=f"minicoder-test-{uuid.uuid4().hex[:8]}")
     runner.start()
     yield runner
     runner.stop()
@@ -430,7 +430,7 @@ def test_docker_cannot_see_host_files_outside_workspace(container, workspace, tm
 
 @needs_docker
 def test_docker_has_no_network_and_no_host_env(container, workspace, monkeypatch):
-    monkeypatch.setenv("CORECODER_TEST_SECRET", "should-not-leak")
+    monkeypatch.setenv("MINICODER_TEST_SECRET", "should-not-leak")
     proc = container.run(
         "python -c \"import socket; socket.create_connection(('1.1.1.1', 53), timeout=3)\"",
         cwd=str(workspace), timeout=30,
@@ -474,7 +474,7 @@ def test_docker_background_task_is_killed_inside_the_container(container, worksp
 
 @needs_docker
 def test_docker_container_is_removed_on_stop(workspace):
-    runner = DockerRunner(str(workspace), name=f"corecoder-test-{uuid.uuid4().hex[:8]}")
+    runner = DockerRunner(str(workspace), name=f"minicoder-test-{uuid.uuid4().hex[:8]}")
     runner.start()
     runner.stop()
     ps = subprocess.run(

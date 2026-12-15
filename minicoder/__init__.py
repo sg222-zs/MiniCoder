@@ -2,9 +2,9 @@
 
 __version__ = "0.34.0"
 
-from corecoder.agent import Agent
-from corecoder.config import Config
-from corecoder.llm import LLM, BudgetExceededError
-from corecoder.tools import ALL_TOOLS
+from minicoder.agent import Agent
+from minicoder.config import Config
+from minicoder.llm import LLM, BudgetExceededError
+from minicoder.tools import ALL_TOOLS
 
 __all__ = ["ALL_TOOLS", "LLM", "Agent", "BudgetExceededError", "Config", "__version__"]

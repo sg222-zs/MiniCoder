@@ -19,10 +19,10 @@ if os.name == "nt":
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from corecoder import checkpoints, session
-from corecoder.web import engine as engine_module
-from corecoder.web.app import create_app, session_changes
-from corecoder.web.engine import closing_events, coalesce, events_from_messages, load_history, save_history
+from minicoder import checkpoints, session
+from minicoder.web import engine as engine_module
+from minicoder.web.app import create_app, session_changes
+from minicoder.web.engine import closing_events, coalesce, events_from_messages, load_history, save_history
 
 from .test_serve import _FakeAPI
 
@@ -34,7 +34,7 @@ WS = "ws://127.0.0.1:8765/ws"  # absolute, or the test client sends its own Host
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     """The child process finds its home through $HOME, this process through the constants."""
-    base = tmp_path / "home" / ".corecoder"
+    base = tmp_path / "home" / ".minicoder"
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setattr(session, "SESSIONS_DIR", base / "sessions")
     monkeypatch.setattr(engine_module, "LOG_DIR", base / "web")
@@ -51,7 +51,7 @@ def replies(monkeypatch):
     api.replies = []
     threading.Thread(target=api.serve_forever, daemon=True).start()
     for name in list(os.environ):
-        if name.startswith(("CORECODER_", "OPENAI_")):
+        if name.startswith(("MINICODER_", "OPENAI_")):
             monkeypatch.delenv(name)
     monkeypatch.setenv("OPENAI_API_KEY", "test")
     monkeypatch.setenv("OPENAI_BASE_URL", f"http://127.0.0.1:{api.server_port}/v1")
@@ -405,10 +405,10 @@ def test_changes_compare_with_the_state_before_the_session(home):
 
 
 def test_command_prints_its_address_and_stops_cleanly(home, replies):
-    proc = subprocess.Popen([sys.executable, "-m", "corecoder.web.app", "--port", "0", "--no-open"],
+    proc = subprocess.Popen([sys.executable, "-m", "minicoder.web.app", "--port", "0", "--no-open"],
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
-        assert "CoreCoder in" in proc.stdout.readline()
+        assert "MiniCoder in" in proc.stdout.readline()
         assert proc.stdout.readline().strip().startswith("http://127.0.0.1:")
         time.sleep(0.5)
         proc.send_signal(signal.SIGINT)

@@ -10,10 +10,10 @@ from unittest import mock
 import pytest
 from openai import BadRequestError
 
-from corecoder import ALL_TOOLS, LLM, Agent, Config, __version__
-from corecoder import session as session_module
-from corecoder.context import ContextManager, estimate_tokens
-from corecoder.session import list_sessions, load_session, save_session
+from minicoder import ALL_TOOLS, LLM, Agent, Config, __version__
+from minicoder import session as session_module
+from minicoder.context import ContextManager, estimate_tokens
+from minicoder.session import list_sessions, load_session, save_session
 from tests.conftest import get_tool
 
 
@@ -33,15 +33,15 @@ def test_public_api_exports():
 
 
 def test_config_from_env(monkeypatch):
-    monkeypatch.setenv("CORECODER_MODEL", "test-model")
+    monkeypatch.setenv("MINICODER_MODEL", "test-model")
     c = Config.from_env()
     assert c.model == "test-model"
 
 
 def test_config_defaults(monkeypatch):
     # clear relevant env vars without leaking the change into other tests
-    monkeypatch.delenv("CORECODER_MODEL", raising=False)
-    monkeypatch.delenv("CORECODER_MAX_TOKENS", raising=False)
+    monkeypatch.delenv("MINICODER_MODEL", raising=False)
+    monkeypatch.delenv("MINICODER_MAX_TOKENS", raising=False)
 
     c = Config.from_env()
     assert c.model == "gpt-5.5"
@@ -59,7 +59,7 @@ def test_estimate_tokens():
 
 
 def test_estimate_tokens_tiered_by_content():
-    from corecoder.context import _approx_tokens
+    from minicoder.context import _approx_tokens
 
     prose = "The quick brown fox jumps over the lazy dog. " * 10  # 460 prose chars
     cjk = "你好世界，这是一段中文。" * 20  # 260 hanzi-ish chars
@@ -162,7 +162,7 @@ def test_list_sessions():
 # --- Cost estimation ---
 
 def test_cost_estimation_known_model():
-    from corecoder.llm import LLM
+    from minicoder.llm import LLM
     llm = LLM.__new__(LLM)
     llm.model = "gpt-5.4"
     llm.total_prompt_tokens = 1_000_000
@@ -172,7 +172,7 @@ def test_cost_estimation_known_model():
     assert cost == 2.5 + 7.5  # $2.5/M in + $15/M out * 0.5M
 
 def test_cost_estimation_kimi_k3():
-    from corecoder.llm import LLM
+    from minicoder.llm import LLM
     llm = LLM.__new__(LLM)
     llm.model = "kimi-k3"
     llm.total_prompt_tokens = 1_000_000
@@ -183,7 +183,7 @@ def test_cost_estimation_kimi_k3():
 
 
 def test_cost_estimation_unknown_model():
-    from corecoder.llm import LLM
+    from minicoder.llm import LLM
     llm = LLM.__new__(LLM)
     llm.model = "some-custom-model"
     llm.total_prompt_tokens = 1000
@@ -192,7 +192,7 @@ def test_cost_estimation_unknown_model():
 
 
 def _llm_at(model, prompt_tokens=1_000_000, completion_tokens=500_000):
-    from corecoder.llm import LLM
+    from minicoder.llm import LLM
     llm = LLM.__new__(LLM)
     llm.model = model
     llm.total_prompt_tokens = prompt_tokens
@@ -201,7 +201,7 @@ def _llm_at(model, prompt_tokens=1_000_000, completion_tokens=500_000):
 
 
 def test_pricing_json_overrides_and_extends_the_builtin_table(monkeypatch, tmp_path):
-    from corecoder import llm as llm_module
+    from minicoder import llm as llm_module
     custom = tmp_path / "pricing.json"
     custom.write_text(
         json.dumps({"gpt-5.4": [100, 200], "my-own-model": [1, 2]}), encoding="utf-8"
@@ -214,7 +214,7 @@ def test_pricing_json_overrides_and_extends_the_builtin_table(monkeypatch, tmp_p
 
 @pytest.mark.parametrize("content", ["{not json", '{"gpt-5.4": "cheap"}', '[1, 2]'])
 def test_a_broken_pricing_json_falls_back_to_the_builtin_table(monkeypatch, tmp_path, content):
-    from corecoder import llm as llm_module
+    from minicoder import llm as llm_module
     broken = tmp_path / "pricing.json"
     broken.write_text(content, encoding="utf-8")
     monkeypatch.setattr(llm_module, "PRICING_FILE", broken)
@@ -225,7 +225,7 @@ def test_a_broken_pricing_json_falls_back_to_the_builtin_table(monkeypatch, tmp_
 # --- Changed files tracking ---
 
 def test_edit_tracks_changed_files(tmp_path):
-    from corecoder.tools.edit import _changed_files
+    from minicoder.tools.edit import _changed_files
     _changed_files.clear()
     edit = get_tool("edit_file")
     path = tmp_path / "sample.py"
@@ -236,7 +236,7 @@ def test_edit_tracks_changed_files(tmp_path):
 
 
 def test_write_tracks_changed_files(tmp_path):
-    from corecoder.tools.edit import _changed_files
+    from minicoder.tools.edit import _changed_files
     _changed_files.clear()
     write = get_tool("write_file")
     path = tmp_path / "tracked.txt"
@@ -250,7 +250,7 @@ def test_write_tracks_changed_files(tmp_path):
 def test_parallel_bash_calls_inherit_and_merge_session_cwd(tmp_path):
     """Pool workers must start from the session cwd, not the launch dir, and a
     cd inside the batch moves the session cwd afterwards."""
-    from corecoder.tools.bash import get_tracked_cwd, set_tracked_cwd
+    from minicoder.tools.bash import get_tracked_cwd, set_tracked_cwd
 
     def norm_dir(s: str) -> str:
         # pwd prints the shell's own form: git-bash gives /c/Users/... where
@@ -308,9 +308,9 @@ def test_parallel_edits_to_one_file_both_land(tmp_path):
 
 def test_sub_agent_cwd_does_not_leak_into_parent(tmp_path, monkeypatch):
     """A sub-agent's own cd must not move the parent's tracked cwd."""
-    from corecoder.agent import Agent as CoreAgent
-    from corecoder.tools.agent import AgentTool
-    from corecoder.tools.bash import get_tracked_cwd, set_tracked_cwd
+    from minicoder.agent import Agent as CoreAgent
+    from minicoder.tools.agent import AgentTool
+    from minicoder.tools.bash import get_tracked_cwd, set_tracked_cwd
 
     parent = Agent(llm=LLM.__new__(LLM), tools=[])
     tool = AgentTool()
@@ -334,7 +334,7 @@ def test_sub_agent_cwd_does_not_leak_into_parent(tmp_path, monkeypatch):
 
 def test_reset_clears_todo_list():
     """/reset must drop the dead conversation's checklist from the system prompt."""
-    from corecoder.tools.todo import TodoWriteTool
+    from minicoder.tools.todo import TodoWriteTool
 
     todo = TodoWriteTool()
     agent = Agent(llm=LLM.__new__(LLM), tools=[todo])
@@ -361,7 +361,7 @@ def test_agent_tool_scope_is_per_instance():
 
 def test_exec_tool_distinguishes_bad_args_from_internal_error():
     """A TypeError raised inside a tool must not be reported as bad arguments."""
-    from corecoder.tools.base import Tool
+    from minicoder.tools.base import Tool
 
     class _Boom(Tool):
         name = "boom"
@@ -407,7 +407,7 @@ def test_interrupt_backfills_missing_tool_replies():
 
 def test_todo_list_is_injected_into_system_context():
     """After a todo_write call, the next request must carry the list in the system message."""
-    from corecoder.tools.todo import TodoWriteTool
+    from minicoder.tools.todo import TodoWriteTool
     todo = TodoWriteTool()
     agent = Agent(llm=LLM.__new__(LLM), tools=[todo])
 
@@ -423,7 +423,7 @@ def test_todo_list_is_injected_into_system_context():
 
 def test_todo_injection_tracks_updates():
     """The injection is rebuilt every round: updates show, an empty list injects nothing."""
-    from corecoder.tools.todo import TodoWriteTool
+    from minicoder.tools.todo import TodoWriteTool
     todo = TodoWriteTool()
     agent = Agent(llm=LLM.__new__(LLM), tools=[todo])
 
@@ -921,7 +921,7 @@ class TestMidStreamRetry:
             _DyingStream(self._connection_error()),
             self._good_stream(),
         ]
-        with mock.patch("corecoder.llm.time.sleep"):
+        with mock.patch("minicoder.llm.time.sleep"):
             result = llm.chat(messages=[{"role": "user", "content": "hi"}])
         assert result.content == "full"
         assert create.call_count == 2
@@ -936,7 +936,7 @@ class TestMidStreamRetry:
             _DyingStream(self._server_error()),
             self._good_stream(),
         ]
-        with mock.patch("corecoder.llm.time.sleep"):
+        with mock.patch("minicoder.llm.time.sleep"):
             result = llm.chat(messages=[{"role": "user", "content": "hi"}])
         assert result.content == "full"
         assert create.call_count == 2
@@ -959,7 +959,7 @@ class TestMidStreamRetry:
         ]
         from openai import APIConnectionError
 
-        with mock.patch("corecoder.llm.time.sleep"), pytest.raises(APIConnectionError):
+        with mock.patch("minicoder.llm.time.sleep"), pytest.raises(APIConnectionError):
             llm.chat(messages=[{"role": "user", "content": "hi"}])
         assert create.call_count == 3
 
@@ -982,7 +982,7 @@ class TestModelFallback:
             self._good_stream(),
         ]
 
-        with mock.patch("corecoder.llm.time.sleep"):
+        with mock.patch("minicoder.llm.time.sleep"):
             result = llm.chat(messages=[{"role": "user", "content": "hi"}])
 
         assert result.content == "full"
@@ -1030,7 +1030,7 @@ class TestModelFallback:
 
         from openai import APIConnectionError
 
-        with mock.patch("corecoder.llm.time.sleep"), pytest.raises(APIConnectionError):
+        with mock.patch("minicoder.llm.time.sleep"), pytest.raises(APIConnectionError):
             llm.chat(messages=[{"role": "user", "content": "hi"}])
 
         assert [call.kwargs["model"] for call in create.call_args_list] == ["gpt-4o"] * 3
@@ -1038,7 +1038,7 @@ class TestModelFallback:
     def test_config_reads_ordered_fallback_models(self):
         with mock.patch.dict(
             "os.environ",
-            {"CORECODER_FALLBACK_MODELS": " gpt-4o-mini, ,deepseek-chat,"},
+            {"MINICODER_FALLBACK_MODELS": " gpt-4o-mini, ,deepseek-chat,"},
             clear=False,
         ):
             assert Config.from_env().fallback_models == ("gpt-4o-mini", "deepseek-chat")
@@ -1076,7 +1076,7 @@ class TestModelFallback:
             http_client=httpx.Client(transport=httpx.MockTransport(provider)),
         )
 
-        with mock.patch("corecoder.llm.time.sleep"):
+        with mock.patch("minicoder.llm.time.sleep"):
             result = llm.chat(messages=[{"role": "user", "content": "hi"}])
 
         assert result.content == "recovered"

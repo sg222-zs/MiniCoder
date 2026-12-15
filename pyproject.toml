@@ -4,7 +4,7 @@ requires = ["hatchling==1.27.0"]
 build-backend = "hatchling.build"
 
 [project]
-name = "corecoder"
+name = "minicoder"
 version = "0.34.0"
 description = "An AI coding agent that runs locally, with a web page and a command line. Small enough to read."
 readme = "README.md"
@@ -36,16 +36,16 @@ dependencies = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["corecoder"]
+packages = ["minicoder"]
 
 [project.optional-dependencies]
 litellm = ["litellm>=1.60.0,<2.0.0"]
 web = ["fastapi>=0.110", "uvicorn>=0.29", "websockets>=12.0"]
-dev = ["pytest>=7.0", "ruff>=0.9.0", "corecoder[web]"]
+dev = ["pytest>=7.0", "ruff>=0.9.0", "minicoder[web]"]
 
 [project.scripts]
-corecoder = "corecoder.cli:main"
-corecoder-web = "corecoder.web.app:main"
+minicoder = "minicoder.cli:main"
+minicoder-web = "minicoder.web.app:main"
 
 [project.urls]
 Homepage = "https://github.com/sg222-zs/code-agent"

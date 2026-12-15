@@ -9,7 +9,7 @@ learn-claude-code s09).
 Storage, one Markdown file per memory, outside any project directory so it
 is never committed by accident:
 
-    ~/.corecoder/memory/
+    ~/.minicoder/memory/
     ├── user/                      user + feedback types: apply everywhere
     │   ├── MEMORY.md              index, one line per memory (regenerated)
     │   └── prefers-chinese-commit.md
@@ -45,7 +45,7 @@ from pathlib import Path
 
 from .background import is_notice
 
-MEMORY_ROOT = Path.home() / ".corecoder" / "memory"
+MEMORY_ROOT = Path.home() / ".minicoder" / "memory"
 INDEX = "MEMORY.md"
 LOCK = ".lock"
 

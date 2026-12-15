@@ -1,8 +1,8 @@
-"""corecoder --serve: the agent as a child process that speaks JSON lines.
+"""minicoder --serve: the agent as a child process that speaks JSON lines.
 
 One command per line on stdin, one event per line on stdout (events.py lists
 the events of a turn). The web UI, tests and scripts all drive the same
-engine this way; `echo '{"type": "user_message", "text": "hi"}' | corecoder
+engine this way; `echo '{"type": "user_message", "text": "hi"}' | minicoder
 --serve` is already a complete client.
 
     {"type": "user_message", "text": "..."}        queued, one turn after another

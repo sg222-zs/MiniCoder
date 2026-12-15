@@ -36,8 +36,8 @@ from .shell import kill_tree, run_shell, spawn_shell
 
 # Every container this module starts carries these labels, so a later run
 # can find (and remove) containers whose owning process died without cleanup.
-LABEL = "corecoder.sandbox"
-PID_LABEL = "corecoder.pid"
+LABEL = "minicoder.sandbox"
+PID_LABEL = "minicoder.pid"
 
 # Extra seconds the host-side `docker exec` client gets beyond the in-container
 # timeout, as a backstop if the container itself stops responding.
@@ -164,7 +164,7 @@ class DockerRunner:
         self.workspace = os.path.realpath(workspace)
         self.image = image
         self.network = network
-        self.name = name or f"corecoder-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        self.name = name or f"minicoder-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         self.memory = memory
         self.cpus = cpus
         self.pids_limit = pids_limit
@@ -240,7 +240,7 @@ class DockerRunner:
                 timeout=timeout, check=False,
             )
         except FileNotFoundError as exc:
-            raise SandboxError(f"`{self.docker}` not found; install Docker or unset CORECODER_SANDBOX") from exc
+            raise SandboxError(f"`{self.docker}` not found; install Docker or unset MINICODER_SANDBOX") from exc
         except subprocess.TimeoutExpired as exc:
             raise SandboxError(f"`docker {args[0]}` timed out after {timeout}s") from exc
 
@@ -252,7 +252,7 @@ class DockerRunner:
         if self.workspace in ("/", home):
             raise SandboxError(
                 f"refusing to mount {self.workspace} as the sandbox workspace; "
-                "start corecoder from a project directory"
+                "start minicoder from a project directory"
             )
 
         info = self._docker("info", "--format", "{{.ServerVersion}}", timeout=20)
@@ -332,7 +332,7 @@ class DockerRunner:
     ) -> tuple[subprocess.Popen, Callable[[], None]]:
         if not self.started:
             raise SandboxError("sandbox container is not running")
-        pid_file = f"/tmp/.corecoder-{uuid.uuid4().hex}.pid"
+        pid_file = f"/tmp/.minicoder-{uuid.uuid4().hex}.pid"
         proc = subprocess.Popen(
             self.spawn_argv(command, self.container_path(cwd), timeout, pid_file),
             stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,

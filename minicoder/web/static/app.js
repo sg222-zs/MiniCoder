@@ -39,8 +39,8 @@ function connect() {
   };
   ws.onclose = ({ code }) => {
     if (socket !== ws) return;
-    if (code === 4401) return notice("访问令牌无效。请使用终端里 corecoder-web 打印的完整地址重新打开。");
-    if (retry > 1) notice("和本地服务的连接断开了，正在重连。如果它已经退出，请在终端里重新运行 corecoder-web。");
+    if (code === 4401) return notice("访问令牌无效。请使用终端里 minicoder-web 打印的完整地址重新打开。");
+    if (retry > 1) notice("和本地服务的连接断开了，正在重连。如果它已经退出，请在终端里重新运行 minicoder-web。");
     setTimeout(connect, Math.min(500 * 2 ** retry++, 8000));
   };
 }
@@ -459,7 +459,7 @@ function updateControls() {
   $("undo").disabled = running || !up;
   $("run-plan").hidden = running || sent || !planned;
   $("empty").hidden = log.childElementCount > 0;
-  document.title = (approvals.size ? "等待确认 · " : running ? "运行中 · " : "") + ($("project").textContent || "CoreCoder");
+  document.title = (approvals.size ? "等待确认 · " : running ? "运行中 · " : "") + ($("project").textContent || "MiniCoder");
 }
 
 // -- messages from the page itself -----------------------------------------------------------
@@ -482,4 +482,4 @@ function toast(text) {
 }
 
 if (token()) connect();
-else notice("缺少访问令牌。请使用终端里 corecoder-web 打印的完整地址打开。");
+else notice("缺少访问令牌。请使用终端里 minicoder-web 打印的完整地址打开。");

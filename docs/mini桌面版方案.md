@@ -33,10 +33,10 @@
 浏览器页面（会话列表 | 对话 | 文件改动）
         │  WebSocket：事件下行，指令上行
         ▼
-corecoder-web（FastAPI）：管理会话进程、提供静态页面
+minicoder-web（FastAPI）：管理会话进程、提供静态页面
         │  每个会话一个子进程，stdin/stdout 传 JSONL
         ▼
-corecoder --serve：Agent 主循环 + 工具 + 权限
+minicoder --serve：Agent 主循环 + 工具 + 权限
         │
         ▼
 沙箱 / MCP / 记忆 / 代码检索 / 文档知识库
@@ -50,11 +50,11 @@ corecoder --serve：Agent 主循环 + 工具 + 权限
 
 | 顺序 | 编号 | 内容 | 开关 | 完成后能演示什么 |
 |---|---|---|---|---|
-| 1 | I | 事件流、会话自动保存、`AGENTS.md` | `--serve`、`CORECODER_AUTOSAVE=1`、`CORECODER_PROJECT_DOC=1` | 用管道发一条消息，看到完整的事件序列 |
-| 2 | J | 网页界面（单会话） | `corecoder-web` 命令 | 在浏览器里完成一次“改代码 → 审批 → 看 diff” |
+| 1 | I | 事件流、会话自动保存、`AGENTS.md` | `--serve`、`MINICODER_AUTOSAVE=1`、`MINICODER_PROJECT_DOC=1` | 用管道发一条消息，看到完整的事件序列 |
+| 2 | J | 网页界面（单会话） | `minicoder-web` 命令 | 在浏览器里完成一次“改代码 → 审批 → 看 diff” |
 | 3 | 评测 | 8–10 个小任务，先测 baseline、+C、+D | —— | 第一张有真实数字的对比表 |
-| 4 | K | 联网、文档读取、细粒度权限 | `CORECODER_WEB=1`、`CORECODER_DOCS=1` | 查资料并写出带链接的总结 |
-| 5 | L | 文档知识库 RAG | `CORECODER_KB=1` | 上传几份中文 PDF，回答带出处 |
+| 4 | K | 联网、文档读取、细粒度权限 | `MINICODER_WEB=1`、`MINICODER_DOCS=1` | 查资料并写出带链接的总结 |
+| 5 | L | 文档知识库 RAG | `MINICODER_KB=1` | 上传几份中文 PDF，回答带出处 |
 | 6 | M | 多会话并行 + worktree | 界面里的“新建会话” | 两个会话同时改同一个仓库，互不影响 |
 
 界面排在第 2 步，是因为之后每加一个功能都能马上在界面里看到和演示。评测紧跟其后，避免一直拖到最后。
@@ -111,7 +111,7 @@ corecoder --serve：Agent 主循环 + 工具 + 权限
 **怎么用**
 
 ```bash
-echo '{"type": "user_message", "text": "calc.py 有几行？"}' | corecoder --serve
+echo '{"type": "user_message", "text": "calc.py 有几行？"}' | minicoder --serve
 ```
 
 指令（stdin，一行一个）：
@@ -203,7 +203,7 @@ stdin 结束表示“没有新指令了”：排队的消息照常跑完，之�
 
 ```bash
 pip install -e ".[web]"
-corecoder-web            # 在项目目录里运行，会自动打开浏览器；--port 换端口，--no-open 只打印地址
+minicoder-web            # 在项目目录里运行，会自动打开浏览器；--port 换端口，--no-open 只打印地址
 ```
 
 **改动的文件：** 新增 `web/engine.py`（管理子进程和事件日志）、`web/app.py`（HTTP、WebSocket、鉴权）、`web/static/`（页面）；改 `serve.py`、`checkpoints.py`、`cli.py`、`tools/edit.py`、`pyproject.toml`。测试在 `test_web.py`。
@@ -233,7 +233,7 @@ token 放在地址的 `#` 后面，浏览器不会把这部分发给服务器；
 - **Markdown 不是“先消毒再渲染”，而是从不生成 HTML。** `markdown.js` 直接创建 DOM 节点，文字都按纯文本放进去，只会出现代码里写明的那几种标签。没有 HTML 字符串，也就没有消毒漏掉的问题
 - **撤销记录按会话保存（本来属于 M）。** 原来全局只有一份，在网页里点“撤销”可能会还原另一个会话、甚至另一个项目的改动。现在开了自动保存的 `--serve` 会话各用各的文件；命令行 REPL 不变
 - **右侧的 diff 是“会话开始前”和“现在”的对比**，不是一次次修改的罗列。数据来自撤销记录，所以不依赖 git，也不会混进会话之前就有的改动
-- **另外保存了完整事件**（`~/.corecoder/web/<会话>.jsonl`）。会话文件里是给模型看的历史，会被压缩；用户想看的是完整对话。会话如果在命令行里继续过，就改用会话文件重建
+- **另外保存了完整事件**（`~/.minicoder/web/<会话>.jsonl`）。会话文件里是给模型看的历史，会被压缩；用户想看的是完整对话。会话如果在命令行里继续过，就改用会话文件重建
 - **一次只运行一个会话。** 切换会话会停掉当前的引擎；正在回复时会先问一句。并行放在 M
 - **计划完成后有“按这个计划执行”按钮**，等于关闭计划模式并发送同意
 - **回复过程中不能发新消息**，按钮变成“停止”。协议支持排队，但界面上说不清消息会在什么时候生效
@@ -312,7 +312,7 @@ token 放在地址的 `#` 后面，浏览器不会把这部分发给服务器；
 
 ## 8. M：多会话并行
 
-- 每个会话启动一个 `corecoder --serve` 子进程，由网页服务管理启动、退出和异常重启
+- 每个会话启动一个 `minicoder --serve` 子进程，由网页服务管理启动、退出和异常重启
 - 在 git 仓库里可以选择为会话创建独立的 worktree 和分支，界面显示 diff。合并由用户决定，agent 不自动合并
 - 有未提交改动的 worktree 不自动删除
 - ~~撤销记录改成每个会话一份~~ 已经随 J 完成，见第 5 节的实现记录

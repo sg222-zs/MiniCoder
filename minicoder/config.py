@@ -25,15 +25,15 @@ def _load_dotenv():
 
 
 def _optional_budget():
-    raw = os.getenv("CORECODER_MAX_COST_USD")
+    raw = os.getenv("MINICODER_MAX_COST_USD")
     if raw is None or not raw.strip():
         return None
     try:
         value = float(raw)
     except ValueError as exc:
-        raise ValueError("CORECODER_MAX_COST_USD must be a non-negative finite number") from exc
+        raise ValueError("MINICODER_MAX_COST_USD must be a non-negative finite number") from exc
     if not math.isfinite(value) or value < 0:
-        raise ValueError("CORECODER_MAX_COST_USD must be a non-negative finite number")
+        raise ValueError("MINICODER_MAX_COST_USD must be a non-negative finite number")
     return value
 
 
@@ -101,37 +101,37 @@ class Config:
         _load_dotenv()
         # pick up common env vars automatically
         api_key = (
-            os.getenv("CORECODER_API_KEY")
+            os.getenv("MINICODER_API_KEY")
             or os.getenv("OPENAI_API_KEY")
             or os.getenv("DEEPSEEK_API_KEY")
             or ""
         )
         return cls(
-            model=os.getenv("CORECODER_MODEL", "gpt-5.5"),
+            model=os.getenv("MINICODER_MODEL", "gpt-5.5"),
             api_key=api_key,
-            base_url=os.getenv("OPENAI_BASE_URL") or os.getenv("CORECODER_BASE_URL"),
-            max_tokens=int(os.getenv("CORECODER_MAX_TOKENS", "4096")),
-            temperature=float(os.getenv("CORECODER_TEMPERATURE", "0")),
-            max_context_tokens=int(os.getenv("CORECODER_MAX_CONTEXT", "128000")),
-            provider=os.getenv("CORECODER_PROVIDER", "openai"),
+            base_url=os.getenv("OPENAI_BASE_URL") or os.getenv("MINICODER_BASE_URL"),
+            max_tokens=int(os.getenv("MINICODER_MAX_TOKENS", "4096")),
+            temperature=float(os.getenv("MINICODER_TEMPERATURE", "0")),
+            max_context_tokens=int(os.getenv("MINICODER_MAX_CONTEXT", "128000")),
+            provider=os.getenv("MINICODER_PROVIDER", "openai"),
             fallback_models=tuple(
                 model.strip()
-                for model in os.getenv("CORECODER_FALLBACK_MODELS", "").split(",")
+                for model in os.getenv("MINICODER_FALLBACK_MODELS", "").split(",")
                 if model.strip()
             ),
             max_cost_usd=_optional_budget(),
-            sandbox=_choice("CORECODER_SANDBOX", "off", ("off", "docker")),
-            sandbox_image=os.getenv("CORECODER_SANDBOX_IMAGE") or "python:3.12-slim",
+            sandbox=_choice("MINICODER_SANDBOX", "off", ("off", "docker")),
+            sandbox_image=os.getenv("MINICODER_SANDBOX_IMAGE") or "python:3.12-slim",
             # "host" is deliberately not offered: it would undo the isolation
-            sandbox_network=_choice("CORECODER_SANDBOX_NETWORK", "none", ("none", "bridge")),
-            code_search=_flag("CORECODER_CODE_SEARCH"),
-            repo_map=_flag("CORECODER_REPO_MAP"),
-            goal_max_blocks=_positive_int("CORECODER_GOAL_MAX_BLOCKS", 5),
-            judge_model=(os.getenv("CORECODER_JUDGE_MODEL") or "").strip() or None,
-            memory=_flag("CORECODER_MEMORY"),
-            skills=_flag("CORECODER_SKILLS"),
-            safe_parallel=_flag("CORECODER_SAFE_PARALLEL"),
-            background=_flag("CORECODER_BACKGROUND"),
-            autosave=_flag("CORECODER_AUTOSAVE"),
-            project_doc=_flag("CORECODER_PROJECT_DOC"),
+            sandbox_network=_choice("MINICODER_SANDBOX_NETWORK", "none", ("none", "bridge")),
+            code_search=_flag("MINICODER_CODE_SEARCH"),
+            repo_map=_flag("MINICODER_REPO_MAP"),
+            goal_max_blocks=_positive_int("MINICODER_GOAL_MAX_BLOCKS", 5),
+            judge_model=(os.getenv("MINICODER_JUDGE_MODEL") or "").strip() or None,
+            memory=_flag("MINICODER_MEMORY"),
+            skills=_flag("MINICODER_SKILLS"),
+            safe_parallel=_flag("MINICODER_SAFE_PARALLEL"),
+            background=_flag("MINICODER_BACKGROUND"),
+            autosave=_flag("MINICODER_AUTOSAVE"),
+            project_doc=_flag("MINICODER_PROJECT_DOC"),
         )

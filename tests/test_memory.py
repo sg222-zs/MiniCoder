@@ -7,13 +7,13 @@ import threading
 
 import pytest
 
-from corecoder import Agent, Config, cli
-from corecoder import memory as memory_module
-from corecoder.demo import ScriptedLLM
-from corecoder.goal import GoalController
-from corecoder.llm import LLMResponse
-from corecoder.memory import Memory, Record, dialogue_text, parse_frontmatter, project_id
-from corecoder.tools.agent import AgentTool
+from minicoder import Agent, Config, cli
+from minicoder import memory as memory_module
+from minicoder.demo import ScriptedLLM
+from minicoder.goal import GoalController
+from minicoder.llm import LLMResponse
+from minicoder.memory import Memory, Record, dialogue_text, parse_frontmatter, project_id
+from minicoder.tools.agent import AgentTool
 from tests.conftest import repl_with
 
 
@@ -402,14 +402,14 @@ def test_reset_drops_the_recall_but_keeps_the_memories(tmp_path):
 
 def test_config_flag(monkeypatch):
     assert Config.from_env().memory is False
-    monkeypatch.setenv("CORECODER_MEMORY", "1")
+    monkeypatch.setenv("MINICODER_MEMORY", "1")
     assert Config.from_env().memory is True
 
 
 def _main(monkeypatch, argv):
-    monkeypatch.setenv("CORECODER_API_KEY", "test-key")
-    monkeypatch.setenv("CORECODER_MEMORY", "1")
-    monkeypatch.setattr(sys, "argv", ["corecoder", *argv])
+    monkeypatch.setenv("MINICODER_API_KEY", "test-key")
+    monkeypatch.setenv("MINICODER_MEMORY", "1")
+    monkeypatch.setattr(sys, "argv", ["minicoder", *argv])
     monkeypatch.setattr(cli, "load_mcp_tools", list)
     captured = {}
     monkeypatch.setattr(cli, "_run_once", lambda agent, prompt: captured.setdefault("agent", agent))

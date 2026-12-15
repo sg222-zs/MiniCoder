@@ -2,7 +2,7 @@
 
 edit_file and write_file record a checkpoint before touching a file; /undo
 pops the latest one and restores the previous bytes (or removes the file if
-it did not exist). The stack persists to ~/.corecoder/checkpoints.json so
+it did not exist). The stack persists to ~/.minicoder/checkpoints.json so
 /undo still reaches back into earlier sessions after a restart. Bash side
 effects are not tracked, only the two file-writing tools.
 
@@ -16,7 +16,7 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-CHECKPOINTS_FILE = Path.home() / ".corecoder" / "checkpoints.json"
+CHECKPOINTS_FILE = Path.home() / ".minicoder" / "checkpoints.json"
 
 @dataclass
 class _Checkpoint:

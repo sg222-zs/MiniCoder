@@ -1,10 +1,10 @@
-"""CORECODER_AUTOSAVE (改造 I): one session file per conversation, kept current."""
+"""MINICODER_AUTOSAVE (改造 I): one session file per conversation, kept current."""
 
 import pytest
 
-from corecoder import Agent, Config, cli, session
-from corecoder.demo import ScriptedLLM
-from corecoder.llm import LLMResponse
+from minicoder import Agent, Config, cli, session
+from minicoder.demo import ScriptedLLM
+from minicoder.llm import LLMResponse
 
 from .conftest import repl_with
 

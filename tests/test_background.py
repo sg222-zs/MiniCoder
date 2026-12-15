@@ -7,18 +7,18 @@ import time
 
 import pytest
 
-from corecoder import Agent, Config, cli
-from corecoder.background import NOTICE_PREFIX, BackgroundError, BackgroundManager, read_log
-from corecoder.demo import ScriptedLLM
-from corecoder.goal import GoalController
-from corecoder.llm import LLMResponse, ToolCall
-from corecoder.memory import dialogue_text
-from corecoder.permissions import Permission
-from corecoder.sandbox import HostRunner
-from corecoder.tools import ALL_TOOLS, BashTool
-from corecoder.tools.agent import AgentTool
-from corecoder.tools.background_bash import BackgroundBashTool
-from corecoder.tools.bash import get_tracked_cwd, set_tracked_cwd
+from minicoder import Agent, Config, cli
+from minicoder.background import NOTICE_PREFIX, BackgroundError, BackgroundManager, read_log
+from minicoder.demo import ScriptedLLM
+from minicoder.goal import GoalController
+from minicoder.llm import LLMResponse, ToolCall
+from minicoder.memory import dialogue_text
+from minicoder.permissions import Permission
+from minicoder.sandbox import HostRunner
+from minicoder.tools import ALL_TOOLS, BashTool
+from minicoder.tools.agent import AgentTool
+from minicoder.tools.background_bash import BackgroundBashTool
+from minicoder.tools.bash import get_tracked_cwd, set_tracked_cwd
 
 from .conftest import repl_with
 
@@ -294,8 +294,8 @@ def test_notices_are_not_taken_for_the_users_words(manager):
 
 def _run_main(monkeypatch, tmp_path, *argv):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("CORECODER_API_KEY", "test-key")
-    monkeypatch.setattr(sys, "argv", ["corecoder", *argv])
+    monkeypatch.setenv("MINICODER_API_KEY", "test-key")
+    monkeypatch.setattr(sys, "argv", ["minicoder", *argv])
     monkeypatch.setattr(cli, "load_mcp_tools", list)
     monkeypatch.setattr(cli.signal, "signal", lambda *a: None)
     captured = {}
@@ -312,7 +312,7 @@ def test_cli_is_off_by_default(monkeypatch, tmp_path):
 
 
 def test_cli_waits_at_the_end_only_in_one_shot_mode(monkeypatch, tmp_path):
-    monkeypatch.setenv("CORECODER_BACKGROUND", "1")
+    monkeypatch.setenv("MINICODER_BACKGROUND", "1")
     closed = []
     monkeypatch.setattr(cli.atexit, "register", closed.append)
     one_shot = _run_main(monkeypatch, tmp_path, "-p", "hi")

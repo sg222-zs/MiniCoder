@@ -6,12 +6,12 @@ import time
 
 import pytest
 
-from corecoder import Agent, cli
-from corecoder.demo import ScriptedLLM
-from corecoder.events import EventStream, RunStats, tool_status
-from corecoder.llm import LLMResponse, ToolCall
-from corecoder.permissions import Permission
-from corecoder.tools.base import Tool
+from minicoder import Agent, cli
+from minicoder.demo import ScriptedLLM
+from minicoder.events import EventStream, RunStats, tool_status
+from minicoder.llm import LLMResponse, ToolCall
+from minicoder.permissions import Permission
+from minicoder.tools.base import Tool
 
 
 class _Tool(Tool):
@@ -189,7 +189,7 @@ def _one_shot(monkeypatch, tmp_path, script, *argv):
     monkeypatch.setattr(cli, "load_mcp_tools", list)
     monkeypatch.setattr(cli, "load_hooks", lambda: None)
     path = tmp_path / "stats.json"
-    monkeypatch.setattr(sys, "argv", ["corecoder", "-m", "m1", "-p", "go", "--yes", "--stats-json", str(path), *argv])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "-m", "m1", "-p", "go", "--yes", "--stats-json", str(path), *argv])
     try:
         cli.main()
     except SystemExit:

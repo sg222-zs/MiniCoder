@@ -4,8 +4,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from corecoder import cli, session
-from corecoder.context import ContextManager, estimate_tokens
+from minicoder import cli, session
+from minicoder.context import ContextManager, estimate_tokens
 
 
 @pytest.fixture
@@ -37,7 +37,7 @@ def test_inspect_context_reports_only_estimates_for_the_saved_buffer(isolated_se
     session.save_session(messages, "fixture-model", "buffer")
     path = isolated_sessions / "buffer.json"
     before = path.read_bytes()
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--inspect-session", "buffer", "--context", *(["--json"] if as_json else [])])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--inspect-session", "buffer", "--context", *(["--json"] if as_json else [])])
 
     cli.main()
 
@@ -66,7 +66,7 @@ def test_inspect_context_reports_only_estimates_for_the_saved_buffer(isolated_se
 
 def test_inspect_context_of_an_empty_session_and_missing_session(isolated_sessions, monkeypatch, capsys):
     session.save_session([], "fixture-model", "empty")
-    args = ["corecoder", "--inspect-session", "empty", "--context", "--json"]
+    args = ["minicoder", "--inspect-session", "empty", "--context", "--json"]
     monkeypatch.setattr(sys, "argv", args)
     cli.main()
     assert json.loads(capsys.readouterr().out)["context"]["estimated_tokens"] == 0
@@ -80,7 +80,7 @@ def test_inspect_context_of_an_empty_session_and_missing_session(isolated_sessio
 
 @pytest.mark.parametrize("other", [[], ["--list-sessions"], ["--resume", "old"]])
 def test_context_option_is_only_valid_for_session_inspection(isolated_sessions, monkeypatch, capsys, other):
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--context", *other])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--context", *other])
     with pytest.raises(SystemExit) as error:
         cli.main()
     assert error.value.code == 2 and "--context requires --inspect-session" in capsys.readouterr().err
@@ -115,7 +115,7 @@ def test_inspect_file_activity_counts_requests_and_batch_replies(isolated_sessio
     session.save_session(_file_activity_history(), "fixture-model", "activity")
     path = isolated_sessions / "activity.json"
     before = path.read_bytes()
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--inspect-session", "activity", "--file-activity", "--json"])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--inspect-session", "activity", "--file-activity", "--json"])
 
     cli.main()
 
@@ -138,7 +138,7 @@ def test_inspect_file_activity_text_is_offline_and_escaped(isolated_sessions, mo
     session.save_session(history, "fixture-model", "escaped")
     path = isolated_sessions / "escaped.json"
     before = path.read_bytes()
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--inspect-session", "escaped", "--file-activity"])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--inspect-session", "escaped", "--file-activity"])
 
     cli.main()
 
@@ -156,14 +156,14 @@ def test_inspect_file_activity_text_is_offline_and_escaped(isolated_sessions, mo
 def test_inspect_file_activity_empty_report(isolated_sessions, monkeypatch, capsys):
     session.save_session([{"role": "user", "content": "no tools"}, {"role": "assistant", "content": "answer"}],
                          "fixture-model", "quiet")
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--inspect-session", "quiet", "--file-activity", "--json"])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--inspect-session", "quiet", "--file-activity", "--json"])
     cli.main()
     assert json.loads(capsys.readouterr().out)["file_activity"] == []
 
 
 @pytest.mark.parametrize("other", [[], ["--list-sessions"], ["--resume", "old"]])
 def test_file_activity_option_is_only_valid_for_session_inspection(isolated_sessions, monkeypatch, capsys, other):
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--file-activity", *other])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--file-activity", *other])
     with pytest.raises(SystemExit) as error:
         cli.main()
     assert error.value.code == 2 and "--file-activity requires --inspect-session" in capsys.readouterr().err
@@ -174,7 +174,7 @@ def test_inspect_tool_activity_counts_requests_and_batch_replies(isolated_sessio
     session.save_session(history, "fixture-model", "tool-activity")
     path = isolated_sessions / "tool-activity.json"
     before = path.read_bytes()
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--inspect-session", "tool-activity", "--tool-activity", "--json"])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--inspect-session", "tool-activity", "--tool-activity", "--json"])
 
     cli.main()
 
@@ -196,7 +196,7 @@ def test_inspect_tool_activity_text_lists_each_tool(isolated_sessions, monkeypat
     session.save_session(_file_activity_history(), "fixture-model", "tool-text")
     path = isolated_sessions / "tool-text.json"
     before = path.read_bytes()
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--inspect-session", "tool-text", "--tool-activity"])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--inspect-session", "tool-text", "--tool-activity"])
 
     cli.main()
 
@@ -214,7 +214,7 @@ def test_inspect_tool_activity_text_lists_each_tool(isolated_sessions, monkeypat
 def test_inspect_tool_activity_empty_report(isolated_sessions, monkeypatch, capsys):
     session.save_session([{"role": "user", "content": "no tools"}, {"role": "assistant", "content": "answer"}],
                          "fixture-model", "quiet-tools")
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--inspect-session", "quiet-tools", "--tool-activity", "--json"])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--inspect-session", "quiet-tools", "--tool-activity", "--json"])
     cli.main()
     assert json.loads(capsys.readouterr().out)["tool_activity"] == []
 
@@ -223,7 +223,7 @@ def test_inspect_tool_activity_combines_with_file_activity(isolated_sessions, mo
     session.save_session(_file_activity_history(), "fixture-model", "both")
     monkeypatch.setattr(
         sys, "argv",
-        ["corecoder", "--inspect-session", "both", "--tool-activity", "--file-activity", "--json"],
+        ["minicoder", "--inspect-session", "both", "--tool-activity", "--file-activity", "--json"],
     )
 
     cli.main()
@@ -234,7 +234,7 @@ def test_inspect_tool_activity_combines_with_file_activity(isolated_sessions, mo
 
 @pytest.mark.parametrize("other", [[], ["--list-sessions"], ["--resume", "old"]])
 def test_tool_activity_option_is_only_valid_for_session_inspection(isolated_sessions, monkeypatch, capsys, other):
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--tool-activity", *other])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--tool-activity", *other])
     with pytest.raises(SystemExit) as error:
         cli.main()
     assert error.value.code == 2 and "--tool-activity requires --inspect-session" in capsys.readouterr().err
@@ -257,7 +257,7 @@ def test_compare_sessions_reports_only_the_stored_prefix(
     session.save_session(left, "private-model-a", "left")
     session.save_session(right, "private-model-b", "right")
     before = {p.name: p.read_bytes() for p in isolated_sessions.iterdir()}
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--compare-sessions", "left", "right"])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--compare-sessions", "left", "right"])
 
     cli.main()
 
@@ -284,7 +284,7 @@ def test_compare_sessions_reports_bad_inputs_without_partial_output(
     session.save_session([], "m", "valid")
     (isolated_sessions / "corrupt.json").write_text('{"model": "private", "messages": null}', encoding="utf-8")
     before = {p.name: p.read_bytes() for p in isolated_sessions.iterdir()}
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--compare-sessions", *args])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--compare-sessions", *args])
 
     with pytest.raises(SystemExit) as error:
         cli.main()
@@ -300,7 +300,7 @@ def test_compare_sessions_reports_bad_inputs_without_partial_output(
     ["--fork-session", "one", "--before-turn", "1"], ["--before-turn", "1"], ["-p", ""], ["--demo"],
 ])
 def test_compare_sessions_cannot_start_another_mode(other, isolated_sessions, monkeypatch, capsys):
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--compare-sessions", "left", "right", *other])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--compare-sessions", "left", "right", *other])
 
     with pytest.raises(SystemExit) as error:
         cli.main()
@@ -317,7 +317,7 @@ def test_list_sessions_offline(isolated_sessions, monkeypatch, capsys):
     ], "research-model")
     path = isolated_sessions / f"{sid}.json"
     before = path.read_bytes()
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--list-sessions"])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--list-sessions"])
 
     cli.main()
 
@@ -335,7 +335,7 @@ def test_list_sessions_searches_before_the_recent_limit(isolated_sessions, monke
     for i in range(22):
         session.save_session([], "latest-model", f"recent-{i:02}")
     before = {p.name: p.read_bytes() for p in isolated_sessions.iterdir()}
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--list-sessions", query])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--list-sessions", query])
 
     cli.main()
 
@@ -365,7 +365,7 @@ def test_list_sessions_here_intersects_query_before_limit(isolated_sessions, tmp
     for i in range(22):
         _directory_archive(isolated_sessions, f"recent-{i:02}", str(tmp_path / "elsewhere"))
     before = {p.name: p.read_bytes() for p in isolated_sessions.iterdir()}
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--list-sessions", "RELEASE", "--here", "--json"])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--list-sessions", "RELEASE", "--here", "--json"])
 
     cli.main()
 
@@ -384,7 +384,7 @@ def test_list_sessions_here_excludes_unknown_and_child_directories(isolated_sess
     _directory_archive(isolated_sessions, "invalid-field", [str(tmp_path)])
     _directory_archive(isolated_sessions, "relative-field", ".")
     session.save_session([], "legacy-model", "old-format")
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--list-sessions", "--here"])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--list-sessions", "--here"])
 
     cli.main()
 
@@ -392,7 +392,7 @@ def test_list_sessions_here_excludes_unknown_and_child_directories(isolated_sess
     assert not result.err
     assert "this-project" in result.out
     assert all(name not in result.out for name in ("child-project", "invalid-field", "relative-field", "old-format"))
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--list-sessions", "--json"])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--list-sessions", "--json"])
     cli.main()
     assert {row["id"] for row in json.loads(capsys.readouterr().out)} == {
         "this-project", "child-project", "invalid-field", "relative-field", "old-format",
@@ -401,7 +401,7 @@ def test_list_sessions_here_excludes_unknown_and_child_directories(isolated_sess
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     monkeypatch.chdir(elsewhere)
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--list-sessions", "--here", "--json"])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--list-sessions", "--here", "--json"])
     cli.main()
     assert json.loads(capsys.readouterr().out) == []
 
@@ -412,7 +412,7 @@ def test_fork_keeps_the_original_directory_when_run_elsewhere(isolated_sessions,
     parent = _directory_archive(isolated_sessions, "source", str(origin.resolve()))
     before = parent.read_bytes()
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--fork-session", "source", "--before-turn", "1"])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--fork-session", "source", "--before-turn", "1"])
 
     cli.main()
 
@@ -424,7 +424,7 @@ def test_fork_keeps_the_original_directory_when_run_elsewhere(isolated_sessions,
 
 @pytest.mark.parametrize("mode", [[], ["--inspect-session", "saved"], ["--resume", "saved"]])
 def test_here_requires_the_catalog_mode(mode, isolated_sessions, monkeypatch, capsys):
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--here", *mode])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--here", *mode])
     with pytest.raises(SystemExit) as error:
         cli.main()
     assert error.value.code == 2
@@ -437,7 +437,7 @@ def test_list_sessions_does_not_search_hidden_message_content(isolated_sessions,
         {"role": "user", "content": "A" * 80 + "hidden-value"},
         {"role": "assistant", "content": "hidden-value"},
     ], "model", "saved")
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--list-sessions", "hidden-value"])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--list-sessions", "hidden-value"])
 
     cli.main()
 
@@ -454,7 +454,7 @@ def test_search_content_matches_later_dialogue(query, json_output, isolated_sess
         {"role": "user", "content": "随后说明"},
     ], "model", "matching")
     before = (isolated_sessions / "matching.json").read_bytes()
-    args = ["corecoder", "--list-sessions", query, "--search-content"]
+    args = ["minicoder", "--list-sessions", query, "--search-content"]
     monkeypatch.setattr(sys, "argv", args + (["--json"] if json_output else []))
 
     cli.main()
@@ -485,11 +485,11 @@ def test_search_content_excludes_summary_and_hidden_fields(isolated_sessions, mo
         {"role": "user", "content": f"{marker}\nQuoted during discussion"},
     ], "metadata-only", "fixture")
     for query in ("hidden value", "earlier conversation", "metadata-only", "prompt Next"):
-        monkeypatch.setattr(sys, "argv", ["corecoder", "--list-sessions", query, "--search-content", "--json"])
+        monkeypatch.setattr(sys, "argv", ["minicoder", "--list-sessions", query, "--search-content", "--json"])
         cli.main()
         assert json.loads(capsys.readouterr().out) == []
 
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--list-sessions", marker, "--search-content", "--json"])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--list-sessions", marker, "--search-content", "--json"])
     cli.main()
     [row] = json.loads(capsys.readouterr().out)
     assert row["preview"] == "First retained prompt"
@@ -505,7 +505,7 @@ def test_search_content_combines_directory_match_and_limit(isolated_sessions, tm
         session.save_session(history, "m", f"z_away_{i:02}", cwd=str(elsewhere))
     session.save_session(history, "m", "z_old")
     monkeypatch.chdir(here)
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--list-sessions", "build receipt", "--search-content", "--here", "--json"])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--list-sessions", "build receipt", "--search-content", "--here", "--json"])
 
     cli.main()
 
@@ -516,7 +516,7 @@ def test_search_content_combines_directory_match_and_limit(isolated_sessions, tm
 
 @pytest.mark.parametrize("args", [[], ["--list-sessions"], ["--list-sessions", "  "]])
 def test_search_content_requires_a_query(args, isolated_sessions, monkeypatch, capsys):
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--search-content", *args])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--search-content", *args])
     with pytest.raises(SystemExit) as error:
         cli.main()
     assert error.value.code == 2
@@ -528,7 +528,7 @@ def test_list_sessions_skips_non_object_record(isolated_sessions, monkeypatch, c
     sid = session.save_session([{"role": "user", "content": "keep this"}], "m")
     unreadable = isolated_sessions / "zz_not_a_session.json"
     unreadable.write_text("[]", encoding="utf-8")
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--list-sessions"])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--list-sessions"])
 
     cli.main()
 
@@ -539,7 +539,7 @@ def test_list_sessions_skips_non_object_record(isolated_sessions, monkeypatch, c
 
 
 def test_list_sessions_empty_is_read_only(isolated_sessions, monkeypatch, capsys):
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--list-sessions"])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--list-sessions"])
 
     cli.main()
 
@@ -554,7 +554,7 @@ def test_json_session_catalog_has_only_visible_fields(isolated_sessions, monkeyp
     ], "local-model", "keep")
     session.save_session([], "other-model", "skip")
     before = {p.name: p.read_bytes() for p in isolated_sessions.iterdir()}
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--list-sessions", "发布", "--json"])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--list-sessions", "发布", "--json"])
 
     cli.main()
 
@@ -569,7 +569,7 @@ def test_json_session_catalog_has_only_visible_fields(isolated_sessions, monkeyp
 
 
 def test_json_session_catalog_returns_empty_array(isolated_sessions, monkeypatch, capsys):
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--list-sessions", "--json"])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--list-sessions", "--json"])
 
     cli.main()
 
@@ -578,7 +578,7 @@ def test_json_session_catalog_returns_empty_array(isolated_sessions, monkeypatch
 
 
 def test_session_catalog_json_cannot_start_an_agent(isolated_sessions, monkeypatch, capsys):
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--json"])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--json"])
 
     with pytest.raises(SystemExit) as error:
         cli.main()
@@ -589,7 +589,7 @@ def test_session_catalog_json_cannot_start_an_agent(isolated_sessions, monkeypat
 
 @pytest.mark.parametrize("other", [["--resume", "old-id"], ["--prompt", "hello"], ["--demo"]])
 def test_list_sessions_cannot_start_another_mode(other, isolated_sessions, monkeypatch, capsys):
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--list-sessions", *other])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--list-sessions", *other])
 
     with pytest.raises(SystemExit) as error:
         cli.main()
@@ -615,7 +615,7 @@ def test_inspect_session_only_prints_metadata(isolated_sessions, monkeypatch, ca
         "model": "saved-model", "saved_at": "2026-11-25 09:00:00", "messages": history,
     }), encoding="utf-8")
     before = path.read_bytes()
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--inspect-session", "restored"])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--inspect-session", "restored"])
 
     cli.main()
 
@@ -647,7 +647,7 @@ def test_inspect_session_json_reports_counts_without_dialogue(isolated_sessions,
     path = isolated_sessions / "saved.json"
     path.write_text(json.dumps({"model": "研究模型", "messages": history}), encoding="utf-8")
     before = path.read_bytes()
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--inspect-session", "saved", "--json"])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--inspect-session", "saved", "--json"])
 
     cli.main()
 
@@ -665,7 +665,7 @@ def test_inspect_session_json_errors_leave_stdout_empty(isolated_sessions, monke
     if exists:
         isolated_sessions.mkdir()
         (isolated_sessions / "saved.json").write_text("{}", encoding="utf-8")
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--inspect-session", "saved", "--json"])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--inspect-session", "saved", "--json"])
 
     with pytest.raises(SystemExit) as error:
         cli.main()
@@ -689,7 +689,7 @@ def test_fork_keeps_complete_prefix_without_starting_a_run(isolated_sessions, mo
     sid = session.save_session(original, "saved-model", "original")
     source = isolated_sessions / f"{sid}.json"
     before = source.read_bytes()
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--fork-session", sid, "--before-turn", "2"])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--fork-session", sid, "--before-turn", "2"])
 
     cli.main()
 
@@ -718,12 +718,12 @@ def test_fork_skips_generated_summary_for_numbering(isolated_sessions, monkeypat
     sid = session.save_session(history, "saved-model", "original")
     source = isolated_sessions / f"{sid}.json"
     before = source.read_bytes()
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--inspect-session", sid])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--inspect-session", sid])
 
     cli.main()
 
     assert "Retained turns: 2" in capsys.readouterr().out
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--fork-session", sid, "--before-turn", "2"])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--fork-session", sid, "--before-turn", "2"])
     cli.main()
 
     child, = (path.stem for path in isolated_sessions.glob("*.json") if path != source)
@@ -740,7 +740,7 @@ def test_fork_before_first_user_turn_can_start_empty(isolated_sessions, monkeypa
         {"role": "user", "content": first_content},
         {"role": "assistant", "content": "This is a normal answer."},
     ], "saved-model")
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--fork-session", sid, "--before-turn", "1"])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--fork-session", sid, "--before-turn", "1"])
 
     cli.main()
 
@@ -759,7 +759,7 @@ def test_fork_before_first_user_turn_can_start_empty(isolated_sessions, monkeypa
     )],
 ])
 def test_fork_rejects_conflicting_or_incomplete_arguments(isolated_sessions, monkeypatch, capsys, argv):
-    monkeypatch.setattr(sys, "argv", ["corecoder", *argv])
+    monkeypatch.setattr(sys, "argv", ["minicoder", *argv])
 
     with pytest.raises(SystemExit) as error:
         cli.main()
@@ -781,7 +781,7 @@ def test_fork_rejects_turns_not_in_the_archive(isolated_sessions, monkeypatch, c
     sid = session.save_session(history, "saved-model", "original")
     source = isolated_sessions / f"{sid}.json"
     before = source.read_bytes()
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--fork-session", sid, "--before-turn", turn])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--fork-session", sid, "--before-turn", turn])
 
     with pytest.raises(SystemExit) as error:
         cli.main()
@@ -806,7 +806,7 @@ def test_failed_fork_leaves_existing_archives_unchanged(isolated_sessions, monke
         monkeypatch.setattr(session, "_new_session_id", lambda: "occupied")
     else:
         monkeypatch.setattr(session.os, failure, fail)
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--fork-session", sid, "--before-turn", "1"])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--fork-session", sid, "--before-turn", "1"])
 
     with pytest.raises(SystemExit) as error:
         cli.main()
@@ -827,7 +827,7 @@ def test_fork_reports_created_session_even_if_staging_cleanup_fails(isolated_ses
         return unlink(path, *args, **kwargs)
 
     monkeypatch.setattr(type(isolated_sessions), "unlink", fail_staging_cleanup)
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--fork-session", sid, "--before-turn", "1"])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--fork-session", sid, "--before-turn", "1"])
 
     cli.main()
 
@@ -859,7 +859,7 @@ def test_export_keeps_only_retained_visible_text(prefix, isolated_sessions, monk
         json.dumps({"model": "fixture-model", "messages": history}, ensure_ascii=False), encoding="utf-8",
     )
     before = {p.name: p.read_bytes() for p in isolated_sessions.iterdir()}
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--export-session", "fixture"])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--export-session", "fixture"])
 
     for _ in range(2):
         cli.main()
@@ -875,7 +875,7 @@ def test_export_keeps_only_retained_visible_text(prefix, isolated_sessions, monk
 
 def test_export_empty_dialogue_has_no_hidden_content(isolated_sessions, monkeypatch, capsys):
     session.save_session([{"role": "user", "content": "  "}, {"role": "tool", "content": "hidden"}], "m", "empty")
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--export-session", "empty"])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--export-session", "empty"])
 
     cli.main()
 
@@ -890,7 +890,7 @@ def test_export_all_sessions_writes_complete_archive_without_modifying_sources(i
     (isolated_sessions / "corrupt.json").write_text('{"model": "m", "messages": null}', encoding="utf-8")
     before = {path.name: path.read_bytes() for path in isolated_sessions.iterdir()}
     destination = tmp_path / "backup"
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--export-all-sessions", str(destination)])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--export-all-sessions", str(destination)])
 
     cli.main()
 
@@ -915,7 +915,7 @@ def test_export_all_sessions_here_exports_only_the_current_directory(isolated_se
     _directory_archive(isolated_sessions, "other", str(tmp_path / "elsewhere"))
     destination = tmp_path / "backup-here"
     monkeypatch.chdir(project)
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--export-all-sessions", str(destination), "--here"])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--export-all-sessions", str(destination), "--here"])
 
     cli.main()
 
@@ -929,7 +929,7 @@ def test_export_all_sessions_rejects_an_existing_destination_without_overwrite(i
     destination.mkdir()
     keep = destination / "keep.txt"
     keep.write_text("do not replace", encoding="utf-8")
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--export-all-sessions", str(destination)])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--export-all-sessions", str(destination)])
 
     with pytest.raises(SystemExit) as error:
         cli.main()
@@ -950,7 +950,7 @@ def test_export_all_sessions_cleans_its_staging_directory_on_failure(isolated_se
         return original_write_text(path, *args, **kwargs)
 
     monkeypatch.setattr(type(destination), "write_text", fail_index)
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--export-all-sessions", str(destination)])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--export-all-sessions", str(destination)])
 
     with pytest.raises(SystemExit) as error:
         cli.main()
@@ -961,7 +961,7 @@ def test_export_all_sessions_cleans_its_staging_directory_on_failure(isolated_se
 
 def test_export_all_sessions_empty_archive_has_an_empty_index(isolated_sessions, tmp_path, monkeypatch, capsys):
     destination = tmp_path / "empty-backup"
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--export-all-sessions", str(destination)])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--export-all-sessions", str(destination)])
 
     cli.main()
 
@@ -971,7 +971,7 @@ def test_export_all_sessions_empty_archive_has_an_empty_index(isolated_sessions,
 
 @pytest.mark.parametrize("other", [["--resume", "id"], ["-p", ""], ["--demo"], ["--list-sessions"], ["--json"]])
 def test_export_session_rejects_conflicting_modes(other, isolated_sessions, monkeypatch, capsys):
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--export-session", "fixture", *other])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--export-session", "fixture", *other])
     with pytest.raises(SystemExit) as error:
         cli.main()
     result = capsys.readouterr()
@@ -1005,7 +1005,7 @@ def test_offline_session_failure_precedes_configuration(mode, case, diagnostic, 
             return read_text(path, *args, **kwargs)
 
         monkeypatch.setattr(type(target), "read_text", refuse_one)
-    args = ["corecoder", mode, "fixture"]
+    args = ["minicoder", mode, "fixture"]
     if mode == "--fork-session":
         args.extend(["--before-turn", "1"])
     monkeypatch.setattr(sys, "argv", args)
@@ -1022,7 +1022,7 @@ def test_offline_session_failure_precedes_configuration(mode, case, diagnostic, 
 
 @pytest.mark.parametrize("other", [["--resume", "old"], ["-p", "hello"], ["--demo"], ["--list-sessions"]])
 def test_inspect_session_cannot_start_another_mode(other, isolated_sessions, monkeypatch, capsys):
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--inspect-session", "id", *other])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "--inspect-session", "id", *other])
 
     with pytest.raises(SystemExit) as error:
         cli.main()
@@ -1040,7 +1040,7 @@ def test_valid_resume_installs_history_and_selects_model_before_construction(
     sid = session.save_session(history, "saved-model")
     created = []
     handled = []
-    args = ["corecoder", "--resume", sid, *override]
+    args = ["minicoder", "--resume", sid, *override]
     if prompt:
         args.extend(["-p", prompt])
     monkeypatch.setattr(sys, "argv", args)

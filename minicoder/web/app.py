@@ -205,7 +205,7 @@ def session_changes(session_id: str) -> list[dict]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="corecoder-web", description="Local web page for corecoder, in this directory.")
+    parser = argparse.ArgumentParser(prog="minicoder-web", description="Local web page for minicoder, in this directory.")
     parser.add_argument("--port", type=int, default=8765, help="Port on 127.0.0.1 (default: 8765; 0 picks a free one)")
     parser.add_argument("--no-open", action="store_true", help="Only print the address, do not open a browser")
     args = parser.parse_args()
@@ -213,7 +213,7 @@ def main() -> None:
         import fastapi  # noqa: F401
         import uvicorn
     except ImportError:
-        sys.exit('corecoder-web needs extra packages: pip install -e ".[web]"')
+        sys.exit('minicoder-web needs extra packages: pip install -e ".[web]"')
 
     # bound here, not by uvicorn: the address is then ready before the browser asks for it
     listener = socket.socket()
@@ -226,7 +226,7 @@ def main() -> None:
     port = listener.getsockname()[1]
     token = secrets.token_urlsafe(32)
     url = f"http://127.0.0.1:{port}/#token={token}"
-    print(f"CoreCoder in {Path.cwd()}\n  {url}\nCtrl+C stops it. The address contains your access token: do not share it.", flush=True)
+    print(f"MiniCoder in {Path.cwd()}\n  {url}\nCtrl+C stops it. The address contains your access token: do not share it.", flush=True)
     if not args.no_open:
         webbrowser.open(url)
     config = uvicorn.Config(create_app(token, port), log_level="warning", timeout_graceful_shutdown=2)

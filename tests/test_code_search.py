@@ -8,17 +8,17 @@ import textwrap
 
 import pytest
 
-from corecoder import Agent, Config, cli
-from corecoder import repomap as repomap_module
-from corecoder.demo import ScriptedLLM
-from corecoder.llm import LLMResponse, ToolCall
-from corecoder.permissions import Permission
-from corecoder.prompt import system_prompt
-from corecoder.repomap import RepoIndex, chunk_file, format_hits, tokenize
-from corecoder.tools import ALL_TOOLS
-from corecoder.tools.agent import AgentTool
-from corecoder.tools.search_code import SearchCodeTool
-from corecoder.tools.write import WriteFileTool
+from minicoder import Agent, Config, cli
+from minicoder import repomap as repomap_module
+from minicoder.demo import ScriptedLLM
+from minicoder.llm import LLMResponse, ToolCall
+from minicoder.permissions import Permission
+from minicoder.prompt import system_prompt
+from minicoder.repomap import RepoIndex, chunk_file, format_hits, tokenize
+from minicoder.tools import ALL_TOOLS
+from minicoder.tools.agent import AgentTool
+from minicoder.tools.search_code import SearchCodeTool
+from minicoder.tools.write import WriteFileTool
 
 needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
 
@@ -337,18 +337,18 @@ def test_system_prompt_appends_repo_map():
 
 def test_config_flags(monkeypatch):
     assert (Config.from_env().code_search, Config.from_env().repo_map) == (False, False)
-    monkeypatch.setenv("CORECODER_CODE_SEARCH", "1")
-    monkeypatch.setenv("CORECODER_REPO_MAP", "true")
+    monkeypatch.setenv("MINICODER_CODE_SEARCH", "1")
+    monkeypatch.setenv("MINICODER_REPO_MAP", "true")
     config = Config.from_env()
     assert (config.code_search, config.repo_map) == (True, True)
 
 
 def _run_main(monkeypatch, repo, **env):
     monkeypatch.chdir(repo)
-    monkeypatch.setenv("CORECODER_API_KEY", "test-key")
+    monkeypatch.setenv("MINICODER_API_KEY", "test-key")
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    monkeypatch.setattr(sys, "argv", ["corecoder", "-p", "hi"])
+    monkeypatch.setattr(sys, "argv", ["minicoder", "-p", "hi"])
     monkeypatch.setattr(cli, "load_mcp_tools", list)
     captured = {}
     monkeypatch.setattr(cli, "_run_once", lambda agent, prompt: captured.setdefault("agent", agent))
@@ -363,7 +363,7 @@ def test_cli_default_has_no_search_and_no_map(monkeypatch, repo):
 
 
 def test_cli_adds_search_code_and_repo_map(monkeypatch, repo):
-    agent = _run_main(monkeypatch, repo, CORECODER_CODE_SEARCH="1", CORECODER_REPO_MAP="1")
+    agent = _run_main(monkeypatch, repo, MINICODER_CODE_SEARCH="1", MINICODER_REPO_MAP="1")
     names = [t.name for t in agent.tools]
     assert names == [t.name for t in ALL_TOOLS] + ["search_code"]
     assert "  def parse_config(path)" in agent._system
@@ -372,6 +372,6 @@ def test_cli_adds_search_code_and_repo_map(monkeypatch, repo):
 
 
 def test_cli_repo_map_alone_adds_no_tool(monkeypatch, repo):
-    agent = _run_main(monkeypatch, repo, CORECODER_REPO_MAP="1")
+    agent = _run_main(monkeypatch, repo, MINICODER_REPO_MAP="1")
     assert "search_code" not in agent._tool_by_name
     assert "# Repository map" in agent._system

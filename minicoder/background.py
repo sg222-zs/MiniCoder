@@ -1,7 +1,7 @@
 """Background bash commands: start now, hear about the result later.
 
 A foreground bash call blocks the whole loop until it returns. With
-CORECODER_BACKGROUND=1 the bash tool takes run_in_background=true: the call
+MINICODER_BACKGROUND=1 the bash tool takes run_in_background=true: the call
 returns a task id at once, a thread waits for the process, and the result
 enters the conversation as a notice before the next model call (see
 docs/改造方案.md section 8.F; modelled on learn-claude-code s11).
@@ -93,7 +93,7 @@ class BackgroundManager:
                     f"{self.max_running} background tasks are already running; wait for one to finish"
                 )
             if self._log_dir is None:
-                self._log_dir = Path(tempfile.mkdtemp(prefix="corecoder-bg-"))
+                self._log_dir = Path(tempfile.mkdtemp(prefix="minicoder-bg-"))
             self._counter += 1
             task_id = f"bg_{self._counter}"
             log = self._log_dir / f"{task_id}.log"

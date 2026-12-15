@@ -8,9 +8,9 @@ from unittest import mock
 
 import pytest
 
-from corecoder.config import Config
-from corecoder.context import estimate_tokens
-from corecoder.llm import LLM, BudgetExceededError, LiteLLM, estimate_request
+from minicoder.config import Config
+from minicoder.context import estimate_tokens
+from minicoder.llm import LLM, BudgetExceededError, LiteLLM, estimate_request
 
 
 def _stream(content="ok", prompt=1000, completion=500):
@@ -26,7 +26,7 @@ def _llm(budget, model="gpt-4o-mini"):
 
 
 def test_minimax_m4_budget_uses_the_models_token_rates(monkeypatch, tmp_path):
-    monkeypatch.setattr("corecoder.llm.PRICING_FILE", tmp_path / "pricing.json")
+    monkeypatch.setattr("minicoder.llm.PRICING_FILE", tmp_path / "pricing.json")
     llm = _llm(0.002, model="MiniMax-M4")
     llm.client.chat.completions.create.return_value = _stream(prompt=1000, completion=500)
     llm.chat(messages=[{"role": "user", "content": "hi"}])
@@ -39,19 +39,19 @@ def test_minimax_m4_budget_uses_the_models_token_rates(monkeypatch, tmp_path):
 
 def test_config_reads_optional_budget(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("CORECODER_MAX_COST_USD", raising=False)
+    monkeypatch.delenv("MINICODER_MAX_COST_USD", raising=False)
     assert Config.from_env().max_cost_usd is None
-    monkeypatch.setenv("CORECODER_MAX_COST_USD", "1.25")
+    monkeypatch.setenv("MINICODER_MAX_COST_USD", "1.25")
     assert Config.from_env().max_cost_usd == 1.25
-    monkeypatch.setenv("CORECODER_MAX_COST_USD", "0")
+    monkeypatch.setenv("MINICODER_MAX_COST_USD", "0")
     assert Config.from_env().max_cost_usd == 0
 
 
 @pytest.mark.parametrize("value", ["-1", "nan", "inf", "not-a-number"])
 def test_config_rejects_invalid_budget(monkeypatch, tmp_path, value):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("CORECODER_MAX_COST_USD", value)
-    with pytest.raises(ValueError, match="CORECODER_MAX_COST_USD"):
+    monkeypatch.setenv("MINICODER_MAX_COST_USD", value)
+    with pytest.raises(ValueError, match="MINICODER_MAX_COST_USD"):
         Config.from_env()
 
 
@@ -199,7 +199,7 @@ def test_long_input_alone_can_exceed_the_budget():
 def test_fallback_model_is_checked_at_its_own_price(monkeypatch):
     from openai import APITimeoutError
 
-    monkeypatch.setattr("corecoder.llm.time.sleep", lambda _: None)
+    monkeypatch.setattr("minicoder.llm.time.sleep", lambda _: None)
     llm = _capped(0.001, fallback_models=["gpt-5.5"])  # $30 per million output tokens
     served = []
 
@@ -221,7 +221,7 @@ def test_unpriced_model_has_no_estimate_and_keeps_the_old_rule():
 
 
 def test_without_a_budget_nothing_is_estimated(monkeypatch):
-    monkeypatch.setattr("corecoder.llm.estimate_request", mock.Mock(side_effect=AssertionError))
+    monkeypatch.setattr("minicoder.llm.estimate_request", mock.Mock(side_effect=AssertionError))
     llm = _capped(None)
     assert llm.chat(messages=HI).content == "ok"
 

@@ -1,4 +1,4 @@
-"""corecoder --serve (改造 I): the protocol, approvals and interrupts."""
+"""minicoder --serve (改造 I): the protocol, approvals and interrupts."""
 
 import http.server
 import json
@@ -14,15 +14,15 @@ from pathlib import Path
 
 import pytest
 
-from corecoder import Agent
-from corecoder.demo import ScriptedLLM
-from corecoder.llm import LLMResponse, ToolCall
-from corecoder.permissions import Permission
-from corecoder.sandbox import HostRunner, InterruptibleRunner
-from corecoder.serve import Server, change_preview
-from corecoder.tools.agent import AgentTool
-from corecoder.tools.bash import BashTool
-from corecoder.tools.edit import EditFileTool
+from minicoder import Agent
+from minicoder.demo import ScriptedLLM
+from minicoder.llm import LLMResponse, ToolCall
+from minicoder.permissions import Permission
+from minicoder.sandbox import HostRunner, InterruptibleRunner
+from minicoder.serve import Server, change_preview
+from minicoder.tools.agent import AgentTool
+from minicoder.tools.bash import BashTool
+from minicoder.tools.edit import EditFileTool
 
 from .test_events import _Tool, calls, check_stream
 
@@ -443,16 +443,16 @@ class _FakeAPI(http.server.BaseHTTPRequestHandler):
 
 @pytest.fixture
 def process(tmp_path):
-    """start(replies, *argv, **env) -> (Popen, Client) of a real corecoder --serve."""
+    """start(replies, *argv, **env) -> (Popen, Client) of a real minicoder --serve."""
     api = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeAPI)
     threading.Thread(target=api.serve_forever, daemon=True).start()
     started = []
 
     def start(replies, *argv, **env):
         api.replies = list(replies)
-        clean = {k: v for k, v in os.environ.items() if not k.startswith(("CORECODER_", "OPENAI_"))}
+        clean = {k: v for k, v in os.environ.items() if not k.startswith(("MINICODER_", "OPENAI_"))}
         proc = subprocess.Popen(
-            [sys.executable, "-m", "corecoder", "--serve", *argv], cwd=tmp_path,
+            [sys.executable, "-m", "minicoder", "--serve", *argv], cwd=tmp_path,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env={**clean, "HOME": str(tmp_path / "home"), "PYTHONPATH": str(Path(__file__).parent.parent),
                  "OPENAI_API_KEY": "test", "OPENAI_BASE_URL": f"http://127.0.0.1:{api.server_port}/v1", **env},
@@ -485,9 +485,9 @@ def test_process_keeps_stdin_and_stdout_for_the_protocol(process):
 
 
 def test_process_saves_every_turn_and_resumes(process, tmp_path):
-    proc, client = process(["first", "second"], CORECODER_AUTOSAVE="1")
+    proc, client = process(["first", "second"], MINICODER_AUTOSAVE="1")
     session_id = client.wait("ready")["session_id"]
-    path = tmp_path / "home" / ".corecoder" / "sessions" / f"{session_id}.json"
+    path = tmp_path / "home" / ".minicoder" / "sessions" / f"{session_id}.json"
     client.say("one")
     client.say("two")
     proc.stdin.close()
@@ -496,7 +496,7 @@ def test_process_saves_every_turn_and_resumes(process, tmp_path):
     assert [m["content"] for m in json.loads(path.read_text())["messages"]] == ["one", "first", "two", "second"]
     assert len(list(path.parent.iterdir())) == 1
 
-    proc, client = process(["third"], "--resume", session_id, CORECODER_AUTOSAVE="1")
+    proc, client = process(["third"], "--resume", session_id, MINICODER_AUTOSAVE="1")
     ready = client.wait("ready")
     assert (ready["session_id"], ready["messages"]) == (session_id, 4)
     client.say("three")

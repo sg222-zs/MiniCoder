@@ -59,10 +59,10 @@ err_console = Console(stderr=True)
 
 def _parse_args():
     p = argparse.ArgumentParser(
-        prog="corecoder",
+        prog="minicoder",
         description="Minimal AI coding agent. Works with any OpenAI-compatible LLM.",
     )
-    p.add_argument("-m", "--model", help="Model name (default: $CORECODER_MODEL or gpt-5.5)")
+    p.add_argument("-m", "--model", help="Model name (default: $MINICODER_MODEL or gpt-5.5)")
     p.add_argument("--base-url", help="API base URL (default: $OPENAI_BASE_URL)")
     p.add_argument("--api-key", help="API key (default: $OPENAI_API_KEY)")
     p.add_argument("-p", "--prompt", help="One-shot prompt (non-interactive mode)")
@@ -358,7 +358,7 @@ def main():
     if not config.api_key:
         console.print("[red bold]No API key found.[/]")
         console.print(
-            "Set one of: OPENAI_API_KEY, DEEPSEEK_API_KEY, or CORECODER_API_KEY\n"
+            "Set one of: OPENAI_API_KEY, DEEPSEEK_API_KEY, or MINICODER_API_KEY\n"
             "\nExamples:\n"
             "  # OpenAI\n"
             "  export OPENAI_API_KEY=sk-...\n"
@@ -367,7 +367,7 @@ def main():
             "  export OPENAI_API_KEY=sk-... OPENAI_BASE_URL=https://api.deepseek.com\n"
             "\n"
             "  # Ollama (local)\n"
-            "  export OPENAI_API_KEY=ollama OPENAI_BASE_URL=http://localhost:11434/v1 CORECODER_MODEL=qwen2.5-coder\n"
+            "  export OPENAI_API_KEY=ollama OPENAI_BASE_URL=http://localhost:11434/v1 MINICODER_MODEL=qwen2.5-coder\n"
         )
         sys.exit(1)
 
@@ -495,7 +495,7 @@ def _start_sandbox(config: Config) -> DockerRunner:
         runner.start()
     except SandboxError as e:
         err_console.print(f"Sandbox unavailable: {e}", style="red", markup=False)
-        err_console.print("Refusing to fall back to the host. Fix Docker or unset CORECODER_SANDBOX.")
+        err_console.print("Refusing to fall back to the host. Fix Docker or unset MINICODER_SANDBOX.")
         sys.exit(1)
     # atexit removes the container on normal exit and Ctrl+C (SystemExit);
     # turn SIGTERM into SystemExit too so `kill` does not leak it
@@ -520,7 +520,7 @@ def _tasks_command(agent: Agent, arg: str) -> None:
     """/tasks, /tasks stop <id>."""
     manager = agent.background
     if manager is None:
-        console.print("Background tasks are off. Start with CORECODER_BACKGROUND=1 to enable them.",
+        console.print("Background tasks are off. Start with MINICODER_BACKGROUND=1 to enable them.",
                       style="yellow", markup=False)
         return
     words = arg.split()
@@ -541,7 +541,7 @@ def _tasks_command(agent: Agent, arg: str) -> None:
 
 
 def _new_goal(condition: str, config: Config, llm_cls=LLM) -> GoalController:
-    """A goal whose judge is the main LLM, or CORECODER_JUDGE_MODEL if set."""
+    """A goal whose judge is the main LLM, or MINICODER_JUDGE_MODEL if set."""
     judge = None
     if config.judge_model:
         judge = llm_cls(
@@ -563,7 +563,7 @@ def _memory_command(agent: Agent, arg: str) -> None:
     """/memory, /memory recalled, /memory forget <name>."""
     memory = agent.memory
     if memory is None:
-        console.print("Memory is off. Start with CORECODER_MEMORY=1 to enable it.", style="yellow", markup=False)
+        console.print("Memory is off. Start with MINICODER_MEMORY=1 to enable it.", style="yellow", markup=False)
         return
     if arg == "recalled":
         recalled = memory.last_recalled
@@ -596,7 +596,7 @@ def _skills_command(agent: Agent, config: Config) -> None:
     """/skills: the catalog the model sees, with where each skill lives."""
     tool = next((t for t in agent.tools if isinstance(t, LoadSkillTool)), None)
     if tool is None and not config.skills:
-        console.print("Skills are off. Start with CORECODER_SKILLS=1 to enable them.", style="yellow", markup=False)
+        console.print("Skills are off. Start with MINICODER_SKILLS=1 to enable them.", style="yellow", markup=False)
         return
     # the catalog was fixed when the session started; a fresh scan here would
     # list skills the model cannot see, so only rescan when there is no tool
@@ -697,19 +697,19 @@ def _repl(agent: Agent, config: Config, *, session_id: str | None = None):
     mcp_count = sum(1 for t in agent.tools if t.name.startswith("mcp__"))
     skill_tool = next((t for t in agent.tools if isinstance(t, LoadSkillTool) and t.loader), None)
     console.print(Panel(
-        f"[bold]CoreCoder[/bold] v{__version__}\n"
+        f"[bold]MiniCoder[/bold] v{__version__}\n"
         f"Model: [cyan]{config.model}[/cyan]"
         + (f"  Base: [dim]{config.base_url}[/dim]" if config.base_url else "")
         + f"\nPermissions: [cyan]{mode}[/cyan]"
         + (f"\nHooks: [cyan]{len(agent.hooks.pre)} pre, {len(agent.hooks.post)} post[/cyan]"
-           " from ~/.corecoder/hooks.json" if agent.hooks else "")
-        + (f"\nMCP: [cyan]{mcp_count} tools[/cyan] from ~/.corecoder/mcp.json" if mcp_count else "")
+           " from ~/.minicoder/hooks.json" if agent.hooks else "")
+        + (f"\nMCP: [cyan]{mcp_count} tools[/cyan] from ~/.minicoder/mcp.json" if mcp_count else "")
         + (f"\nSkills: [cyan]{len(skill_tool.loader.skills)}[/cyan] (/skills lists them)" if skill_tool else "")
         + "\nType [bold]/help[/bold] for commands, [bold]Ctrl+C[/bold] to cancel, [bold]quit[/bold] to exit.",
         border_style="blue",
     ))
 
-    hist_path = os.path.expanduser("~/.corecoder_history")
+    hist_path = os.path.expanduser("~/.minicoder_history")
     history = FileHistory(hist_path)
 
     # Enter submits, Escape+Enter inserts a newline (for pasting code blocks etc.)
@@ -833,7 +833,7 @@ def _repl(agent: Agent, config: Config, *, session_id: str | None = None):
             # with autosave this conversation already has its file
             session_id = save_session(agent.messages, config.model, session_id if config.autosave else None, cwd=str(cwd))
             console.print(f"[green]Session saved: {session_id}[/green]")
-            console.print(f"Resume with: corecoder -r {session_id}")
+            console.print(f"Resume with: minicoder -r {session_id}")
             continue
         if user_input in ("/pin", "/unpin"):
             if session_id is None:
@@ -931,7 +931,7 @@ def _mcp(arg: str):
     parts = arg.split()
     if not parts:
         if not mcp._live_clients:
-            console.print("[dim]No MCP servers running (configure ~/.corecoder/mcp.json).[/dim]")
+            console.print("[dim]No MCP servers running (configure ~/.minicoder/mcp.json).[/dim]")
         for client in mcp._live_clients:
             if client.error is None:
                 console.print(f"  [cyan]{client.name}[/cyan]: alive, {len(client.tools)} tools")
@@ -980,12 +980,12 @@ def _show_help():
         "  /pin           Pin the saved session; /unpin removes the pin\n"
         "  /sessions      List saved sessions; filter with --here or --pinned\n"
         "  /mcp           MCP server status; /mcp reconnect <name> revives a dead one\n"
-        "  quit           Exit CoreCoder\n"
+        "  quit           Exit MiniCoder\n"
         "\n"
         "[bold]Input:[/bold]\n"
         "  Enter          Submit message\n"
         "  Esc+Enter      Insert newline (for pasting code)",
-        title="CoreCoder Help",
+        title="MiniCoder Help",
         border_style="dim",
     ))
 

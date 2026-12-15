@@ -11,9 +11,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from corecoder.agent import Agent
-from corecoder.llm import LLMResponse
-from corecoder.tools.agent import AgentTool
+from minicoder.agent import Agent
+from minicoder.llm import LLMResponse
+from minicoder.tools.agent import AgentTool
 
 
 class RoleLLM:

@@ -6,7 +6,7 @@ provider by changing OPENAI_BASE_URL + OPENAI_API_KEY. That's it.
 
 For providers that are NOT OpenAI-compatible (AWS Bedrock, Google Vertex,
 etc.), use the LiteLLM backend which routes to 100+ providers through a
-single unified interface. Set CORECODER_PROVIDER=litellm.
+single unified interface. Set MINICODER_PROVIDER=litellm.
 """
 
 import json
@@ -95,7 +95,7 @@ _PRICING = {
 }
 
 # same shape as the table above; entries here win over the built-ins
-PRICING_FILE = Path.home() / ".corecoder" / "pricing.json"
+PRICING_FILE = Path.home() / ".minicoder" / "pricing.json"
 
 
 def _load_pricing() -> dict:
@@ -219,8 +219,8 @@ class LLM:
             raise BudgetExceededError(
                 f"Request not sent: it could cost up to ${upcoming:.6f} (~{input_tokens} input tokens, "
                 f"at most {output_tokens} output tokens on {params['model']}), and with ${cost:.6f} already "
-                f"spent that would exceed the budget ${budget:.6f}. Raise CORECODER_MAX_COST_USD "
-                "or lower CORECODER_MAX_TOKENS."
+                f"spent that would exceed the budget ${budget:.6f}. Raise MINICODER_MAX_COST_USD "
+                "or lower MINICODER_MAX_TOKENS."
             )
 
     @staticmethod
@@ -432,7 +432,7 @@ class LiteLLM(LLM):
     a single interface to switch between any provider by changing
     the model string.
 
-    Set CORECODER_PROVIDER=litellm and use LiteLLM model strings
+    Set MINICODER_PROVIDER=litellm and use LiteLLM model strings
     like ``anthropic/claude-3-haiku``, ``bedrock/anthropic.claude-v2``,
     ``vertex_ai/gemini-pro``, etc.
     """

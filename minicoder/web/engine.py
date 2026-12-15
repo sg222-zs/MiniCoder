@@ -1,4 +1,4 @@
-"""One conversation behind the page: a `corecoder --serve` child and its event log.
+"""One conversation behind the page: a `minicoder --serve` child and its event log.
 
 The log is the single source for every browser tab. A tab only remembers which
 log it reads (`stream`) and how far it got (`seq`). Live updates, a reload and
@@ -7,7 +7,7 @@ event has to be buffered per connection (app.py does the sending).
 
 Session files hold the model's view of a conversation, which compaction
 shortens. So finished turns are also appended, as events, to
-~/.corecoder/web/<session>.jsonl: reopening a session shows all of it.
+~/.minicoder/web/<session>.jsonl: reopening a session shows all of it.
 """
 
 import asyncio
@@ -26,14 +26,14 @@ from ..context import ContextManager
 from ..events import tool_status
 from ..session import read_session
 
-LOG_DIR = Path.home() / ".corecoder" / "web"
+LOG_DIR = Path.home() / ".minicoder" / "web"
 _COLORS = re.compile(r"\x1b\[[0-9;]*m")  # with FORCE_COLOR set, rich colors even a pipe
 DELTAS = ("text_delta", "reasoning_delta")
 
 
 class Engine:
     def __init__(self, command: list[str] | None = None):
-        self._command = command or [sys.executable, "-m", "corecoder", "--serve"]
+        self._command = command or [sys.executable, "-m", "minicoder", "--serve"]
         self.log: list[dict] = []  # log[i]["seq"] == i + 1
         self.stream = ""  # names this log; a new one means "forget what you have"
         self.session_id: str | None = None
@@ -79,7 +79,7 @@ class Engine:
         self._proc = await asyncio.create_subprocess_exec(
             *self._command, *argv,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            env={**os.environ, "CORECODER_AUTOSAVE": "1"},
+            env={**os.environ, "MINICODER_AUTOSAVE": "1"},
             # Ctrl+C in our terminal is for us; we then stop the child in order
             start_new_session=True,
         )

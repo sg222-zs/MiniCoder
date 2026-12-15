@@ -1,4 +1,4 @@
-# code-agent
+# MiniCoder
 
 An AI coding agent that runs on your machine, with a web page and a command line. It reads code, edits files and runs commands, and shows you the diff and waits for your approval before it changes anything.
 
@@ -42,40 +42,40 @@ pip install -e ".[web]"
 
 # DeepSeek as an example; OPENAI_API_KEY works too
 export DEEPSEEK_API_KEY=...
-export CORECODER_BASE_URL=https://api.deepseek.com
-export CORECODER_MODEL=deepseek-flash
+export MINICODER_BASE_URL=https://api.deepseek.com
+export MINICODER_MODEL=deepseek-flash
 ```
 
 Then, in your project's directory:
 
 ```bash
-corecoder-web                                 # web page, opens your browser
-corecoder                                     # chat in the terminal, /help lists the commands
-corecoder -p "add error handling to parse_config()" --yes   # run once and exit; --yes skips the approvals
-corecoder --demo                              # offline demo, no API key needed
+minicoder-web                                 # web page, opens your browser
+minicoder                                     # chat in the terminal, /help lists the commands
+minicoder -p "add error handling to parse_config()" --yes   # run once and exit; --yes skips the approvals
+minicoder --demo                              # offline demo, no API key needed
 ```
 
 ## Switches
 
-These features are off by default. Turn them on with environment variables, in any combination, for example `CORECODER_MEMORY=1 CORECODER_SKILLS=1 corecoder-web`.
+These features are off by default. Turn them on with environment variables, in any combination, for example `MINICODER_MEMORY=1 MINICODER_SKILLS=1 minicoder-web`.
 
 | Variable | Effect |
 |---|---|
-| `CORECODER_SANDBOX=docker` | Run bash in a Docker container. Add `CORECODER_SANDBOX_NETWORK=bridge` for network access |
-| `CORECODER_CODE_SEARCH=1` | Add the `search_code` tool |
-| `CORECODER_REPO_MAP=1` | Put a repository map in the system prompt |
-| `CORECODER_MEMORY=1` | Cross-session memory, managed with `/memory` and `/remember` |
-| `CORECODER_SKILLS=1` | Load skills on demand from `~/.corecoder/skills/` and `<project>/.corecoder/skills/` |
-| `CORECODER_BACKGROUND=1` | Let bash run commands in the background; `/tasks` lists them |
-| `CORECODER_SAFE_PARALLEL=1` | Within a batch of tool calls, only read-only ones run in parallel; the rest keep their order |
-| `CORECODER_PROJECT_DOC=1` | Read `AGENTS.md` from the git root down to the working directory |
-| `CORECODER_AUTOSAVE=1` | Save the session after every turn in the terminal (always on in the web page) |
-| `CORECODER_MAX_COST_USD=0.25` | Cost limit in US dollars |
+| `MINICODER_SANDBOX=docker` | Run bash in a Docker container. Add `MINICODER_SANDBOX_NETWORK=bridge` for network access |
+| `MINICODER_CODE_SEARCH=1` | Add the `search_code` tool |
+| `MINICODER_REPO_MAP=1` | Put a repository map in the system prompt |
+| `MINICODER_MEMORY=1` | Cross-session memory, managed with `/memory` and `/remember` |
+| `MINICODER_SKILLS=1` | Load skills on demand from `~/.minicoder/skills/` and `<project>/.minicoder/skills/` |
+| `MINICODER_BACKGROUND=1` | Let bash run commands in the background; `/tasks` lists them |
+| `MINICODER_SAFE_PARALLEL=1` | Within a batch of tool calls, only read-only ones run in parallel; the rest keep their order |
+| `MINICODER_PROJECT_DOC=1` | Read `AGENTS.md` from the git root down to the working directory |
+| `MINICODER_AUTOSAVE=1` | Save the session after every turn in the terminal (always on in the web page) |
+| `MINICODER_MAX_COST_USD=0.25` | Cost limit in US dollars |
 
 The goal loop is a command-line option:
 
 ```bash
-corecoder -p "fix the bug in calc.py" --goal "pytest exits 0 and nothing under tests/ changed" --yes
+minicoder -p "fix the bug in calc.py" --goal "pytest exits 0 and nothing under tests/ changed" --yes
 ```
 
 ## How it works
@@ -83,9 +83,9 @@ corecoder -p "fix the bug in calc.py" --goal "pytest exits 0 and nothing under t
 ```
 browser page
    │  WebSocket: events down, commands up
-corecoder-web          runs the engine process, keeps the events, resends by sequence number
+minicoder-web          runs the engine process, keeps the events, resends by sequence number
    │  stdin / stdout, one JSON object per line
-corecoder --serve      agent loop, tools, approvals
+minicoder --serve      agent loop, tools, approvals
    │
 sandbox · MCP · memory · code search
 ```
@@ -93,27 +93,27 @@ sandbox · MCP · memory · code search
 The engine and the page are separate processes with nothing but a JSON Lines protocol between them, so you can drive the engine without the page:
 
 ```bash
-echo '{"type": "user_message", "text": "What does this project do?"}' | corecoder --serve
+echo '{"type": "user_message", "text": "What does this project do?"}' | minicoder --serve
 ```
 
 A good order to read the code in:
 
 | File | Contents |
 |---|---|
-| `corecoder/agent.py` | The main loop: call the model, run tools, handle interrupts |
-| `corecoder/tools/` | Built-in tools: reading, writing and editing files, bash, glob, grep, to-do list, sub-agents and more |
-| `corecoder/context.py` | Context compaction in three layers |
-| `corecoder/llm.py` | Model API, retries, fallback models, cost estimates |
-| `corecoder/permissions.py` | Approvals |
-| `corecoder/events.py`, `serve.py` | The event stream and the JSON Lines protocol |
-| `corecoder/web/` | The web server and the page |
-| `corecoder/sandbox.py`, `goal.py`, `memory.py`, `repomap.py`, `skills.py`, `background.py` | The optional features, one file each |
+| `minicoder/agent.py` | The main loop: call the model, run tools, handle interrupts |
+| `minicoder/tools/` | Built-in tools: reading, writing and editing files, bash, glob, grep, to-do list, sub-agents and more |
+| `minicoder/context.py` | Context compaction in three layers |
+| `minicoder/llm.py` | Model API, retries, fallback models, cost estimates |
+| `minicoder/permissions.py` | Approvals |
+| `minicoder/events.py`, `serve.py` | The event stream and the JSON Lines protocol |
+| `minicoder/web/` | The web server and the page |
+| `minicoder/sandbox.py`, `goal.py`, `memory.py`, `repomap.py`, `skills.py`, `background.py` | The optional features, one file each |
 
 The design documents (in Chinese) explain why each feature is built the way it is, what was decided against, and what manual runs showed: [core features](docs/改造方案.md), [event stream and web page](docs/mini桌面版方案.md).
 
 ## Hooks and MCP
 
-**Hooks** run your own commands before and after tool calls. They live in `~/.corecoder/hooks.json`. A command receives the call as JSON on stdin; a `PreToolUse` hook that exits with code 2 blocks the call, and its stderr goes to the model as the reason.
+**Hooks** run your own commands before and after tool calls. They live in `~/.minicoder/hooks.json`. A command receives the call as JSON on stdin; a `PreToolUse` hook that exits with code 2 blocks the call, and its stderr goes to the model as the reason.
 
 ```json
 {
@@ -123,7 +123,7 @@ The design documents (in Chinese) explain why each feature is built the way it i
 }
 ```
 
-**MCP servers** are configured in `~/.corecoder/mcp.json`, either as local processes or over HTTP. See [examples/](examples/).
+**MCP servers** are configured in `~/.minicoder/mcp.json`, either as local processes or over HTTP. See [examples/](examples/).
 
 ```json
 {
@@ -145,7 +145,7 @@ The design documents (in Chinese) explain why each feature is built the way it i
 ```bash
 pip install -e ".[dev]"
 python -m pytest tests/ -q        # no internet, no API key; sandbox integration tests are skipped without Docker
-ruff check corecoder tests
+ruff check minicoder tests
 ```
 
 Next up: an evaluation task set, web access and document reading, fine-grained permissions, a document knowledge base, and parallel sessions. [Section 10 of the plan](docs/mini桌面版方案.md#10-进度) tracks progress.

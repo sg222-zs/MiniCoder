@@ -5,8 +5,8 @@ name and a one-line description, then instructions in Markdown, plus any
 scripts or reference files the instructions point to (see docs/改造方案.md
 section 8.E; modelled on learn-claude-code s07).
 
-    ~/.corecoder/skills/<name>/SKILL.md            user skills, every project
-    <project root>/.corecoder/skills/<name>/SKILL.md   committed with the repo
+    ~/.minicoder/skills/<name>/SKILL.md            user skills, every project
+    <project root>/.minicoder/skills/<name>/SKILL.md   committed with the repo
 
 Only "name: description" lines go into the system prompt, so twenty skills
 cost a few hundred tokens instead of twenty documents. The model calls
@@ -25,8 +25,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-USER_SKILLS_DIR = Path.home() / ".corecoder" / "skills"
-PROJECT_SKILLS_SUBDIR = Path(".corecoder") / "skills"
+USER_SKILLS_DIR = Path.home() / ".minicoder" / "skills"
+PROJECT_SKILLS_SUBDIR = Path(".minicoder") / "skills"
 MANIFEST = "SKILL.md"
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
