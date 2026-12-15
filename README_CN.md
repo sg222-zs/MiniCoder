@@ -9,7 +9,7 @@
 [![Tests](https://github.com/sg222-zs/code-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/sg222-zs/code-agent/actions)
 [![Python](https://img.shields.io/badge/python-3.10+-blue)](https://python.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![engine](https://img.shields.io/badge/engine-2246_LoC-blue)](article/)
+[![engine](https://img.shields.io/badge/engine-2341_LoC-blue)](article/)
 
 </div>
 
@@ -37,8 +37,9 @@
 | F | **后台任务**：bash 支持 `run_in_background`，命令结束后结果自动进入对话；单次模式和目标闭环会等它结束；会话退出时不留残余进程（包括容器里的） | `CORECODER_BACKGROUND=1` | ✅ 已完成 |
 | G | **读写分离并发**：同一批工具调用里，只有相邻的只读调用并发，其余的按模型给出的顺序单独执行 | `CORECODER_SAFE_PARALLEL=1` | ✅ 已完成 |
 | H | **请求前费用预估**：每次请求前，按实际模型的价格估算最坏费用（输入估计 + 输出上限），加上已花费用超过预算就不发送 | `CORECODER_MAX_COST_USD` | ✅ 已完成 |
+| I | **事件流**：`--serve` 把 agent 变成一个用 JSONL 通信的子进程，支持审批（附完整 diff）、随时中断、计划模式和撤销；另有会话自动保存、读取 `AGENTS.md`、`--stats-json` 运行统计 | `--serve`、`CORECODER_AUTOSAVE=1`、`CORECODER_PROJECT_DOC=1` | ✅ 已完成 |
 
-功能全部完成后进入评测阶段：在自建任务集和固定抽样的 SWE-bench 题目上，对比不同开关组合的效果。每项改造的设计、取舍和实现记录都在 [docs/改造方案.md](docs/改造方案.md)。
+功能全部完成后进入评测阶段：在自建任务集和固定抽样的 SWE-bench 题目上，对比不同开关组合的效果。A–H 的设计、取舍和实现记录在 [docs/改造方案.md](docs/改造方案.md)，从 I 开始在 [docs/mini桌面版方案.md](docs/mini桌面版方案.md)。
 
 ## 快速上手
 
@@ -74,6 +75,12 @@ CORECODER_BACKGROUND=1 CORECODER_SAFE_PARALLEL=1 corecoder
 
 # 可能让总费用超过 $0.25 的请求一律不发送
 CORECODER_MAX_COST_USD=0.25 corecoder
+
+# 每轮自动保存会话，并读取从 git 根目录到当前目录的 AGENTS.md
+CORECODER_AUTOSAVE=1 CORECODER_PROJECT_DOC=1 corecoder
+
+# 用 JSONL 驱动：stdin 一行一条指令，stdout 一行一个事件
+echo '{"type": "user_message", "text": "这个项目是做什么的？"}' | corecoder --serve
 ```
 
 测试：`python -m pytest tests/ -q`（Docker 不可用时，集成测试会自动跳过）和 `ruff check corecoder tests`。
@@ -90,7 +97,7 @@ MIT 协议。原版 CoreCoder 版权归 Yufeng He 所有（© 2026）；本仓�
 
 | | CoreCoder | Claude Code | aider | nanoGPT |
 |---|---|---|---|---|
-| 代码量 | 引擎约 2246 行 / 整包 6917 行 | 几十万行（闭源） | 数万行 Python | 约 600 行（两个文件） |
+| 代码量 | 引擎约 2341 行 / 整包 7657 行 | 几十万行（闭源） | 数万行 Python | 约 600 行（两个文件） |
 | 读完要多久 | 一个下午 | 读不了（闭源） | 得啃几天 | 一个下午 |
 | 能不能下断点改了再跑 | 能，每一行 | 不能 | 能，但量大 | 能 |
 | 定位 | 读懂并 fork 出你自己的 agent | 生产级编程助手 | 终端结对编程 | 教学用最小 GPT |
@@ -101,7 +108,7 @@ nanoGPT 那一列是拿来对照的：它最小、可读，但教的是训一个
 
 我一直觉得 coding agent 被讲得太玄了。把 Claude Code、Cursor 这类工具扒到底，核心是一个 while 循环套着一个大模型，外加七八个让它能真正动手的工具。难的从来不是这个循环，而是循环跑进真实世界以后要兜的那些底。CoreCoder 就是把这个核心老老实实写出来的最小版本。
 
-引擎部分（循环、模型接口、上下文、工具、会话）去掉空行和注释是 2246 行。连最外层的 CLI、配置、打包一起算，整个包 35 个文件、物理 6917 行、净 5795 行，每个文件都短到能一口气读完。自 1161 行快照之后的增长都花在了看得见的功能上：plan mode、hooks、checkpoints，下文各有交代。
+引擎部分（循环、模型接口、上下文、工具、会话）去掉空行和注释是 2341 行。连最外层的 CLI、配置、打包一起算，整个包 38 个文件、物理 7657 行、净 6409 行，每个文件都短到能一口气读完。自 1161 行快照之后的增长都花在了看得见的功能上：plan mode、hooks、checkpoints，下文各有交代。
 
 它真能跑：读写文件、执行 shell、派子 agent、分三层压上下文，还能随时把这趟烧掉的 token 和美元数报给你。任何要动你磁盘、要跑命令的调用，都会先停下来等你点头。离线测试在 Linux、macOS 和 Windows 上都会跑，真实 API 冒烟则按需开启。但能跑不是为了劝你拿去日用，而是为了让这份「注释」不撒谎：一个解释 agent 怎么运作的范例，自己得真能运作。
 
@@ -263,7 +270,7 @@ worker 名不能重复，依赖必须指向已有名字，循环依赖会在任�
 
 - **换个你常用的模型。** 就是上面那两个环境变量，`llm.py`（492 行）是所有 provider 适配的入口。
 - **加一件你自己的工具。** 照 `tools/base.py`（32 行）的工具基类写个新文件，跑测试、抓网页、调 LSP 都行，第二篇文章末尾手把手带你写第一个。
-- **改系统提示词。** `prompt.py` 才 66 行，改一句就能看到 agent 的脾气变了，是门槛最低的「改一处就有反馈」。
+- **改系统提示词。** `prompt.py` 才 80 行，改一句就能看到 agent 的脾气变了，是门槛最低的「改一处就有反馈」。
 - **直接当库 import。** 顶层导出了 `Agent`、`LLM`、`Config`，能嵌进你自己的程序：
 
 ```python

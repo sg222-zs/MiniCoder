@@ -90,6 +90,10 @@ class Config:
     safe_parallel: bool = False
     # F: bash accepts run_in_background; results arrive as notices
     background: bool = False
+    # I: save the conversation after every turn, always under the same session ID
+    autosave: bool = False
+    # I: AGENTS.md from the git root down to cwd, in the system prompt
+    project_doc: bool = False
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -128,4 +132,6 @@ class Config:
             skills=_flag("CORECODER_SKILLS"),
             safe_parallel=_flag("CORECODER_SAFE_PARALLEL"),
             background=_flag("CORECODER_BACKGROUND"),
+            autosave=_flag("CORECODER_AUTOSAVE"),
+            project_doc=_flag("CORECODER_PROJECT_DOC"),
         )

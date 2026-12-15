@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -17,7 +18,7 @@ import pytest
 
 from corecoder import Config, cli
 from corecoder.background import BackgroundManager
-from corecoder.sandbox import LABEL, PID_LABEL, DockerRunner, HostRunner, SandboxError
+from corecoder.sandbox import LABEL, PID_LABEL, DockerRunner, HostRunner, InterruptibleRunner, SandboxError
 from corecoder.tools import ALL_TOOLS, BashTool
 from corecoder.tools import bash as bash_module
 
@@ -481,3 +482,33 @@ def test_docker_container_is_removed_on_stop(workspace):
         check=False, capture_output=True, text=True, timeout=20,
     )
     assert ps.stdout.strip() == ""
+
+
+@needs_docker
+def test_interrupt_kills_the_command_inside_the_container(container, workspace):
+    """--serve wraps the sandbox too: no host-side signal reaches the container."""
+    shell = InterruptibleRunner(container)
+    outcome = []
+
+    def run():
+        try:
+            outcome.append(shell.run("touch began; (sleep 2; touch late) & wait", str(workspace), 30))
+        except KeyboardInterrupt:
+            outcome.append("interrupted")
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    deadline = time.monotonic() + 10
+    while not (workspace / "began").exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    shell.kill_running()
+    worker.join(5)
+    assert outcome == ["interrupted"]
+    time.sleep(2.3)
+    assert not (workspace / "late").exists()
+
+    shell.resume()
+    proc = shell.run("echo out; echo err >&2; exit 3", str(workspace), 30)
+    assert (proc.returncode, proc.stdout, proc.stderr) == (3, "out\n", "err\n")
+    with pytest.raises(subprocess.TimeoutExpired):
+        shell.run("sleep 5", str(workspace), 1)

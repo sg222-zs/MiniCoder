@@ -25,6 +25,7 @@ from __future__ import annotations
 import atexit
 import os
 import subprocess
+import tempfile
 import time
 import uuid
 from collections.abc import Callable
@@ -52,7 +53,9 @@ class Runner(Protocol):
 
     # for background tasks: the running process, and a function that kills it
     # together with its children. The caller enforces the timeout.
-    def spawn(self, command: str, cwd: str, timeout: int, stdout) -> tuple[subprocess.Popen, Callable[[], None]]: ...
+    def spawn(
+        self, command: str, cwd: str, timeout: int, stdout, stderr=subprocess.STDOUT,
+    ) -> tuple[subprocess.Popen, Callable[[], None]]: ...
 
 
 class HostRunner:
@@ -72,9 +75,64 @@ class HostRunner:
             cwd=cwd,
         )
 
-    def spawn(self, command: str, cwd: str, timeout: int, stdout) -> tuple[subprocess.Popen, Callable[[], None]]:
-        proc = spawn_shell(command, cwd=cwd, stdin=subprocess.DEVNULL, stdout=stdout, stderr=subprocess.STDOUT)
+    def spawn(
+        self, command: str, cwd: str, timeout: int, stdout, stderr=subprocess.STDOUT,
+    ) -> tuple[subprocess.Popen, Callable[[], None]]:
+        proc = spawn_shell(command, cwd=cwd, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr)
         return proc, lambda: kill_tree(proc)
+
+
+class InterruptibleRunner:
+    """Foreground commands that another thread can kill, for serve.py.
+
+    In a terminal, Ctrl+C reaches the running command by itself, because it
+    shares the terminal's process group. An interrupt that arrives as a message
+    reaches nobody, so this runner keeps track of what is running. It wraps
+    either runner above and reuses its spawn(), whose kill ends the whole
+    process tree, also inside the container.
+    """
+
+    def __init__(self, inner: Runner):
+        self.inner = inner
+        self.spawn = inner.spawn  # background tasks outlive an interrupt, so they are not tracked
+        self.description_note = getattr(inner, "description_note", "")
+        self._running: dict[int, Callable[[], None]] = {}
+        self._stopped = False
+
+    def run(self, command: str, cwd: str, timeout: int) -> subprocess.CompletedProcess:
+        # files rather than pipes: a process the command leaves behind would
+        # hold a pipe open, and reading it would never end
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            proc, kill = self.inner.spawn(command, cwd, timeout, stdout=out, stderr=err)
+            # registered first, checked second, while kill_running() does it the
+            # other way round: whichever is later sees the other, without a lock
+            self._running[proc.pid] = kill
+            try:
+                if not self._stopped:
+                    proc.wait(timeout=timeout)
+            except BaseException:  # timeout, interrupt, exit: never leave it running
+                kill()
+                raise
+            finally:
+                self._running.pop(proc.pid, None)
+            if self._stopped:
+                kill()
+                raise KeyboardInterrupt
+            return subprocess.CompletedProcess(command, proc.returncode, _text(out), _text(err))
+
+    def kill_running(self) -> None:
+        """Kill every foreground command and refuse new ones until resume()."""
+        self._stopped = True
+        for kill in list(self._running.values()):
+            kill()
+
+    def resume(self) -> None:
+        self._stopped = False
+
+
+def _text(file) -> str:
+    file.seek(0)
+    return file.read().decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _is_within(path: str, root: str) -> bool:
@@ -269,13 +327,15 @@ class DockerRunner:
             pid_file, str(timeout + _CLIENT_GRACE), command,
         ]
 
-    def spawn(self, command: str, cwd: str, timeout: int, stdout) -> tuple[subprocess.Popen, Callable[[], None]]:
+    def spawn(
+        self, command: str, cwd: str, timeout: int, stdout, stderr=subprocess.STDOUT,
+    ) -> tuple[subprocess.Popen, Callable[[], None]]:
         if not self.started:
             raise SandboxError("sandbox container is not running")
         pid_file = f"/tmp/.corecoder-{uuid.uuid4().hex}.pid"
         proc = subprocess.Popen(
             self.spawn_argv(command, self.container_path(cwd), timeout, pid_file),
-            stdin=subprocess.DEVNULL, stdout=stdout, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
             # its own session: Ctrl+C in the terminal must not reach the client
             start_new_session=True,
         )

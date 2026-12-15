@@ -1,0 +1,524 @@
+"""corecoder --serve (改造 I): the protocol, approvals and interrupts."""
+
+import http.server
+import json
+import os
+import random
+import select
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from corecoder import Agent
+from corecoder.demo import ScriptedLLM
+from corecoder.llm import LLMResponse, ToolCall
+from corecoder.permissions import Permission
+from corecoder.sandbox import HostRunner, InterruptibleRunner
+from corecoder.serve import Server, change_preview
+from corecoder.tools.agent import AgentTool
+from corecoder.tools.bash import BashTool
+from corecoder.tools.edit import EditFileTool
+
+from .test_events import _Tool, calls, check_stream
+
+pytestmark = pytest.mark.skipif(os.name == "nt", reason="interrupts are tested with POSIX signals")
+
+
+class Client:
+    """The other end of the pipes. `events` collects everything received."""
+
+    def __init__(self, stdin_fd, stdout_fd):
+        self.stdin_fd, self.stdout_fd = stdin_fd, stdout_fd
+        self.events, self._buffer, self._seen = [], b"", 0
+
+    def send(self, type, **fields):
+        os.write(self.stdin_fd, json.dumps({"type": type, **fields}).encode() + b"\n")
+
+    def say(self, text="go"):
+        self.send("user_message", text=text)
+
+    def _read(self, timeout):
+        if not select.select([self.stdout_fd], [], [], timeout)[0]:
+            raise AssertionError(f"no event within {timeout}s; so far: {self.events}")
+        data = os.read(self.stdout_fd, 65536)
+        *lines, self._buffer = (self._buffer + data).split(b"\n")
+        self.events += [json.loads(line) for line in lines]  # every line must be valid JSON
+        return bool(data)
+
+    def wait(self, type, timeout=10):
+        """The next event of this type that no earlier wait() returned or skipped."""
+        while True:
+            while self._seen < len(self.events):
+                self._seen += 1
+                if self.events[self._seen - 1]["type"] == type:
+                    return self.events[self._seen - 1]
+            assert self._read(timeout), f"stream ended before {type}: {self.events}"
+
+    def drain(self):
+        while self._read(10):
+            pass
+
+
+def serve(script, client_code, tools=(), llm=None, runner=None, allow_all=False, **kwargs):
+    """Run a server on this (main) thread and client_code(client) on another."""
+    (in_r, in_w), (out_r, out_w) = os.pipe(), os.pipe()
+    client = Client(in_w, out_r)
+    server = Server(os.fdopen(in_r, "rb"), os.fdopen(out_w, "wb"))
+    agent = Agent(
+        llm=llm or ScriptedLLM(script), tools=list(tools), on_event=server.events,
+        permission=Permission(ask=server.ask, allow_all=allow_all), **kwargs,
+    )
+    failure = []
+
+    def drive():
+        try:
+            client_code(client)
+            os.close(in_w)
+        except BaseException as e:  # noqa: BLE001
+            failure.append(e)
+            server.shutdown()
+        client.drain()
+
+    thread = threading.Thread(target=drive)
+    thread.start()
+    code = server.run(agent, runner)
+    server._writer.close()
+    thread.join(10)
+    os.close(out_r)
+    if failure:
+        raise failure[0]
+    check_stream(client.events)
+    assert code == 0
+    _check_history(agent.messages)
+    return agent, client.events
+
+
+def _check_history(messages):
+    """Every tool call has exactly one reply, or the next request is rejected."""
+    asked = [c["id"] for m in messages for c in m.get("tool_calls") or []]
+    answered = [m["tool_call_id"] for m in messages if m["role"] == "tool"]
+    assert sorted(asked) == sorted(answered)
+
+
+def statuses(events, type="turn_finished"):
+    return [e["status"] for e in events if e["type"] == type]
+
+
+def edit_call(path, old, new):
+    return LLMResponse(tool_calls=[ToolCall(id="e1", name="edit_file", arguments={
+        "file_path": str(path), "old_string": old, "new_string": new})])
+
+
+def bash_calls(*commands):
+    return LLMResponse(tool_calls=[
+        ToolCall(id=f"b{i}", name="bash", arguments={"command": c}) for i, c in enumerate(commands)])
+
+
+# -- the protocol ------------------------------------------------------------------
+
+
+def test_messages_run_in_order_and_end_of_stdin_lets_them_finish():
+    def client(c):
+        c.say("one")
+        c.say("two")
+
+    _, events = serve([LLMResponse(content="1"), LLMResponse(content="2")], client)
+    assert events[0]["type"] == "ready"
+    assert [e["text"] for e in events if e["type"] in ("turn_started", "text_delta")] == ["one", "1", "two", "2"]
+
+
+def test_eight_parallel_tools_never_mix_their_lines():
+    big = [_Tool("read_file", lambda tag: f"{tag}\n中文" * 20_000)]  # far larger than a pipe buffer
+    _, events = serve([calls(*["read_file"] * 8), LLMResponse(content="ok")], lambda c: c.say(), big)
+    results = {e["call_id"]: e["result"] for e in events if e["type"] == "tool_finished"}
+    assert results == {f"c{i}": f"{i}\n中文" * 20_000 for i in range(8)}
+
+
+def test_bad_commands_are_reported_and_survived():
+    bad = [b"{nope", b"[1]", b'{"type": "dance"}', b'{"type": "user_message", "text": " "}',
+           b'{"type": "set_plan_mode"}', b'{"type": "approval_response", "decision": "maybe"}',
+           b'{"type": "approval_response", "request_id": "approval_9", "decision": "once"}',
+           b'{"type": "approval_response", "request_id": [], "decision": "once"}', b"\xff\xfe", b'{"type": []}']
+
+    def client(c):
+        os.write(c.stdin_fd, b"\n".join(bad) + b"\n\n")
+        c.say()
+
+    _, events = serve([LLMResponse(content="alive")], client)
+    assert len([e for e in events if e["type"] == "error"]) == len(bad)
+    assert statuses(events) == ["done"]
+
+
+def test_plan_mode_applies_to_the_next_call():
+    def client(c):
+        c.send("set_plan_mode", enabled=True)
+        c.say()
+
+    agent, events = serve([calls("bash"), LLMResponse(content="plan")], client, [_Tool("bash")])
+    assert agent.plan_mode
+    assert statuses(events, "tool_finished") == ["denied"]
+    assert not [e for e in events if e["type"] == "approval_requested"]
+
+
+def test_a_failed_turn_does_not_end_the_session():
+    def client(c):
+        c.say("one")
+        c.wait("turn_finished")
+        c.send("undo")
+        c.wait("undo_finished")
+
+    _, events = serve([], client)
+    assert statuses(events) == ["error"]
+
+
+# -- approvals ---------------------------------------------------------------------
+
+
+def test_approve_an_edit_from_its_diff_then_undo_it(tmp_path):
+    path = tmp_path / "a.txt"
+    path.write_text("one\ntwo")
+
+    def client(c):
+        c.say()
+        request = c.wait("approval_requested")
+        assert path.read_text() == "one\ntwo"  # nothing happens before the answer
+        assert request["preview"].endswith(
+            " one\n-two\n\\ No newline at end of file\n+2\n\\ No newline at end of file\n")
+        c.send("approval_response", request_id=request["request_id"], decision="once")
+        c.wait("turn_finished")
+        assert path.read_text() == "one\n2"
+        c.send("undo")
+        assert c.wait("undo_finished")["remaining"] == 0
+
+    _, events = serve([edit_call(path, "two", "2"), LLMResponse(content="ok")], client, [EditFileTool()])
+    assert path.read_text() == "one\ntwo"
+    assert statuses(events, "tool_finished") == ["ok"]
+
+
+@pytest.mark.parametrize(("decision", "requests", "outcome"), [
+    ("deny", 2, ["denied", "denied"]), ("once", 2, ["ok", "ok"]), ("always", 1, ["ok", "ok"]),
+])
+def test_decisions(decision, requests, outcome):
+    def client(c):
+        c.say()
+        for _ in range(requests):
+            c.send("approval_response", request_id=c.wait("approval_requested")["request_id"], decision=decision)
+        c.wait("turn_finished")
+
+    script = [calls("bash"), calls("bash"), LLMResponse(content="ok")]
+    _, events = serve(script, client, [_Tool("bash")])
+    assert statuses(events, "tool_finished") == outcome
+    assert [e["decision"] for e in events if e["type"] == "approval_resolved"] == [decision] * requests
+
+
+def test_nobody_left_to_approve_means_deny():
+    def client(c):
+        c.say()
+        c.wait("approval_requested")  # then the client closes stdin without answering
+
+    _, events = serve([calls("bash"), LLMResponse(content="ok")], client, [_Tool("bash")])
+    assert statuses(events, "tool_finished") == ["denied"]
+    assert statuses(events) == ["done"]
+
+
+def test_preview_is_empty_when_there_is_nothing_to_show(tmp_path):
+    binary = tmp_path / "b"
+    binary.write_bytes(b"\xff\x00")
+    assert change_preview("bash", {"command": "ls"}) == ""
+    assert change_preview("write_file", {"file_path": str(binary), "content": "x"}) == ""
+    assert change_preview("write_file", {}) == ""
+    assert change_preview("edit_file", {"file_path": str(tmp_path / "no"), "old_string": "a", "new_string": "b"}) == ""
+
+
+def test_preview_shows_all_of_a_long_change(tmp_path):
+    text = "".join(f"line {i}\n" for i in range(5000))
+    preview = change_preview("write_file", {"file_path": str(tmp_path / "new"), "content": text})
+    assert preview.count("\n+line ") == 5000
+
+
+# -- interrupts --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("batch", [("bash",), ("bash", "read_file", "bash")])
+def test_interrupt_an_approval_then_carry_on(batch):
+    def client(c):
+        c.say("one")
+        c.wait("approval_requested")
+        c.send("interrupt")
+        c.wait("turn_finished")
+        c.say("two")
+
+    agent, events = serve([calls(*batch), LLMResponse(content="fine")], client, [_Tool("bash"), _Tool()])
+    assert statuses(events) == ["interrupted", "done"]
+    assert [e["decision"] for e in events if e["type"] == "approval_resolved"] == ["interrupted"]
+    assert agent.messages[-1]["content"] == "fine"
+
+
+@pytest.mark.parametrize("count", [1, 3, 12])  # 12: more than the pool runs at once
+def test_interrupt_kills_running_commands_and_their_children(count, tmp_path):
+    runner = InterruptibleRunner(HostRunner())
+    commands = [f"touch {tmp_path}/s{i}; (sleep 2; touch {tmp_path}/late{i}) & wait" for i in range(count)]
+    began = []
+
+    def client(c):
+        c.say("one")
+        while len(list(tmp_path.glob("s*"))) < min(count, 8):
+            time.sleep(0.01)
+        began.append(time.monotonic())
+        c.send("interrupt")
+        c.wait("turn_finished")
+        began.append(time.monotonic())
+        c.say("two")  # bash works again in the next turn
+
+    script = [bash_calls(*commands), bash_calls("echo back"), LLMResponse(content="ok")]
+    _, events = serve(script, client, [BashTool(runner)], runner=runner, allow_all=True)
+    assert began[1] - began[0] < 1.5
+    assert statuses(events) == ["interrupted", "done"]
+    assert statuses(events, "tool_finished") == ["interrupted"] * count + ["ok"]
+    assert len(list(tmp_path.glob("s*"))) <= 8  # queued commands never started
+    time.sleep(max(0, 2.3 - (time.monotonic() - began[0])))
+    assert not list(tmp_path.glob("late*"))
+
+
+class _SlowLLM(ScriptedLLM):
+    """Streams for a long time when the script says SLOW."""
+
+    def chat(self, messages, tools=None, on_token=None, on_reasoning=None):
+        if self._turns and self._turns[0] == "SLOW":
+            self._turns.pop(0)
+            for _ in range(500):
+                time.sleep(0.02)
+                if on_token:
+                    on_token("z")
+        return super().chat(messages, tools, on_token, on_reasoning)
+
+
+def test_interrupt_a_streaming_reply():
+    def client(c):
+        c.say("one")
+        c.wait("text_delta")
+        c.send("interrupt")
+        c.wait("turn_finished", timeout=2)
+        c.say("two")
+
+    _, events = serve(None, client, llm=_SlowLLM(["SLOW", LLMResponse(content="ok")]))
+    assert statuses(events) == ["interrupted", "done"]
+
+
+def _team(*tasks):
+    return LLMResponse(tool_calls=[ToolCall(id="t", name="agent", arguments={"tasks": [{"task": t} for t in tasks]})])
+
+
+class _TeamLLM(_SlowLLM):
+    """The main agent plays the script; each sub-agent asks for bash, or streams."""
+
+    def chat(self, messages, tools=None, on_token=None, on_reasoning=None):
+        text = messages[1]["content"]
+        if "worker-bash" in text:
+            return calls("bash")
+        if "worker-slow" in text:
+            return _SlowLLM(["SLOW", LLMResponse(content="never")]).chat(messages, tools, on_token)
+        return super().chat(messages, tools, on_token, on_reasoning)
+
+
+def test_interrupt_reaches_sub_agents_on_worker_threads():
+    """One worker waits for approval, one for its turn to ask, one streams."""
+    def client(c):
+        c.say("one")
+        c.send("approval_response", request_id=c.wait("approval_requested")["request_id"], decision="once")
+        c.wait("approval_requested")
+        c.send("interrupt")
+        c.wait("turn_finished", timeout=2)
+        c.say("two")
+
+    llm = _TeamLLM([_team("worker-bash", "worker-bash", "worker-slow"), LLMResponse(content="ok")])
+    _, events = serve(None, client, [AgentTool(), _Tool("bash")], llm=llm)
+    assert statuses(events, "tool_finished")[-1] == "interrupted"
+    assert statuses(events)[-1] == "done"
+
+
+def test_interrupt_without_a_turn_does_nothing():
+    def client(c):
+        c.send("interrupt")
+        c.say("one")
+        c.wait("turn_finished")
+        c.send("interrupt")
+        c.say("two")
+
+    _, events = serve([LLMResponse(content="1"), LLMResponse(content="2")], client)
+    assert len(statuses(events)) == 2
+
+
+def test_interrupt_right_after_the_message_is_not_lost():
+    def client(c):
+        os.write(c.stdin_fd, b'{"type": "user_message", "text": "go"}\n{"type": "interrupt"}\n')
+
+    _, events = serve(None, client, llm=_SlowLLM(["SLOW"]))
+    assert statuses(events) == ["interrupted"]
+
+
+def test_interrupts_at_random_moments_keep_every_promise():
+    """serve() checks the stream and the history; here only the timing varies."""
+    turns = 120
+    script = []
+    for _ in range(turns):
+        script += [calls("read_file"), calls("read_file", "grep", "read_file"), LLMResponse(content="ok")]
+    rng = random.Random(7)
+
+    def client(c):
+        for _ in range(turns):
+            c.say()
+            time.sleep(rng.random() * 0.008)
+            c.send("interrupt")
+            c.send("interrupt")
+            c.wait("turn_finished")
+
+    tools = [_Tool("read_file", lambda tag: time.sleep(0.001) or tag), _Tool("grep")]
+
+    class Endless(ScriptedLLM):
+        def chat(self, *args, **kwargs):
+            self._turns = self._turns or list(script)
+            return super().chat(*args, **kwargs)
+
+    _, events = serve(script, client, tools, llm=Endless(script))
+    assert len(statuses(events)) == turns
+    assert set(statuses(events)) == {"interrupted", "done"}  # the timing covers both
+
+
+def test_shutdown_stops_the_turn_and_drops_the_queue():
+    def client(c):
+        c.say("one")
+        c.say("two")
+        c.wait("text_delta")
+        c.send("shutdown")
+
+    _, events = serve(None, client, llm=_SlowLLM(["SLOW", LLMResponse(content="never")]))
+    assert statuses(events) == ["interrupted"]
+
+
+def test_a_client_that_disappears_ends_the_server():
+    (in_r, in_w), (out_r, out_w) = os.pipe(), os.pipe()
+    server = Server(os.fdopen(in_r, "rb"), os.fdopen(out_w, "wb"))
+    agent = Agent(llm=_SlowLLM(["SLOW"]), tools=[], on_event=server.events)
+    os.write(in_w, b'{"type": "user_message", "text": "go"}\n')  # stdin stays open
+    os.close(out_r)
+    began = time.monotonic()
+    server.run(agent)
+    assert time.monotonic() - began < 3
+    os.close(in_w)
+
+
+# -- the real process ----------------------------------------------------------------
+
+
+class _FakeAPI(http.server.BaseHTTPRequestHandler):
+    """Just enough of an OpenAI-compatible endpoint: replays server.replies."""
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        reply = self.server.replies.pop(0)
+        if isinstance(reply, str):
+            delta = {"content": reply}
+        else:
+            delta = {"tool_calls": [
+                {"index": i, "id": f"c{i}", "function": {"name": n, "arguments": json.dumps(a)}}
+                for i, (n, a) in enumerate(reply)]}
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        for chunk in ({"choices": [{"index": 0, "delta": delta}]},
+                      {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}):
+            body = {"id": "x", "object": "chat.completion.chunk", "created": 0, "model": "m", **chunk}
+            self.wfile.write(f"data: {json.dumps(body)}\n\n".encode())
+        self.wfile.write(b"data: [DONE]\n\n")
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def process(tmp_path):
+    """start(replies, *argv, **env) -> (Popen, Client) of a real corecoder --serve."""
+    api = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeAPI)
+    threading.Thread(target=api.serve_forever, daemon=True).start()
+    started = []
+
+    def start(replies, *argv, **env):
+        api.replies = list(replies)
+        clean = {k: v for k, v in os.environ.items() if not k.startswith(("CORECODER_", "OPENAI_"))}
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "corecoder", "--serve", *argv], cwd=tmp_path,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env={**clean, "HOME": str(tmp_path / "home"), "PYTHONPATH": str(Path(__file__).parent.parent),
+                 "OPENAI_API_KEY": "test", "OPENAI_BASE_URL": f"http://127.0.0.1:{api.server_port}/v1", **env},
+        )
+        started.append(proc)
+        return proc, Client(proc.stdin.fileno(), proc.stdout.fileno())
+
+    yield start
+    for proc in started:
+        proc.kill()
+        proc.wait()
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            pipe.close()
+    api.shutdown()
+    api.server_close()
+
+
+def test_process_keeps_stdin_and_stdout_for_the_protocol(process):
+    # `cat` without a file reads stdin: it must see the end of it, not our next message
+    proc, client = process([[("bash", {"command": "cat; echo to-stdout; echo to-stderr >&2"})], "ok"], "--yes")
+    client.say()
+    client.wait("turn_finished")
+    result = next(e for e in client.events if e["type"] == "tool_finished")
+    assert result["result"] == "to-stdout\n\n[stderr]\nto-stderr"
+    assert client.events[-1]["usage"]["prompt_tokens"] == 20
+    client.send("shutdown")  # stdin stays open, the process must still exit cleanly
+    client.drain()
+    assert proc.wait(10) == 0
+    assert proc.stderr.read() == b""
+
+
+def test_process_saves_every_turn_and_resumes(process, tmp_path):
+    proc, client = process(["first", "second"], CORECODER_AUTOSAVE="1")
+    session_id = client.wait("ready")["session_id"]
+    path = tmp_path / "home" / ".corecoder" / "sessions" / f"{session_id}.json"
+    client.say("one")
+    client.say("two")
+    proc.stdin.close()
+    client.drain()
+    assert proc.wait(10) == 0
+    assert [m["content"] for m in json.loads(path.read_text())["messages"]] == ["one", "first", "two", "second"]
+    assert len(list(path.parent.iterdir())) == 1
+
+    proc, client = process(["third"], "--resume", session_id, CORECODER_AUTOSAVE="1")
+    ready = client.wait("ready")
+    assert (ready["session_id"], ready["messages"]) == (session_id, 4)
+    client.say("three")
+    proc.stdin.close()
+    client.drain()
+    assert len(json.loads(path.read_text())["messages"]) == 6
+
+
+@pytest.mark.parametrize(("signum", "code"), [(signal.SIGTERM, 143), (signal.SIGINT, 130)])
+def test_process_signals(process, signum, code):
+    proc, client = process([])
+    client.wait("ready")
+    proc.send_signal(signum)
+    assert proc.wait(10) == code
+
+
+def test_process_sigint_stops_only_the_running_turn(process):
+    proc, client = process([[("bash", {"command": "sleep 30"})], "fine"], "--yes")
+    client.say("one")
+    client.wait("tool_started")
+    time.sleep(0.3)
+    proc.send_signal(signal.SIGINT)
+    assert client.wait("turn_finished", timeout=5)["status"] == "interrupted"
+    client.say("two")
+    assert client.wait("turn_finished")["status"] == "done"

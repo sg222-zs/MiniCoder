@@ -101,6 +101,16 @@ class EditFileTool(Tool):
             return f"Error: {e}"
 
 
+def unified_diff(old: str, new: str, filename: str) -> str:
+    """The full diff, for a person to review (see serve.py)."""
+    def lines(text):
+        *complete, last = text.split("\n")
+        # without the marker, a last line with no newline runs into the next one
+        return [line + "\n" for line in complete] + ([last + "\n\\ No newline at end of file\n"] if last else [])
+
+    return "".join(difflib.unified_diff(lines(old), lines(new), f"a/{filename}", f"b/{filename}"))
+
+
 def _unified_diff(old: str, new: str, filename: str, context: int = 3) -> str:
     """Generate a compact unified diff between old and new file content."""
     old_lines = old.splitlines(keepends=True)

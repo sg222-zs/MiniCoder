@@ -32,7 +32,19 @@ follow what it says; if it conflicts with the user's current request, the reques
 {catalog}"""
 
 
-def system_prompt(tools, repo_map: str | None = None, skills: str | None = None) -> str:
+# appended when CORECODER_PROJECT_DOC is on and an AGENTS.md was found
+PROJECT_DOC_PROMPT = """\
+# Project instructions
+From the AGENTS.md files of this project, written by its maintainers. Follow
+them when you work here. A later file is closer to the working directory and
+wins over an earlier one; the user's own request wins over all of them.
+
+{project_doc}"""
+
+
+def system_prompt(
+    tools, repo_map: str | None = None, skills: str | None = None, project_doc: str | None = None,
+) -> str:
     cwd = os.getcwd()
     tool_list = "\n".join(f"- **{t.name}**: {t.description}" for t in tools)
     uname = platform.uname()
@@ -59,6 +71,8 @@ You help with software engineering: writing code, fixing bugs, refactoring, expl
 7. **Respect existing style.** Match the project's coding conventions.
 8. **Ask when unsure.** If the request is ambiguous, ask for clarification rather than guessing.
 """
+    if project_doc:
+        prompt += "\n" + PROJECT_DOC_PROMPT.format(project_doc=project_doc) + "\n"
     if repo_map:
         prompt += "\n" + REPO_MAP_PROMPT.format(repo_map=repo_map) + "\n"
     if skills:

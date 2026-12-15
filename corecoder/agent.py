@@ -10,10 +10,13 @@ which means it's done working and ready to report back.
 """
 
 import concurrent.futures
+import contextlib
 import inspect
+import time
 
 from .background import is_notice
-from .context import ContextManager
+from .context import ContextManager, estimate_tokens
+from .events import EventStream, tool_status
 from .llm import LLM
 from .permissions import Permission
 from .prompt import PLAN_MODE_PROMPT, system_prompt
@@ -42,6 +45,8 @@ class Agent:
         goal=None,
         memory=None,
         safe_parallel: bool = False,
+        on_event=None,
+        project_doc: str | None = None,
     ):
         self.llm = llm
         self.tools = tools if tools is not None else ALL_TOOLS
@@ -55,9 +60,18 @@ class Agent:
         # the skill catalog follows the load_skill tool, so a sub-agent that
         # inherits the tool (research mode included) also sees the catalog
         skills = next((t for t in self.tools if isinstance(t, LoadSkillTool)), None)
+        self.project_doc = project_doc  # AGENTS.md text; sub-agents work under the same rules
         self._system = system_prompt(
-            self.tools, repo_map=repo_map, skills=skills.catalog() if skills is not None else None
+            self.tools, repo_map=repo_map, skills=skills.catalog() if skills is not None else None,
+            project_doc=project_doc,
         )
+        # on_event is a callback(dict) or a ready EventStream. None: no events
+        # at all. Sub-agents get none, their report is one tool result
+        self.events = on_event if on_event is None or isinstance(on_event, EventStream) else EventStream(on_event)
+        # serve.py's way to stop threads that no signal reaches: called between
+        # steps, raises KeyboardInterrupt once the turn was interrupted
+        self.check_interrupt = None
+        self._hit_round_limit = False
         self.plan_mode = False  # toggled by /plan; while on, mutating tools are refused
         self.goal = goal  # GoalController or None; never handed to sub-agents
         self.memory = memory  # memory.Memory or None; sub-agents neither recall nor extract
@@ -96,6 +110,53 @@ class Agent:
 
     def chat(self, user_input: str, on_token=None, on_tool=None, on_reasoning=None) -> str:
         """Process one user message. May involve multiple LLM/tool rounds."""
+        if self.events is None:
+            return self._run_turn(user_input, on_token, on_tool, on_reasoning)
+        status, error = "interrupted", {}  # what it stays if anything but an Exception ends the turn
+        try:
+            self.events.begin_turn(user_input)
+            reply = self._run_turn(
+                user_input, self._also_emit("text_delta", on_token), on_tool,
+                self._also_emit("reasoning_delta", on_reasoning),
+            )
+            status = "max_rounds" if self._hit_round_limit else "done"
+            return reply
+        except Exception as e:
+            status, error = "error", {"error": str(e) or type(e).__name__}
+            raise
+        finally:
+            self.events.end_turn(status, usage=self._usage(), **error)
+
+    def _also_emit(self, type: str, callback):
+        def forward(text):
+            self.events.emit(type, text=text)
+            if callback:
+                callback(text)
+        return forward
+
+    def _usage(self) -> dict:
+        """Running totals of this agent's LLM, sub-agents included."""
+        cost = self.llm.estimated_cost
+        return {
+            "prompt_tokens": self.llm.total_prompt_tokens,
+            "completion_tokens": self.llm.total_completion_tokens,
+            "estimated_cost_usd": round(cost, 6) if cost is not None else None,
+            "context_ratio": round(estimate_tokens(self.messages) / self.context.max_tokens, 4),
+        }
+
+    def _checkpoint(self) -> None:
+        if self.check_interrupt is not None:
+            self.check_interrupt()
+
+    def starting_threads(self):
+        """Wrap pool.submit() and pool.map() calls in this. An interrupt while
+        a pool starts a thread leaves one the pool does not know about, so
+        leaving the pool would not wait for it, and it would run its tool
+        after the turn has ended."""
+        return self.events.uninterrupted() if self.events is not None else contextlib.nullcontext()
+
+    def _run_turn(self, user_input: str, on_token, on_tool, on_reasoning) -> str:
+        self._hit_round_limit = False
         turn_start = {"role": "user", "content": user_input}
         self.messages.append(turn_start)
         self.context.maybe_compress(self.messages, self.llm)
@@ -104,6 +165,7 @@ class Agent:
         self._recall()
 
         for _ in range(self.max_rounds):
+            self._checkpoint()
             self._deliver_background()
             resp = self.llm.chat(
                 messages=self._full_messages(),
@@ -111,6 +173,8 @@ class Agent:
                 on_token=on_token,
                 on_reasoning=on_reasoning,
             )
+            if self.events is not None:
+                self.events.emit("usage", **self._usage())
 
             # no tool calls -> the model wants to stop. With an active goal an
             # independent judge decides first; "not yet" sends it back to work
@@ -127,16 +191,14 @@ class Agent:
 
             # tool calls -> execute (parallel when multiple, like Claude Code's
             # StreamingToolExecutor which runs independent tools concurrently)
-            self.messages.append(resp.message)
-
             try:
+                self.messages.append(resp.message)
                 if len(resp.tool_calls) == 1:
                     tc = resp.tool_calls[0]
-                    if on_tool:
-                        on_tool(tc.name, tc.arguments)
-                    result = self._pre_hooks(tc) or self._permit(tc)
+                    self._announce(tc, on_tool)
+                    result = self._refusal(tc)
                     if result is None:
-                        result = self._exec_tool(tc)
+                        result = self._run_tool(tc)
                         self._post_hooks(tc, result)
                     self.messages.append({
                         "role": "tool",
@@ -161,7 +223,33 @@ class Agent:
             # compress if tool outputs are big
             self.context.maybe_compress(self.messages, self.llm)
 
+        self._hit_round_limit = True
         return "(reached maximum tool-call rounds)"
+
+    def _announce(self, tc, on_tool) -> None:
+        if self.events is not None:
+            self.events.emit("tool_started", call_id=tc.id, name=tc.name, arguments=tc.arguments)
+        if on_tool:
+            on_tool(tc.name, tc.arguments)
+
+    def _refusal(self, tc) -> str | None:
+        """Hooks, then consent. A string is the result of a call that will not run."""
+        refusal = self._pre_hooks(tc) or self._permit(tc)
+        if refusal is not None and self.events is not None:
+            self.events.emit("tool_finished", call_id=tc.id, name=tc.name, status="denied",
+                             result=refusal, duration_ms=0)
+        return refusal
+
+    def _run_tool(self, tc) -> str:
+        """_exec_tool plus its event, sent from the thread that ran the tool,
+        so a slow neighbour in the same batch does not delay it."""
+        self._checkpoint()
+        began = time.monotonic()
+        result = self._exec_tool(tc)
+        if self.events is not None:
+            self.events.emit("tool_finished", call_id=tc.id, name=tc.name, status=tool_status(tc.name, result),
+                             result=result, duration_ms=int((time.monotonic() - began) * 1000))
+        return result
 
     def _deliver_background(self) -> None:
         """Results of finished background tasks join the conversation here,
@@ -272,12 +360,11 @@ class Agent:
         _exec_in_segments.
         """
         for tc in tool_calls:
-            if on_tool:
-                on_tool(tc.name, tc.arguments)
+            self._announce(tc, on_tool)
 
         # hooks and consent are settled up front on this thread: prompting
         # from pool workers would interleave several prompts on one terminal
-        results = [self._pre_hooks(tc) or self._permit(tc) for tc in tool_calls]
+        results = [self._refusal(tc) for tc in tool_calls]
         pending = [i for i, refusal in enumerate(results) if refusal is None]
         if self.safe_parallel:
             self._exec_in_segments(tool_calls, pending, results)
@@ -306,7 +393,7 @@ class Agent:
         try:
             for segment in segments:
                 if len(segment) == 1:
-                    results[segment[0]] = self._exec_tool(tool_calls[segment[0]])
+                    results[segment[0]] = self._run_tool(tool_calls[segment[0]])
                 else:
                     self._exec_pool(tool_calls, segment, results)
                 for i in segment:
@@ -332,7 +419,7 @@ class Agent:
                 is_bash = tc.name == "bash"
                 if is_bash and base_cwd is not None:
                     set_tracked_cwd(base_cwd)
-                out = self._exec_tool(tc)
+                out = self._run_tool(tc)
                 if not is_bash:
                     return i, out, None
                 cwd_after = get_tracked_cwd()
@@ -340,7 +427,8 @@ class Agent:
                 # sibling that merely inherited the base must not revert a cd
                 return i, out, cwd_after if cwd_after != base_cwd else None
 
-            futures = [pool.submit(run, i, tool_calls[i], session_cwd) for i in indices]
+            with self.starting_threads():
+                futures = [pool.submit(run, i, tool_calls[i], session_cwd) for i in indices]
             for future in futures:
                 i, results[i], worker_cwd = future.result()
                 if worker_cwd is not None:
@@ -354,7 +442,15 @@ class Agent:
         tool_calls without a matching tool reply for each id, so this keeps the
         history valid when execution is interrupted partway through.
         """
-        answered = {m.get("tool_call_id") for m in self.messages if m.get("role") == "tool"}
+        # only replies to this batch count: some providers reuse IDs like
+        # "call_0", so an older reply may carry the ID of a pending call
+        answered = set()
+        for m in reversed(self.messages):
+            if m.get("role") != "tool":
+                if not m.get("tool_calls"):
+                    return  # interrupted before the calls entered the history
+                break
+            answered.add(m.get("tool_call_id"))
         for tc in tool_calls:
             if tc.id not in answered:
                 self.messages.append({

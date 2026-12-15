@@ -22,16 +22,20 @@ from .agent import Agent
 from .background import BackgroundManager
 from .config import Config
 from .context import ContextManager, context_usage
+from .events import RunStats
 from .goal import CLEAR_WORDS, GoalController
 from .hooks import load_hooks
 from .llm import LLM, LiteLLM
 from .mcp import load_mcp_tools
 from .memory import Memory
 from .permissions import DEFAULT_STORE, Permission
+from .project_doc import find_project_docs, load_project_doc
 from .repomap import RepoIndex
-from .sandbox import DockerRunner, HostRunner, SandboxError
+from .sandbox import DockerRunner, HostRunner, InterruptibleRunner, SandboxError
+from .serve import Server, claim_stdio
 from .session import (
     SavedSession,
+    _new_session_id,
     common_message_prefix,
     export_all_sessions,
     file_activity,
@@ -62,6 +66,9 @@ def _parse_args():
     p.add_argument("--base-url", help="API base URL (default: $OPENAI_BASE_URL)")
     p.add_argument("--api-key", help="API key (default: $OPENAI_API_KEY)")
     p.add_argument("-p", "--prompt", help="One-shot prompt (non-interactive mode)")
+    p.add_argument("--serve", action="store_true",
+                   help="Read commands from stdin and write events to stdout as JSON lines (for UIs and scripts)")
+    p.add_argument("--stats-json", metavar="PATH", help="With --prompt, write token, cost and tool counts of the run")
     p.add_argument("--yes", action="store_true", help="Auto-approve every tool call (for scripts and CI)")
     p.add_argument("--goal", metavar="CONDITION",
                    help="Completion condition an independent judge checks before the agent may stop")
@@ -114,7 +121,11 @@ def _parse_args():
         p.error("--fork-session and --before-turn must be used together")
     if args.before_turn is not None and args.before_turn < 1:
         p.error("--before-turn must be positive")
-    if args.demo or args.prompt is not None or args.resume is not None:
+    if args.serve and (args.demo or args.prompt is not None):
+        p.error("--serve cannot be combined with --demo or --prompt")
+    if args.stats_json is not None and not args.prompt:
+        p.error("--stats-json requires --prompt")
+    if args.demo or args.serve or args.prompt is not None or args.resume is not None:
         for option, active in (
             ("--list-sessions", args.list_sessions is not None),
             ("--inspect-session", args.inspect_session is not None),
@@ -127,7 +138,7 @@ def _parse_args():
             ("--rename-session", args.rename_session is not None),
         ):
             if active:
-                p.error(f"{option} cannot be combined with --demo, --prompt or --resume")
+                p.error(f"{option} cannot be combined with --demo, --serve, --prompt or --resume")
     return args
 
 
@@ -329,6 +340,8 @@ def main():
         from .demo import run_demo
         raise SystemExit(run_demo())
 
+    # before anything can print or start a process: stdout now belongs to the protocol
+    server = Server(*claim_stdio()) if args.serve else None
     saved = _require_saved_session(args.resume) if args.resume is not None else None
     config = Config.from_env()
 
@@ -374,11 +387,15 @@ def main():
         permission = Permission(allow_all=True)
     elif args.prompt:
         permission = Permission()
+    elif server is not None:
+        permission = Permission(ask=server.ask, persist_path=DEFAULT_STORE)
     else:
         permission = Permission(ask=_ask_permission, persist_path=DEFAULT_STORE)
     # start the sandbox before anything else spawns processes: if it was asked
     # for and cannot start, stop here rather than run bash on the host
     runner = _start_sandbox(config) if config.sandbox == "docker" else None
+    if server is not None:
+        runner = InterruptibleRunner(runner or HostRunner())
     tools = [*ALL_TOOLS, *load_mcp_tools()]
     if runner is not None:
         # a fresh BashTool, never a mutated ALL_TOOLS singleton
@@ -396,6 +413,10 @@ def main():
         loader = SkillLoader(os.getcwd())
         if loader.skills:
             tools.append(LoadSkillTool(loader))
+    docs = find_project_docs(os.getcwd()) if config.project_doc else []
+    if docs:
+        err_console.print(f"Project instructions: {', '.join(map(str, docs))}", style="dim", markup=False, soft_wrap=True)
+    stats = RunStats(config.model) if args.stats_json else None
     agent = Agent(
         llm=llm,
         tools=tools,
@@ -407,6 +428,8 @@ def main():
         # accumulate memories that make every later run behave differently
         memory=Memory(os.getcwd(), extract=not args.prompt, on_event=_show_memory_event) if config.memory else None,
         safe_parallel=config.safe_parallel,
+        on_event=server.events if server is not None else stats,
+        project_doc=load_project_doc(docs),
     )
     if args.goal is not None:
         try:
@@ -421,13 +444,46 @@ def main():
 
     # one-shot mode
     if args.prompt:
-        _run_once(agent, args.prompt)
+        try:
+            _run_once(agent, args.prompt)
+        finally:  # failed and interrupted runs count too
+            if stats is not None:
+                _write_stats(args.stats_json, stats.report(agent.goal))
         return
+
+    if server is not None:
+        sys.exit(_serve(server, agent, runner, config, saved))
 
     # interactive REPL
     if saved is not None:
         agent.session_id = saved.session_id
     _repl(agent, config)
+
+
+def _serve(server: Server, agent: Agent, runner, config: Config, saved: SavedSession | None) -> int:
+    if not config.autosave:
+        return server.run(agent, runner, session_id=None)
+    # the client hears the ID before the first turn, so it can list the session
+    session_id = saved.session_id if saved is not None else _new_session_id()
+    return server.run(agent, runner, after_turn=lambda: _autosave(agent, session_id), session_id=session_id)
+
+
+def _autosave(agent: Agent, session_id: str | None) -> str | None:
+    """Save after a turn, however it ended. Returns the ID to use next time."""
+    if not agent.messages:
+        return session_id
+    try:
+        return save_session(agent.messages, agent.llm.model, session_id, cwd=os.getcwd())
+    except (OSError, ValueError, TypeError) as e:
+        err_console.print(f"Autosave failed: {e}", style="yellow", markup=False)
+        return session_id
+
+
+def _write_stats(path: str, report: dict) -> None:
+    try:
+        Path(path).write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    except OSError as e:
+        err_console.print(f"Could not write {path}: {e}", style="red", markup=False)
 
 
 def _start_sandbox(config: Config) -> DockerRunner:
@@ -773,7 +829,8 @@ def _repl(agent: Agent, config: Config, *, session_id: str | None = None):
                 console.print(f"[dim]Nothing to compress ({before} tokens, {len(agent.messages)} messages)[/dim]")
             continue
         if user_input == "/save":
-            session_id = save_session(agent.messages, config.model, cwd=str(cwd))
+            # with autosave this conversation already has its file
+            session_id = save_session(agent.messages, config.model, session_id if config.autosave else None, cwd=str(cwd))
             console.print(f"[green]Session saved: {session_id}[/green]")
             console.print(f"Resume with: corecoder -r {session_id}")
             continue
@@ -863,6 +920,8 @@ def _repl(agent: Agent, config: Config, *, session_id: str | None = None):
         except Exception as e:  # noqa: BLE001
             # keep the REPL alive no matter what chat() throws
             console.print(f"\n[red]Error: {e}[/red]")
+        if config.autosave:
+            session_id = _autosave(agent, session_id)
 
 
 def _mcp(arg: str):

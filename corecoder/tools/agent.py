@@ -101,7 +101,7 @@ class AgentTool(Tool):
             if isinstance(tool, TodoWriteTool):
                 tool._tasks = []
             tools.append(tool)
-        return Agent(
+        worker = Agent(
             llm=parent.llm,
             tools=tools,
             max_context_tokens=parent.context.max_tokens,
@@ -110,7 +110,10 @@ class AgentTool(Tool):
             permission=parent.permission,
             hooks=parent.hooks,
             safe_parallel=parent.safe_parallel,
+            project_doc=parent.project_doc,
         )
+        worker.check_interrupt = parent.check_interrupt
+        return worker
 
     def _dependency_waves(self, work: list[dict]) -> list[list[dict]]:
         by_name = {}
@@ -158,7 +161,11 @@ class AgentTool(Tool):
                 prompt += "\n\nCompleted upstream reports:\n" + "\n\n".join(
                     f"### {dependency}\n{report}" for dependency, report in dependency_reports.items()
                 )
-            result = self._new_subagent(item.get("mode", "coder")).chat(prompt)
+            worker = self._new_subagent(item.get("mode", "coder"))
+            check = worker.check_interrupt
+            # checked per token too: a long reply must not outlive the interrupt
+            on_token = (lambda _token: check()) if check is not None else None
+            result = worker.chat(prompt, on_token=on_token, on_reasoning=on_token)
             if len(result) > 5000:
                 result = result[:4500] + "\n... (sub-agent output truncated)"
             return result
@@ -235,8 +242,8 @@ class AgentTool(Tool):
             if not ready:
                 continue
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(ready))) as pool:
-                completed = list(
-                    pool.map(
+                with self._parent_agent.starting_threads():
+                    running = pool.map(
                         lambda item: self._run_one(
                             item,
                             cwd,
@@ -244,7 +251,7 @@ class AgentTool(Tool):
                         ),
                         ready,
                     )
-                )
+                completed = list(running)
             results.update({item["name"]: result for item, result in zip(ready, completed)})
 
         reports = [f"### {item['name']}\n{results[item['name']]}" for item in work]
