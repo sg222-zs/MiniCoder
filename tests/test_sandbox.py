@@ -10,11 +10,13 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import uuid
 
 import pytest
 
 from corecoder import Config, cli
+from corecoder.background import BackgroundManager
 from corecoder.sandbox import LABEL, PID_LABEL, DockerRunner, HostRunner, SandboxError
 from corecoder.tools import ALL_TOOLS, BashTool
 from corecoder.tools import bash as bash_module
@@ -445,6 +447,28 @@ def test_docker_timeout_kills_the_command(container, workspace):
     scan = "for p in /proc/[0-9]*; do tr '\\0' ' ' < $p/cmdline 2>/dev/null; echo; done | grep -c '^sleep 30' || true"
     left = container.run(scan, cwd=str(workspace), timeout=10)
     assert left.stdout.strip() == "0"
+
+
+@needs_docker
+@pytest.mark.parametrize("ending", ["timeout", "cancel"])
+def test_docker_background_task_is_killed_inside_the_container(container, workspace, ending):
+    manager = BackgroundManager(container)
+    try:
+        task = manager.start("echo started; sleep 31 & sleep 31", str(workspace), timeout=2 if ending == "timeout" else 60)
+        deadline = time.monotonic() + 10
+        while "started" not in task.log.read_text() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if ending == "timeout":
+            manager.wait_all()
+            [notice] = manager.collect()
+            assert "bg_1: timed out" in notice and "started" in notice
+        else:
+            manager.cancel_all()
+        # only the client dying is not enough: nothing may survive in the container
+        scan = "for p in /proc/[0-9]*; do tr '\\0' ' ' < $p/cmdline 2>/dev/null; echo; done | grep -c '^sleep 31' || true"
+        assert container.run(scan, cwd=str(workspace), timeout=10).stdout.strip() == "0"
+    finally:
+        manager.close()
 
 
 @needs_docker

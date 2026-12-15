@@ -12,12 +12,14 @@ which means it's done working and ready to report back.
 import concurrent.futures
 import inspect
 
+from .background import is_notice
 from .context import ContextManager
 from .llm import LLM
 from .permissions import Permission
 from .prompt import PLAN_MODE_PROMPT, system_prompt
 from .tools import ALL_TOOLS
 from .tools.agent import AgentTool
+from .tools.background_bash import BackgroundBashTool
 from .tools.base import Tool
 from .tools.load_skill import LoadSkillTool
 from .tools.todo import TodoWriteTool
@@ -65,6 +67,8 @@ class Agent:
             if isinstance(t, AgentTool):
                 t._parent_agent = self
 
+        bash = next((t for t in self.tools if isinstance(t, BackgroundBashTool)), None)
+        self.background = bash.manager if bash is not None else None
         self._todo = next((t for t in self.tools if isinstance(t, TodoWriteTool)), None)
 
     def _full_messages(self) -> list[dict]:
@@ -100,6 +104,7 @@ class Agent:
         self._recall()
 
         for _ in range(self.max_rounds):
+            self._deliver_background()
             resp = self.llm.chat(
                 messages=self._full_messages(),
                 tools=self._tool_schemas(),
@@ -111,6 +116,8 @@ class Agent:
             # independent judge decides first; "not yet" sends it back to work
             if not resp.tool_calls:
                 self.messages.append(resp.message)
+                if self._background_results_ready():
+                    continue  # delivered at the top of the loop
                 verdict = self._goal_gate()
                 if verdict is None:
                     self._extract_memories(turn_start)
@@ -156,6 +163,26 @@ class Agent:
 
         return "(reached maximum tool-call rounds)"
 
+    def _deliver_background(self) -> None:
+        """Results of finished background tasks join the conversation here,
+        between two model calls, where a user message is always valid."""
+        notices = self.background.collect() if self.background is not None else []
+        if notices:
+            self.messages.append({"role": "user", "content": "\n\n".join(notices)})
+
+    def _background_results_ready(self) -> bool:
+        """The model wants to stop: is there a result it has not seen?
+
+        A goal cannot be judged while its evidence is still being produced,
+        and a one-shot run has no later turn, so both wait for running tasks
+        first. Otherwise the user gets control back and the result comes with
+        their next message. A plan is presented without waiting."""
+        if self.background is None or self.plan_mode:
+            return False
+        if self.background.wait_at_end or (self.goal is not None and self.goal.active):
+            self.background.wait_all()
+        return bool(self.background.finished())
+
     def _goal_gate(self) -> str | None:
         """None lets the model stop; a string is the judge's "keep going".
         Plan mode skips the check: there the model is supposed to stop and
@@ -170,7 +197,10 @@ class Agent:
         before it go along as context, for follow-ups like "ok, do it"."""
         if self.memory is None:
             return
-        recent = [str(m["content"]) for m in self.messages if m.get("role") == "user" and m.get("content")][-3:]
+        recent = [
+            str(m["content"]) for m in self.messages
+            if m.get("role") == "user" and m.get("content") and not is_notice(m)
+        ][-3:]
         try:
             self.memory.recall(recent[-1], self.llm, context="\n".join(recent[:-1]))
         except Exception:  # noqa: BLE001 -- a broken memory store must not break the turn
@@ -337,6 +367,8 @@ class Agent:
         """Clear conversation history."""
         self.messages.clear()
         self.goal = None  # a goal belongs to the conversation it was set in
+        if self.background is not None:
+            self.background.cancel_all()  # so do its background tasks
         if self.memory is not None:
             self.memory.last_recalled = []  # stored memories stay; only this conversation's recall goes
         # a user-visible reset must not leak the dead conversation's checklist

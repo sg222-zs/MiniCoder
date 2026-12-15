@@ -1,0 +1,199 @@
+"""Background bash commands: start now, hear about the result later.
+
+A foreground bash call blocks the whole loop until it returns. With
+CORECODER_BACKGROUND=1 the bash tool takes run_in_background=true: the call
+returns a task id at once, a thread waits for the process, and the result
+enters the conversation as a notice before the next model call (see
+docs/改造方案.md section 8.F; modelled on learn-claude-code s11).
+
+- The notice is appended to the history, not put in the system prompt: it
+  must still be there in later rounds, and the goal judge reads the history.
+- Output goes to a log file, so a chatty command cannot fill memory and the
+  model can read the progress of a running task with read_file. The notice
+  carries only its head and tail.
+- A task never outlives the session: every one has a timeout, and close()
+  kills what is left, whole process group included.
+"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+DEFAULT_TIMEOUT = 600
+MAX_RUNNING = 4
+NOTICE_HEAD, NOTICE_TAIL = 1000, 3000  # bytes of output quoted in a notice
+NOTICE_PREFIX = "[background task "  # how memory.py and the recall step spot a notice
+
+
+class BackgroundError(RuntimeError):
+    """The task could not be started."""
+
+
+@dataclass
+class Task:
+    id: str
+    command: str
+    timeout: int
+    log: Path
+    proc: subprocess.Popen
+    kill: object  # callable() that ends the whole process group
+    started: float = field(default_factory=time.monotonic)
+    status: str = "running"  # running | completed | failed | timed out | stopped by the user
+    seconds: float = 0.0
+    done: bool = False  # the process has ended and status is final
+
+
+def is_notice(message: dict) -> bool:
+    return message.get("role") == "user" and str(message.get("content") or "").startswith(NOTICE_PREFIX)
+
+
+def read_log(path: Path, head: int = NOTICE_HEAD, tail: int = NOTICE_TAIL) -> str:
+    """Head and tail of a log, without loading a huge one."""
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as f:
+            if size <= head + tail:
+                return f.read().decode("utf-8", "replace").strip()
+            first = f.read(head).decode("utf-8", "replace")
+            f.seek(size - tail)
+            last = f.read().decode("utf-8", "replace")
+    except OSError as e:
+        return f"(log unreadable: {e})"
+    return f"{first.strip()}\n\n... truncated ({size} bytes total) ...\n\n{last.strip()}"
+
+
+class BackgroundManager:
+    """The background tasks of one session."""
+
+    def __init__(self, runner, wait_at_end: bool = False, on_event=None, max_running: int = MAX_RUNNING):
+        self.runner = runner
+        # one-shot runs exit after the last answer, so they must wait for
+        # results; the REPL hands control back and delivers them next turn
+        self.wait_at_end = wait_at_end
+        self.on_event = on_event  # callback(str) for one-line status messages
+        self.max_running = max_running
+        self._tasks: dict[str, Task] = {}  # running, or finished but not yet delivered
+        self._counter = 0
+        self._changed = threading.Condition()
+        self._log_dir: Path | None = None
+
+    # -- starting and finishing ------------------------------------------------
+
+    def start(self, command: str, cwd: str, timeout: int = DEFAULT_TIMEOUT) -> Task:
+        """Spawn the command. Raises BackgroundError, SandboxError or OSError."""
+        with self._changed:
+            if len(self.running()) >= self.max_running:
+                raise BackgroundError(
+                    f"{self.max_running} background tasks are already running; wait for one to finish"
+                )
+            if self._log_dir is None:
+                self._log_dir = Path(tempfile.mkdtemp(prefix="corecoder-bg-"))
+            self._counter += 1
+            task_id = f"bg_{self._counter}"
+            log = self._log_dir / f"{task_id}.log"
+            with log.open("wb") as out:
+                proc, kill = self.runner.spawn(command, cwd=cwd, timeout=timeout, stdout=out)
+            task = self._tasks[task_id] = Task(task_id, command, timeout, log, proc, kill)
+        threading.Thread(target=self._watch, args=(task,), name=task_id, daemon=True).start()
+        return task
+
+    def _watch(self, task: Task) -> None:
+        try:
+            code = task.proc.wait(timeout=task.timeout)
+            status = "completed" if code == 0 else "failed"
+        except subprocess.TimeoutExpired:
+            status = "timed out"
+            task.kill()
+            task.proc.wait()
+        with self._changed:
+            task.seconds = time.monotonic() - task.started
+            if task.status == "running":  # a stop by the user keeps its own status
+                task.status = status
+            task.done = True
+            self._changed.notify_all()
+        if self._tasks.get(task.id) is task:
+            self._notify(f"{task.id} {task.status} after {task.seconds:.0f}s: {_short(task.command)}")
+
+    # -- state -------------------------------------------------------------------
+
+    def tasks(self) -> list[Task]:
+        with self._changed:
+            return list(self._tasks.values())
+
+    def running(self) -> list[Task]:
+        return [t for t in self.tasks() if not t.done]
+
+    def finished(self) -> list[Task]:
+        """Done, and the model has not been told yet."""
+        return [t for t in self.tasks() if t.done]
+
+    def wait_all(self) -> None:
+        """Block until nothing is running. Bounded by the task timeouts."""
+        with self._changed:
+            running = self.running()
+            if not running:
+                return
+            self._notify(f"waiting for {', '.join(t.id for t in running)}")
+            while self.running():
+                self._changed.wait(0.5)  # a bounded wait keeps Ctrl+C working on Windows
+
+    def collect(self) -> list[str]:
+        """Notices for every finished task, each handed out once."""
+        with self._changed:
+            done = self.finished()
+            for task in done:
+                del self._tasks[task.id]
+        return [self._notice(t) for t in done]
+
+    def _notice(self, task: Task) -> str:
+        code = task.proc.returncode
+        detail = f", exit code {code}" if task.status in ("completed", "failed") else ""
+        return (
+            f"{NOTICE_PREFIX}{task.id}: {task.status}{detail}, {task.seconds:.1f}s]\n"
+            "Automatic notice, not a message from the user.\n"
+            f"Command: {task.command}\n"
+            f"Full log: {task.log}\n"
+            f"Output:\n{read_log(task.log) or '(no output)'}"
+        )
+
+    # -- stopping ------------------------------------------------------------------
+
+    def stop(self, task_id: str) -> bool:
+        """The user stops one task; the model is told like for any other end."""
+        with self._changed:
+            task = self._tasks.get(task_id)
+            if task is None or task.done or task.status != "running":
+                return False
+            task.status = "stopped by the user"
+        task.kill()
+        return True
+
+    def cancel_all(self) -> None:
+        """Kill and forget everything, e.g. when the conversation is reset."""
+        with self._changed:
+            running = self.running()
+            self._tasks.clear()
+            self._changed.notify_all()
+        for task in running:
+            task.kill()
+
+    def close(self) -> None:
+        self.cancel_all()
+        if self._log_dir is not None:
+            shutil.rmtree(self._log_dir, ignore_errors=True)
+            self._log_dir = None
+
+    def _notify(self, text: str) -> None:
+        if self.on_event is not None:
+            self.on_event(text)
+
+
+def _short(command: str, limit: int = 60) -> str:
+    command = " ".join(command.split())
+    return command if len(command) <= limit else command[: limit - 3] + "..."

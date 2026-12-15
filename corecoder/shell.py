@@ -8,6 +8,7 @@ spawn in CoreCoder goes through here so Windows gets Git Bash instead.
 import os
 import re
 import shutil
+import signal
 import subprocess
 from functools import lru_cache
 
@@ -59,3 +60,27 @@ def run_shell(command: str, check: bool = False, **kwargs) -> subprocess.Complet
     if bash is not None:
         return subprocess.run([bash, "-c", _posixify_drive_paths(command)], shell=False, check=check, **kwargs)
     return subprocess.run(command, shell=True, check=check, **kwargs)
+
+
+def spawn_shell(command: str, **kwargs) -> subprocess.Popen:
+    """Like run_shell, but return the running process, in its own process
+    group so kill_tree can end the command together with its children."""
+    if os.name != "nt":
+        kwargs["start_new_session"] = True
+    bash = _git_bash()
+    if bash is not None:
+        return subprocess.Popen([bash, "-c", _posixify_drive_paths(command)], shell=False, **kwargs)
+    return subprocess.Popen(command, shell=True, **kwargs)
+
+
+def kill_tree(proc: subprocess.Popen) -> None:
+    """Kill a spawn_shell process and everything it started."""
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, check=False)
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass  # it ended in the meantime

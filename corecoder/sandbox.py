@@ -31,7 +31,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
 
-from .shell import run_shell
+from .shell import kill_tree, run_shell, spawn_shell
 
 # Every container this module starts carries these labels, so a later run
 # can find (and remove) containers whose owning process died without cleanup.
@@ -50,6 +50,10 @@ class SandboxError(RuntimeError):
 class Runner(Protocol):
     def run(self, command: str, cwd: str, timeout: int) -> subprocess.CompletedProcess: ...
 
+    # for background tasks: the running process, and a function that kills it
+    # together with its children. The caller enforces the timeout.
+    def spawn(self, command: str, cwd: str, timeout: int, stdout) -> tuple[subprocess.Popen, Callable[[], None]]: ...
+
 
 class HostRunner:
     """Default: run on the host, exactly as the original BashTool did."""
@@ -67,6 +71,10 @@ class HostRunner:
             timeout=timeout,
             cwd=cwd,
         )
+
+    def spawn(self, command: str, cwd: str, timeout: int, stdout) -> tuple[subprocess.Popen, Callable[[], None]]:
+        proc = spawn_shell(command, cwd=cwd, stdin=subprocess.DEVNULL, stdout=stdout, stderr=subprocess.STDOUT)
+        return proc, lambda: kill_tree(proc)
 
 
 def _is_within(path: str, root: str) -> bool:
@@ -250,6 +258,39 @@ class DockerRunner:
         if proc.returncode == 137 and self._clock() - began >= timeout:
             raise subprocess.TimeoutExpired(argv, timeout, output=proc.stdout, stderr=proc.stderr)
         return proc
+
+    def spawn_argv(self, command: str, container_cwd: str, timeout: int, pid_file: str) -> list[str]:
+        """Like exec_argv, but the command first records its pid. `timeout`
+        leads the command's process group, so that pid is the group to kill;
+        its own limit is only a backstop, later than the caller's."""
+        return [
+            self.docker, "exec", "-w", container_cwd, self.name,
+            "bash", "-c", 'echo $$ > "$0"; exec timeout -s KILL "$1" bash -lc "$2"',
+            pid_file, str(timeout + _CLIENT_GRACE), command,
+        ]
+
+    def spawn(self, command: str, cwd: str, timeout: int, stdout) -> tuple[subprocess.Popen, Callable[[], None]]:
+        if not self.started:
+            raise SandboxError("sandbox container is not running")
+        pid_file = f"/tmp/.corecoder-{uuid.uuid4().hex}.pid"
+        proc = subprocess.Popen(
+            self.spawn_argv(command, self.container_path(cwd), timeout, pid_file),
+            stdin=subprocess.DEVNULL, stdout=stdout, stderr=subprocess.STDOUT,
+            # its own session: Ctrl+C in the terminal must not reach the client
+            start_new_session=True,
+        )
+
+        def kill() -> None:
+            # killing the `docker exec` client alone would leave the command
+            # running in the container, so end it there first
+            if proc.poll() is None:
+                try:
+                    self._docker("exec", self.name, "bash", "-c", 'kill -KILL -- "-$(cat "$0")"', pid_file, timeout=20)
+                except SandboxError:
+                    pass
+                proc.kill()
+
+        return proc, kill
 
 
 def _pid_alive(pid: int) -> bool:

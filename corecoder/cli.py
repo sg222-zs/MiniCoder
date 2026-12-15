@@ -1,20 +1,25 @@
 """Interactive REPL - the user-facing terminal interface."""
 
 import argparse
+import atexit
+import contextlib
 import json
 import os
+import signal
 import sys
 from pathlib import Path
 
 from prompt_toolkit import prompt as pt_prompt
 from prompt_toolkit.history import FileHistory
 from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.patch_stdout import patch_stdout
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.panel import Panel
 
 from . import __version__
 from .agent import Agent
+from .background import BackgroundManager
 from .config import Config
 from .context import ContextManager, context_usage
 from .goal import CLEAR_WORDS, GoalController
@@ -24,7 +29,7 @@ from .mcp import load_mcp_tools
 from .memory import Memory
 from .permissions import DEFAULT_STORE, Permission
 from .repomap import RepoIndex
-from .sandbox import DockerRunner, SandboxError
+from .sandbox import DockerRunner, HostRunner, SandboxError
 from .session import (
     SavedSession,
     common_message_prefix,
@@ -40,6 +45,7 @@ from .session import (
 )
 from .skills import SkillLoader
 from .tools import ALL_TOOLS, BashTool
+from .tools.background_bash import BackgroundBashTool
 from .tools.load_skill import LoadSkillTool
 from .tools.search_code import SearchCodeTool
 
@@ -377,6 +383,9 @@ def main():
     if runner is not None:
         # a fresh BashTool, never a mutated ALL_TOOLS singleton
         tools = [BashTool(runner=runner) if t.name == "bash" else t for t in tools]
+    if config.background:
+        manager = _background_manager(runner or HostRunner(), one_shot=bool(args.prompt))
+        tools = [BackgroundBashTool(runner=manager.runner, manager=manager) if t.name == "bash" else t for t in tools]
     # one index serves both the search tool and the startup repo map
     index = RepoIndex(os.getcwd()) if (config.code_search or config.repo_map) else None
     if config.code_search:
@@ -423,8 +432,6 @@ def main():
 
 def _start_sandbox(config: Config) -> DockerRunner:
     """Start the per-session container, or exit: the sandbox fails closed."""
-    import signal
-
     runner = DockerRunner(os.getcwd(), image=config.sandbox_image, network=config.sandbox_network)
     err_console.print(f"Starting Docker sandbox ({config.sandbox_image}, network={config.sandbox_network})...", style="dim", markup=False)
     try:
@@ -438,6 +445,42 @@ def _start_sandbox(config: Config) -> DockerRunner:
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     err_console.print(f"Sandbox ready: container {runner.name}", style="dim", markup=False)
     return runner
+
+
+def _background_manager(runner, one_shot: bool) -> BackgroundManager:
+    manager = BackgroundManager(
+        runner, wait_at_end=one_shot,
+        on_event=lambda text: err_console.print(f"[background] {text}", style="dim", markup=False),
+    )
+    # no command may outlive the session: atexit covers normal exit and Ctrl+C,
+    # and SIGTERM becomes a normal exit
+    atexit.register(manager.close)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    return manager
+
+
+def _tasks_command(agent: Agent, arg: str) -> None:
+    """/tasks, /tasks stop <id>."""
+    manager = agent.background
+    if manager is None:
+        console.print("Background tasks are off. Start with CORECODER_BACKGROUND=1 to enable them.",
+                      style="yellow", markup=False)
+        return
+    words = arg.split()
+    if words[:1] == ["stop"] and len(words) == 2:
+        stopped = manager.stop(words[1])
+        console.print(f"Stopped {words[1]}" if stopped else f"No running task {words[1]}", style="yellow", markup=False)
+        return
+    if words:
+        console.print("Usage: /tasks [stop <id>]", style="yellow", markup=False)
+        return
+    tasks = manager.tasks()
+    if not tasks:
+        console.print("No background tasks.", markup=False)
+    for t in tasks:
+        note = "" if t.status == "running" else " (the agent is told with your next message)"
+        console.print(f"  {t.id} {t.status}{note}: {t.command}", markup=False, soft_wrap=True)
+        console.print(f"    {t.log}", style="dim", markup=False, soft_wrap=True)
 
 
 def _new_goal(condition: str, config: Config, llm_cls=LLM) -> GoalController:
@@ -625,13 +668,16 @@ def _repl(agent: Agent, config: Config, *, session_id: str | None = None):
 
     while True:
         try:
-            user_input = pt_prompt(
-                "You (plan) > " if agent.plan_mode else "You > ",
-                history=history,
-                multiline=True,
-                key_bindings=kb,
-                prompt_continuation="...  ",
-            ).strip()
+            # a background task may end and say so while the user is typing;
+            # patch_stdout prints that above the prompt instead of through it
+            with patch_stdout(raw=True) if agent.background is not None else contextlib.nullcontext():
+                user_input = pt_prompt(
+                    "You (plan) > " if agent.plan_mode else "You > ",
+                    history=history,
+                    multiline=True,
+                    key_bindings=kb,
+                    prompt_continuation="...  ",
+                ).strip()
         except (EOFError, KeyboardInterrupt):
             console.print("\nBye!")
             break
@@ -770,6 +816,9 @@ def _repl(agent: Agent, config: Config, *, session_id: str | None = None):
         if user_input == "/mcp" or user_input.startswith("/mcp "):
             _mcp(user_input[4:].strip())
             continue
+        if user_input == "/tasks" or user_input.startswith("/tasks "):
+            _tasks_command(agent, user_input[len("/tasks"):])
+            continue
         if user_input == "/skills":
             _skills_command(agent, config)
             continue
@@ -806,6 +855,9 @@ def _repl(agent: Agent, config: Config, *, session_id: str | None = None):
                 console.print(Markdown(response))
             if agent.goal is not None and agent.goal.checks > checks_before:
                 _report_goal(agent.goal)
+            if agent.background is not None and (running := agent.background.running()):
+                console.print(f"Still running: {', '.join(t.id for t in running)}. The agent gets the result "
+                              "with your next message; /tasks shows them.", style="dim", markup=False)
         except KeyboardInterrupt:
             console.print("\n[yellow]Interrupted.[/yellow]")
         except Exception as e:  # noqa: BLE001
@@ -863,6 +915,7 @@ def _show_help():
         "  /memory forget <name>  Delete one memory\n"
         "  /remember <note>       Save a memory explicitly\n"
         "  /skills        List skills the agent can load\n"
+        "  /tasks         List background commands; /tasks stop <id> kills one\n"
         "  /save          Save session to disk\n"
         "  /pin           Pin the saved session; /unpin removes the pin\n"
         "  /sessions      List saved sessions; filter with --here or --pinned\n"

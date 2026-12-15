@@ -88,6 +88,8 @@ class Config:
     skills: bool = False
     # G: in a batch of tool calls, only neighbouring read-only ones run in parallel
     safe_parallel: bool = False
+    # F: bash accepts run_in_background; results arrive as notices
+    background: bool = False
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -125,4 +127,5 @@ class Config:
             memory=_flag("CORECODER_MEMORY"),
             skills=_flag("CORECODER_SKILLS"),
             safe_parallel=_flag("CORECODER_SAFE_PARALLEL"),
+            background=_flag("CORECODER_BACKGROUND"),
         )

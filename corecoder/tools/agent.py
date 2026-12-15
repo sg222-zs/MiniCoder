@@ -82,6 +82,8 @@ class AgentTool(Tool):
         # import here to avoid circular dep
         from ..agent import Agent
         from ..permissions import Permission
+        from .background_bash import BackgroundBashTool
+        from .bash import BashTool
         from .todo import TodoWriteTool
 
         parent = self._parent_agent
@@ -91,6 +93,10 @@ class AgentTool(Tool):
                 continue  # no recursive agents
             if mode == "research" and original.name not in Permission.READ_ONLY:
                 continue
+            if isinstance(original, BackgroundBashTool):
+                # results are delivered to the parent's conversation, and a
+                # worker may be gone by then: workers run bash in the foreground
+                original = BashTool(runner=original.runner)
             tool = copy.copy(original)
             if isinstance(tool, TodoWriteTool):
                 tool._tasks = []

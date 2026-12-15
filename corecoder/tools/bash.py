@@ -84,9 +84,9 @@ class BashTool(Tool):
 
     def execute(self, command: str, timeout: int = 120) -> str:
         # safety check
-        warning = _check_dangerous(command)
-        if warning:
-            return f"⚠ Blocked: {warning}\nCommand: {command}\nIf intentional, modify the command to be more specific."
+        blocked = blocked_message(command)
+        if blocked:
+            return blocked
 
         # use this thread's own tracked working directory
         cwd = get_tracked_cwd() or os.getcwd()
@@ -126,6 +126,14 @@ def _check_dangerous(cmd: str) -> str | None:
         if re.search(pattern, cmd):
             return reason
     return None
+
+
+def blocked_message(command: str) -> str | None:
+    """The tool result for a command the blacklist refuses, else None."""
+    warning = _check_dangerous(command)
+    if warning is None:
+        return None
+    return f"⚠ Blocked: {warning}\nCommand: {command}\nIf intentional, modify the command to be more specific."
 
 
 def _split_words(statement: str) -> list[str]:

@@ -43,6 +43,8 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
+from .background import is_notice
+
 MEMORY_ROOT = Path.home() / ".corecoder" / "memory"
 INDEX = "MEMORY.md"
 LOCK = ".lock"
@@ -546,6 +548,8 @@ def dialogue_text(messages: list[dict], max_chars: int = 8000) -> str:
     for m in messages:
         role = m.get("role")
         content = m.get("content")
+        if is_notice(m):
+            continue  # output of a background command, not the user's words
         if role == "user" and content:
             parts.append(f"USER: {content}")
         elif role == "assistant":
