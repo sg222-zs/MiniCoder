@@ -2,7 +2,7 @@
 
 前两篇讲的是循环和工具，也就是 agent 的手脚。这一篇讲大脑接口：模型怎么接进来，流式输出怎么处理，provider 抽风了怎么扛，以及一个被很多教程跳过、但你上线后第一天就会关心的问题，这一轮到底花了多少钱。
 
-对应的文件是 `corecoder/llm.py`，457 行，是引擎里最大的单文件。它大，是因为它替你扛下了和真实 API 打交道时所有不优雅的部分。
+对应的文件是 `corecoder/llm.py`，492 行，是引擎里最大的单文件。它大，是因为它替你扛下了和真实 API 打交道时所有不优雅的部分。
 
 ## 一个赌注：大家都长得像 OpenAI
 
@@ -113,7 +113,7 @@ def _call_with_retry(self, params: dict, max_retries: int = 3):
 
 这段重试逻辑值得专门点出来，因为「这么小的项目应该没空管重试吧」是个很自然的误会，而事实正相反。重试不但在，还考虑得相当周到，连基类 `APIError` 可能没有 `status_code` 属性都用 `getattr` 防住了（不同版本的 SDK 异常层级不一样，硬取属性会炸）。
 
-CoreCoder 也提供显式配置的 fallback 链。设了 `CORECODER_FALLBACK_MODELS=gpt-5.4-mini,deepseek-chat` 之后，主模型在建连阶段的瞬时故障重试耗尽，才把同一个请求交给下一个模型。400 仍然是请求错误，不能拿 fallback 掩盖错误配置；已经开始返回内容的流只在原模型上重试，不会换模型重放。CLI 会在 stderr 标明实际启用的备用模型，嵌入方也可以用可选的 `on_fallback` 回调。预算闸也在同一层：设 `CORECODER_MAX_COST_USD` 后，每次请求前按已报告用量检查；配置预算的共享 LLM 会串行处理调用，避免子 agent 并发绕过。已经完成的响应可能越过上限，下一次调用则抛出 `BudgetExceededError`；如果用量没有价格，后续调用会停止，直到 `pricing.json` 补齐。这条链只增加故障韧性，不替你猜跨 provider 的模型替代策略。
+CoreCoder 也提供显式配置的 fallback 链。设了 `CORECODER_FALLBACK_MODELS=gpt-5.4-mini,deepseek-chat` 之后，主模型在建连阶段的瞬时故障重试耗尽，才把同一个请求交给下一个模型。400 仍然是请求错误，不能拿 fallback 掩盖错误配置；已经开始返回内容的流只在原模型上重试，不会换模型重放。CLI 会在 stderr 标明实际启用的备用模型，嵌入方也可以用可选的 `on_fallback` 回调。预算闸也在同一层：设 `CORECODER_MAX_COST_USD` 后，每次请求前，用已报告用量加上这次请求的最坏费用（估算的输入 + 输出上限）做检查；配置预算的共享 LLM 会串行处理调用，避免子 agent 并发绕过。会超预算的请求不发送，直接抛出 `BudgetExceededError`；如果用量没有价格，后续调用会停止，直到 `pricing.json` 补齐。这条链只增加故障韧性，不替你猜跨 provider 的模型替代策略。
 
 还有个容易被忽略的协调细节。`stream_options` 是 OpenAI 的扩展，有些 provider 不认，会回一个 400。CoreCoder 的处理是：
 

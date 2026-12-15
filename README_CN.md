@@ -9,7 +9,7 @@
 [![Tests](https://github.com/sg222-zs/code-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/sg222-zs/code-agent/actions)
 [![Python](https://img.shields.io/badge/python-3.10+-blue)](https://python.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![engine](https://img.shields.io/badge/engine-2096_LoC-blue)](article/)
+[![engine](https://img.shields.io/badge/engine-2123_LoC-blue)](article/)
 
 </div>
 
@@ -34,7 +34,8 @@
 | D | **目标闭环**：模型想停下时，由独立的判断器根据对话里的实际结果，检查用户给出的完成条件 | `--goal "<条件>"`、`/goal` | ✅ 已完成 |
 | B | **跨会话记忆**：一条记忆一个文件，每轮按相关性召回，提取时过滤密钥 | `CORECODER_MEMORY=1` | ✅ 已完成 |
 | E | **Skills 按需加载**：system prompt 里只放每个技能的名称和描述，用到时由只读工具 `load_skill` 读取 `~/.corecoder/skills/` 或 `<项目>/.corecoder/skills/` 下完整的 `SKILL.md` | `CORECODER_SKILLS=1` | ✅ 已完成 |
-| F–H | 后台任务、读写分离并发、请求前费用预估 | 各自的开关 | 选做 |
+| H | **请求前费用预估**：每次请求前，按实际模型的价格估算最坏费用（输入估计 + 输出上限），加上已花费用超过预算就不发送 | `CORECODER_MAX_COST_USD` | ✅ 已完成 |
+| F、G | 后台任务、读写分离并发 | 各自的开关 | 选做 |
 
 功能全部完成后进入评测阶段：在自建任务集和固定抽样的 SWE-bench 题目上，对比不同开关组合的效果。每项改造的设计、取舍和实现记录都在 [docs/改造方案.md](docs/改造方案.md)。
 
@@ -82,7 +83,7 @@ MIT 协议。原版 CoreCoder 版权归 Yufeng He 所有（© 2026）；本仓�
 
 | | CoreCoder | Claude Code | aider | nanoGPT |
 |---|---|---|---|---|
-| 代码量 | 引擎约 2096 行 / 整包 6407 行 | 几十万行（闭源） | 数万行 Python | 约 600 行（两个文件） |
+| 代码量 | 引擎约 2123 行 / 整包 6442 行 | 几十万行（闭源） | 数万行 Python | 约 600 行（两个文件） |
 | 读完要多久 | 一个下午 | 读不了（闭源） | 得啃几天 | 一个下午 |
 | 能不能下断点改了再跑 | 能，每一行 | 不能 | 能，但量大 | 能 |
 | 定位 | 读懂并 fork 出你自己的 agent | 生产级编程助手 | 终端结对编程 | 教学用最小 GPT |
@@ -93,7 +94,7 @@ nanoGPT 那一列是拿来对照的：它最小、可读，但教的是训一个
 
 我一直觉得 coding agent 被讲得太玄了。把 Claude Code、Cursor 这类工具扒到底，核心是一个 while 循环套着一个大模型，外加七八个让它能真正动手的工具。难的从来不是这个循环，而是循环跑进真实世界以后要兜的那些底。CoreCoder 就是把这个核心老老实实写出来的最小版本。
 
-引擎部分（循环、模型接口、上下文、工具、会话）去掉空行和注释是 2096 行。连最外层的 CLI、配置、打包一起算，整个包 33 个文件、物理 6407 行、净 5379 行，每个文件都短到能一口气读完。自 1161 行快照之后的增长都花在了看得见的功能上：plan mode、hooks、checkpoints，下文各有交代。
+引擎部分（循环、模型接口、上下文、工具、会话）去掉空行和注释是 2123 行。连最外层的 CLI、配置、打包一起算，整个包 33 个文件、物理 6442 行、净 5406 行，每个文件都短到能一口气读完。自 1161 行快照之后的增长都花在了看得见的功能上：plan mode、hooks、checkpoints，下文各有交代。
 
 它真能跑：读写文件、执行 shell、派子 agent、分三层压上下文，还能随时把这趟烧掉的 token 和美元数报给你。任何要动你磁盘、要跑命令的调用，都会先停下来等你点头。离线测试在 Linux、macOS 和 Windows 上都会跑，真实 API 冒烟则按需开启。但能跑不是为了劝你拿去日用，而是为了让这份「注释」不撒谎：一个解释 agent 怎么运作的范例，自己得真能运作。
 
@@ -133,7 +134,7 @@ pip install -e .
 
 需要扛 provider 侧故障时，可以配置有序 fallback 链，例如 `CORECODER_FALLBACK_MODELS=gpt-5.4-mini,deepseek-chat`。第一个之后的模型必须也属于当前配置的 provider；LiteLLM 则沿用它自己的跨 provider 模型串。只有建连阶段的瞬时故障重试耗尽后才切换，400 不会被换模型掩盖，已经开始返回内容的流也不会换模型重放。CLI 会在 stderr 标出实际启用的备用模型，每次响应的 token 成本也按真正提供服务的模型计算。
 
-要给本地估算费用设上限，可以设 `CORECODER_MAX_COST_USD=0.25`。启用预算后，CoreCoder 会在每次请求前检查已报告的用量，并串行化共享同一个 LLM 的调用，避免子 agent 并发绕过检查。已经在途的响应可能越过上限，但下一次调用会抛出 `BudgetExceededError`。如果已有用量找不到价格，后续调用也会停下，直到在 `~/.corecoder/pricing.json` 里补齐价格。这是本地估算，不是 provider 账单或请求前的费用预留；设为 0 会挡住第一次调用。
+要给本地估算费用设上限，可以设 `CORECODER_MAX_COST_USD=0.25`。启用预算后，CoreCoder 会在每次请求前，把这次请求的最坏费用（估算的输入 token 加上 `CORECODER_MAX_TOKENS` 输出上限）和已报告的用量相加，超过上限就不发送，并抛出 `BudgetExceededError`。共享同一个 LLM 的调用会串行化，避免子 agent 并发绕过检查。如果已有用量找不到价格，后续调用也会停下，直到在 `~/.corecoder/pricing.json` 里补齐价格。这是本地估算，不是 provider 账单；设为 0 会挡住第一次调用。
 
 Kimi、Qwen 这些同样是改这两个变量；连 OpenAI 兼容接口都不给的 provider，装上可选的 LiteLLM 后端（`pip install "corecoder[litellm]"`）能路由一百多家。第三篇文章把这块讲得更细。思考模型也是一等公民：deepseek-reasoner、kimi-k3 这类模型的思考过程会实时流出来，CoreCoder 把它用暗色显示出来。普通回答不把思考过程放进对话历史；Kimi 和 DeepSeek 的工具调用轮则按 thinking 协议要求，把 `reasoning_content` 带进下一次请求。key 可以直接 `export`，也可以在项目根目录扔个 `.env`，启动时自动加载。然后：
 
@@ -253,7 +254,7 @@ worker 名不能重复，依赖必须指向已有名字，循环依赖会在任�
 
 读懂之后，最自然的下一步就是 fork。起手不用伤筋动骨：
 
-- **换个你常用的模型。** 就是上面那两个环境变量，`llm.py`（457 行）是所有 provider 适配的入口。
+- **换个你常用的模型。** 就是上面那两个环境变量，`llm.py`（492 行）是所有 provider 适配的入口。
 - **加一件你自己的工具。** 照 `tools/base.py`（32 行）的工具基类写个新文件，跑测试、抓网页、调 LSP 都行，第二篇文章末尾手把手带你写第一个。
 - **改系统提示词。** `prompt.py` 才 66 行，改一句就能看到 agent 的脾气变了，是门槛最低的「改一处就有反馈」。
 - **直接当库 import。** 顶层导出了 `Agent`、`LLM`、`Config`，能嵌进你自己的程序：
@@ -268,7 +269,7 @@ print(Agent(llm=llm).chat("找出项目里所有 TODO 注释并列出来"))
 往深里做，方向也都摆在明处。下面这些 CoreCoder 都没做，是设计取舍，不是没做完；换个角度，每一条都是你能接着往下做、把它推向更强的入口：
 
 - **bash 的危险命令拦截只是正则黑名单。** 防手滑，不是安全沙箱。要面对不可信输入，就得上 seccomp 或容器隔离。这条最硬，要一路走到系统调用和隔离那一层。
-- **预算检查仍留在 provider 层。** `CORECODER_MAX_COST_USD` 按已报告用量阻止后续调用。真实 provider 账单和请求前的费用预留不在这份本地估算内，agent 主循环仍不碰价格策略。
+- **预算检查仍留在 provider 层。** `CORECODER_MAX_COST_USD` 会拦下“已报告用量 + 这次最坏费用”超过上限的请求。真实 provider 账单不在这份本地估算内，agent 主循环仍不碰价格策略。
 - **子 agent 团队会在返回前汇合。** 命名 worker 已经能带着隔离上下文并发执行，也有只读 research 预设；异步后台任务、流式进度和更多工具预设仍是扩展点，不为了多 agent 就默认再加一层编排框架。
 - **不做 RAG 或资源订阅。** MCP 文本资料和提示模板只按需获取，不建检索索引，也不跑后台同步。给大仓加检索式代码定位仍然是留给你扩展的方向。
 

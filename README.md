@@ -9,7 +9,7 @@
 [![Tests](https://github.com/sg222-zs/code-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/sg222-zs/code-agent/actions)
 [![Python](https://img.shields.io/badge/python-3.10+-blue)](https://python.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![engine](https://img.shields.io/badge/engine-2096_LoC-blue)](article/00-index_EN.md)
+[![engine](https://img.shields.io/badge/engine-2123_LoC-blue)](article/00-index_EN.md)
 
 </div>
 
@@ -34,7 +34,8 @@ The package and command keep the name `corecoder`, so upstream changes can still
 | D | **Goal loop**: when the model wants to stop, a separate judge checks a user-given completion condition against the evidence in the conversation | `--goal "<condition>"`, `/goal` | ✅ done |
 | B | **Cross-session memory**: one file per memory, relevance-based recall each turn, extraction with secret filtering | `CORECODER_MEMORY=1` | ✅ done |
 | E | **Skills on demand**: only each skill's name and description go into the system prompt; the read-only `load_skill` tool returns the full `SKILL.md` from `~/.corecoder/skills/` or `<project>/.corecoder/skills/` | `CORECODER_SKILLS=1` | ✅ done |
-| F–H | Background tasks, read/write-aware parallelism, pre-request cost estimates | various | optional |
+| H | **Pre-request cost check**: before each call, the worst case (estimated input plus the output cap, at the serving model's price) is added to what was already spent; over budget means the request is not sent | `CORECODER_MAX_COST_USD` | ✅ done |
+| F, G | Background tasks, read/write-aware parallelism | various | optional |
 
 After the features, an evaluation phase compares switch combinations on a self-built task set and a fixed SWE-bench sample. The design, trade-offs and implementation notes for each item are in [docs/改造方案.md](docs/改造方案.md).
 
@@ -82,7 +83,7 @@ MIT. The original CoreCoder is © 2026 Yufeng He; the changes in this repository
 
 | | CoreCoder | Claude Code | aider | nanoGPT |
 |---|---|---|---|---|
-| Lines of code | ~2,096 engine / 6,407 total | hundreds of thousands (closed) | tens of thousands of Python | ~600 (two files) |
+| Lines of code | ~2,123 engine / 6,442 total | hundreds of thousands (closed) | tens of thousands of Python | ~600 (two files) |
 | Time to read it all | one afternoon | can't (closed) | a few days of slogging | one afternoon |
 | Breakpoint, change, rerun? | yes, every line | no | yes, but there's a lot | yes |
 | What it's for | understand one, then fork your own | production coding assistant | terminal pair-programming | minimal GPT for teaching |
@@ -93,7 +94,7 @@ The nanoGPT column is there as a reference point: minimal, readable, but it teac
 
 I've always felt coding agents get talked about as if they were arcane. Strip a tool like Claude Code or Cursor all the way down and the core is a `while` loop wrapped around a large model, plus seven or eight tools that let it actually do things. The hard part was never the loop; it's everything the loop has to cope with once it meets the real world. CoreCoder is the minimal version that writes that core out honestly.
 
-The engine (loop, model interface, context, tools, sessions) is 2,096 lines once you drop blank lines and comments. Counting the outer CLI, config and packaging too, the whole package is 33 files: 6,407 physical lines, 5,379 net, every one short enough to read in a single sitting. The growth since the original 1,161-line snapshot went into visible features: plan mode, hooks and checkpoints, each documented below.
+The engine (loop, model interface, context, tools, sessions) is 2,123 lines once you drop blank lines and comments. Counting the outer CLI, config and packaging too, the whole package is 33 files: 6,442 physical lines, 5,406 net, every one short enough to read in a single sitting. The growth since the original 1,161-line snapshot went into visible features: plan mode, hooks and checkpoints, each documented below.
 
 And it really runs: reads and writes files, executes shell, spawns sub-agents, compacts context in three tiers, and tells you the tokens and dollars a run burned whenever you ask. Anything that would mutate your disk or run a command stops for your consent first. The offline suite runs on Linux, macOS and Windows, with a separate opt-in live smoke test. But the point of it running isn't to become your daily driver. It runs so the walkthrough can't lie: a reference that shows how an agent works has to actually work.
 
@@ -133,7 +134,7 @@ On a 400 that names `temperature`, CoreCoder retries without it so the provider 
 
 For a provider-side outage, set an ordered fallback chain such as `CORECODER_FALLBACK_MODELS=gpt-5.4-mini,deepseek-chat`. Models after the first must use the same configured provider; LiteLLM accepts its usual cross-provider model strings. CoreCoder switches only after create-time transient retries are exhausted. It never hides a 400 by switching models, and never replays a stream that already started through another model. The CLI names the selected fallback on stderr. Token cost is charged against the model that actually served each response.
 
-To stop new model calls at a local estimated-spend ceiling, set `CORECODER_MAX_COST_USD=0.25`. CoreCoder checks reported usage before every request and serializes calls sharing one LLM while the budget is enabled. A response already in flight may cross the ceiling, but the next call raises `BudgetExceededError`. If recorded usage has no price, later calls stop until `~/.corecoder/pricing.json` supplies it. This is a local estimate, not a provider invoice or a pre-request cost reservation; zero blocks the first call.
+To stop new model calls at a local estimated-spend ceiling, set `CORECODER_MAX_COST_USD=0.25`. Before every request CoreCoder adds that request's worst case (estimated input tokens plus the `CORECODER_MAX_TOKENS` output cap) to the usage reported so far; if the sum would pass the ceiling, the request is not sent and `BudgetExceededError` is raised. Calls sharing one LLM are serialized while the budget is enabled. If recorded usage has no price, later calls stop until `~/.corecoder/pricing.json` supplies it. This is a local estimate, not a provider invoice; zero blocks the first call.
 
 Kimi, Qwen and the like are the same two variables; for providers that don't even offer an OpenAI-compatible endpoint, the optional LiteLLM backend (`pip install "corecoder[litellm]"`) routes to a hundred-plus of them. The third essay goes into this in detail. Thinking models are first-class too: deepseek-reasoner, kimi-k3 and friends stream their chain-of-thought, and CoreCoder shows it dimmed as it works. Plain answers keep reasoning out of the conversation history, while Kimi and DeepSeek tool-call turns carry `reasoning_content` into the next request as their thinking protocols require. The key can be `export`ed directly or dropped into a `.env` at the project root, which is loaded on startup. Then:
 
@@ -268,7 +269,7 @@ print(Agent(llm=llm).chat("find every TODO comment in this project and list them
 Going deeper, the directions are out in the open too. None of the following is in CoreCoder, by design, not because it's unfinished. Flip it around and each one is an entry point you can carry into a real tool of your own:
 
 - **The dangerous-command blocking in bash is just a regex blacklist.** It guards against slips, not a security sandbox. Facing untrusted input means reaching for seccomp or container isolation. This is the hardest of the four; it goes all the way down to the syscall and isolation layer.
-- **Budget checks stay in the provider layer.** `CORECODER_MAX_COST_USD` stops later calls using reported usage. Exact provider invoices and pre-request cost reservations remain outside this local estimate; the agent loop still carries no pricing policy.
+- **Budget checks stay in the provider layer.** `CORECODER_MAX_COST_USD` refuses a call whose worst case, on top of the reported usage, would pass the ceiling. Exact provider invoices remain outside this local estimate; the agent loop still carries no pricing policy.
 - **Agent teams join before returning.** Named workers already run concurrently with isolated contexts and optional read-only research presets; asynchronous background jobs, streaming progress and additional tool presets remain open extension points rather than another orchestration layer to add by default.
 - **No RAG or resource subscriptions.** MCP text references and prompt templates are fetched on demand; CoreCoder does not build a retrieval index or run a background synchronization loop. Retrieval-based code location for big repos is still open.
 

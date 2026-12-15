@@ -9,7 +9,8 @@ from unittest import mock
 import pytest
 
 from corecoder.config import Config
-from corecoder.llm import LLM, LiteLLM
+from corecoder.context import estimate_tokens
+from corecoder.llm import LLM, BudgetExceededError, LiteLLM, estimate_request
 
 
 def _stream(content="ok", prompt=1000, completion=500):
@@ -143,3 +144,96 @@ def test_configured_budget_serializes_shared_llm_calls():
     assert not errors
     assert create.call_count == 2
     assert state["peak"] == 1
+
+
+# --- pre-request estimate (改造 H) -------------------------------------------------
+# gpt-4o-mini: $0.15 per million input tokens, $0.60 per million output tokens
+
+HI = [{"role": "user", "content": "hi"}]
+
+
+def _capped(budget, max_tokens=1000, model="gpt-4o-mini", **kwargs):
+    llm = LLM(model=model, api_key="sk-test", max_cost_usd=budget, max_tokens=max_tokens, **kwargs)
+    llm.client = mock.Mock()
+    llm.client.chat.completions.create.side_effect = lambda **_: _stream()
+    return llm
+
+
+def test_request_estimate_counts_messages_tool_schemas_and_the_output_cap():
+    tools = [{"type": "function", "function": {"name": "bash", "description": "run a command " * 50}}]
+    bare, _ = estimate_request({"messages": HI})
+    with_tools, cap = estimate_request({"messages": HI, "tools": tools, "max_tokens": 1000})
+    assert bare == estimate_tokens(HI)
+    assert with_tools > bare + 100
+    assert cap == 1000
+    # the name _adapt_rejected_param switches to for newer OpenAI models
+    assert estimate_request({"messages": HI, "max_completion_tokens": 7})[1] == 7
+    assert estimate_request({"messages": HI})[1] == 0
+
+
+def test_request_that_could_exceed_the_budget_is_never_sent():
+    llm = _capped(0.0005)  # 1000 output tokens alone could cost $0.0006
+    with pytest.raises(BudgetExceededError, match="Request not sent") as blocked:
+        llm.chat(messages=HI)
+    llm.client.chat.completions.create.assert_not_called()
+    assert "at most 1000 output tokens" in str(blocked.value)
+    assert llm.estimated_cost == 0
+
+
+def test_spent_plus_upcoming_is_what_counts():
+    llm = _capped(0.001)  # each call: worst case ~$0.0006, actually $0.00045
+    assert llm.chat(messages=HI).content == "ok"
+    with pytest.raises(BudgetExceededError, match=r"\$0\.000450 already spent"):
+        llm.chat(messages=HI)
+    assert llm.client.chat.completions.create.call_count == 1
+    assert llm.estimated_cost < llm.max_cost_usd  # stopped before, not after
+
+
+def test_long_input_alone_can_exceed_the_budget():
+    llm = _capped(0.001, max_tokens=1)
+    assert llm.chat(messages=HI).content == "ok"
+    with pytest.raises(BudgetExceededError, match="Request not sent"):
+        llm.chat(messages=[{"role": "user", "content": "word " * 20_000}])
+
+
+def test_fallback_model_is_checked_at_its_own_price(monkeypatch):
+    from openai import APITimeoutError
+
+    monkeypatch.setattr("corecoder.llm.time.sleep", lambda _: None)
+    llm = _capped(0.001, fallback_models=["gpt-5.5"])  # $30 per million output tokens
+    served = []
+
+    def create(**params):
+        served.append(params["model"])
+        raise APITimeoutError(request=types.SimpleNamespace(headers={}))
+
+    llm.client.chat.completions.create.side_effect = create
+    with pytest.raises(BudgetExceededError, match="on gpt-5.5"):
+        llm.chat(messages=HI)
+    assert set(served) == {"gpt-4o-mini"}
+
+
+def test_unpriced_model_has_no_estimate_and_keeps_the_old_rule():
+    llm = _capped(0.000001, model="custom-unpriced-model")
+    assert llm.chat(messages=HI).content == "ok"
+    with pytest.raises(BudgetExceededError, match="pricing is missing"):
+        llm.chat(messages=HI)
+
+
+def test_without_a_budget_nothing_is_estimated(monkeypatch):
+    monkeypatch.setattr("corecoder.llm.estimate_request", mock.Mock(side_effect=AssertionError))
+    llm = _capped(None)
+    assert llm.chat(messages=HI).content == "ok"
+
+
+def test_litellm_backend_estimates_too():
+    fake = types.ModuleType("litellm")
+    fake.completion = mock.MagicMock()
+    sys.modules["litellm"] = fake
+    try:
+        llm = LiteLLM(model="gpt-4o-mini", max_cost_usd=0.0005, max_tokens=1000)
+        with pytest.raises(BudgetExceededError, match="Request not sent"):
+            llm.chat(messages=HI)
+        fake.completion.assert_not_called()
+    finally:
+        sys.modules.pop("litellm", None)

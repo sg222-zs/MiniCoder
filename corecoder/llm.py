@@ -17,6 +17,8 @@ from pathlib import Path
 
 from openai import APIConnectionError, APIError, APITimeoutError, BadRequestError, OpenAI, RateLimitError
 
+from .context import _approx_tokens, estimate_tokens
+
 
 class BudgetExceededError(RuntimeError):
     """No further provider call is allowed by the estimated-cost budget."""
@@ -109,6 +111,21 @@ def _load_pricing() -> dict:
     return pricing
 
 
+def estimate_request(params: dict) -> tuple[int, int]:
+    """(input tokens, most output tokens) one request can bill, before sending.
+
+    The input is the compactor's estimate plus the tool schemas, which are
+    billed as input on every call. The output is the configured cap: the real
+    length is unknown, and a budget has to assume the worst. Without a cap
+    only the input is counted.
+    """
+    input_tokens = estimate_tokens(params.get("messages") or [])
+    if params.get("tools"):
+        input_tokens += _approx_tokens(json.dumps(params["tools"], ensure_ascii=False))
+    cap = params.get("max_tokens") or params.get("max_completion_tokens") or 0
+    return input_tokens, cap
+
+
 def _adapt_rejected_param(params: dict, exc: BadRequestError) -> bool:
     """Translate or drop one parameter a provider rejected with a 400.
 
@@ -175,7 +192,9 @@ class LLM:
             cost += prompt_tokens * input_rate / 1_000_000 + completion_tokens * output_rate / 1_000_000
         return cost
 
-    def _check_budget(self):
+    def _check_budget(self, params: dict | None = None):
+        """Refuse when the money is gone or, given the request about to be
+        sent, when its worst case would go past the budget."""
         budget = getattr(self, "max_cost_usd", None)
         if budget is None:
             return
@@ -190,6 +209,18 @@ class LLM:
         if cost >= budget:
             raise BudgetExceededError(
                 f"Estimated cost ${cost:.6f} has reached the budget ${budget:.6f}; no further model calls are allowed."
+            )
+        rates = _load_pricing().get(params["model"]) if params else None
+        if rates is None:
+            return  # no price, no estimate; the recorded usage is caught above next time
+        input_tokens, output_tokens = estimate_request(params)
+        upcoming = (input_tokens * rates[0] + output_tokens * rates[1]) / 1_000_000
+        if cost + upcoming > budget:
+            raise BudgetExceededError(
+                f"Request not sent: it could cost up to ${upcoming:.6f} (~{input_tokens} input tokens, "
+                f"at most {output_tokens} output tokens on {params['model']}), and with ${cost:.6f} already "
+                f"spent that would exceed the budget ${budget:.6f}. Raise CORECODER_MAX_COST_USD "
+                "or lower CORECODER_MAX_TOKENS."
             )
 
     @staticmethod
@@ -375,7 +406,9 @@ class LLM:
         """Retry on transient errors with exponential backoff."""
         for attempt in range(max_retries):
             try:
-                self._check_budget()
+                # here rather than in chat(): params names the model that will
+                # actually serve the call, including a fallback with its own price
+                self._check_budget(params)
                 return self.client.chat.completions.create(**params)
             except (RateLimitError, APITimeoutError, APIConnectionError):
                 if attempt == max_retries - 1:
@@ -448,7 +481,9 @@ class LiteLLM(LLM):
 
         for attempt in range(max_retries):
             try:
-                self._check_budget()
+                # here rather than in chat(): params names the model that will
+                # actually serve the call, including a fallback with its own price
+                self._check_budget(params)
                 return litellm.completion(**params)
             except Exception as e:
                 if self._is_transient_error(e) and attempt < max_retries - 1:

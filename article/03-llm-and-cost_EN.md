@@ -2,7 +2,7 @@
 
 The last two pieces covered the loop and the tools, the agent's hands and feet. This piece covers the brain's interface: how the model gets plugged in, how streaming output is handled, how to survive a provider acting up, and a question many tutorials skip but that you'll care about on day one after going live, namely how much this round actually cost.
 
-The file is `corecoder/llm.py`, 457 lines, the largest single file in the engine. It's large because it carries, on your behalf, all the inelegant parts of dealing with a real API.
+The file is `corecoder/llm.py`, 492 lines, the largest single file in the engine. It's large because it carries, on your behalf, all the inelegant parts of dealing with a real API.
 
 ## A bet: everyone looks like OpenAI
 
@@ -113,7 +113,7 @@ The logic is classic exponential backoff: failures that are obviously transient,
 
 This retry logic is worth calling out specifically, because "a project this small surely has no room to bother with retries" is a natural misconception, and the truth is the opposite. Retry is not only present, it's thought through quite carefully, even defending with `getattr` against the base `APIError` possibly lacking a `status_code` attribute (different SDK versions have different exception hierarchies, and grabbing the attribute by force would blow up).
 
-CoreCoder also has an explicitly configured fallback chain. Set `CORECODER_FALLBACK_MODELS=gpt-5.4-mini,deepseek-chat` and, after the primary model exhausts its create-time transient retries, the next model gets the same request. A 400 is still a request error, not a reason to hide a bad configuration. A stream that has already started is retried only on the same model, never replayed through another one. The CLI reports the selected fallback on stderr, and embedders can use the optional `on_fallback` callback. The budget gate lives in the same layer. Set `CORECODER_MAX_COST_USD` and every request checks reported usage first; a budgeted shared LLM serializes calls so sub-agents cannot race past the check. A completed response may cross the ceiling, but the next call raises `BudgetExceededError`. Usage without a price blocks later calls until `pricing.json` supplies one. The chain adds resilience without guessing provider-specific substitution policy on its own.
+CoreCoder also has an explicitly configured fallback chain. Set `CORECODER_FALLBACK_MODELS=gpt-5.4-mini,deepseek-chat` and, after the primary model exhausts its create-time transient retries, the next model gets the same request. A 400 is still a request error, not a reason to hide a bad configuration. A stream that has already started is retried only on the same model, never replayed through another one. The CLI reports the selected fallback on stderr, and embedders can use the optional `on_fallback` callback. The budget gate lives in the same layer. Set `CORECODER_MAX_COST_USD` and every request is checked first, as reported usage plus that request's worst case (estimated input and the output cap); a budgeted shared LLM serializes calls so sub-agents cannot race past the check. A request that could cross the ceiling is not sent and raises `BudgetExceededError`. Usage without a price blocks later calls until `pricing.json` supplies one. The chain adds resilience without guessing provider-specific substitution policy on its own.
 
 There's also an easily overlooked coordination detail. `stream_options` is an OpenAI extension that some providers don't recognize and answer with a 400. CoreCoder handles it like this:
 
