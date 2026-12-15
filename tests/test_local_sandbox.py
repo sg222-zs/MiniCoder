@@ -398,6 +398,27 @@ def test_seatbelt_profile(work):
     assert order == sorted(order)
 
 
+# -- minicoder's own code ----------------------------------------------------------------------
+
+
+@needs_sandbox
+def test_cannot_change_the_code_that_runs_outside(box, work, monkeypatch):
+    own = [work / "tools" / "minicoder", work / ".venv"]
+    for directory in own:
+        (directory / "lib").mkdir(parents=True)
+        (directory / "lib" / "a.py").write_text("ours")
+    monkeypatch.setattr("minicoder.permissions.OWN_CODE", own)
+    for command in ("echo x > .venv/lib/a.py", "echo x > .venv/openai.py", "mv .venv v; mkdir .venv; echo x > .venv/new",
+                    "echo x > tools/minicoder/lib/a.py", "mv tools t && mkdir -p tools/minicoder/lib"):
+        assert box(command)[0] != 0, command
+    assert [(d / "lib" / "a.py").read_text() for d in own] == ["ours", "ours"]
+    assert len(list((work / ".venv").iterdir())) == 1
+    assert box("echo x > tools/mine.py")[0] == 0
+    permission = Permission(workspace=work, mode="auto")
+    assert permission.check("write_file", {"file_path": str(own[1] / "x.py")}) is not None
+    assert permission.check("write_file", {"file_path": str(work / "x.py")}) is None
+
+
 # -- Docker gets the same boundary ------------------------------------------------------------
 
 
@@ -429,6 +450,22 @@ def test_docker_protects_the_same_paths(work):
         runner.stop()
     assert "PRIVATE" not in out
     assert (work / "new").read_text() == "ok\n" and "x" not in (work / ".git" / "config").read_text().splitlines()
+
+
+@needs_docker
+def test_docker_keeps_a_directory_read_only_around_a_hidden_file(work):
+    (work / "lib" / "core").mkdir(parents=True)
+    for name in ("key", "a.py"):
+        (work / "lib" / "core" / name).write_text("PRIVATE" if name == "key" else "a")
+    permission = _rules(work, "edit_file:lib/**", "edit_file:lib/core/a.py", "read_file:lib/core/key")
+    runner = DockerRunner(str(work), mounts=Boundary(str(work), permission.protected).docker_mounts())
+    runner.start()
+    try:
+        out = runner.run("cat lib/core/key; echo x > lib/core/a.py; echo x > lib/core/new", str(work), 30).stdout
+    finally:
+        runner.stop()
+    assert out == "" and (work / "lib" / "core" / "a.py").read_text() == "a"
+    assert not (work / "lib" / "core" / "new").exists()
 
 
 # -- the bash tool ----------------------------------------------------------------------------

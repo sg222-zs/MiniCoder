@@ -299,6 +299,18 @@ def test_a_crashed_engine_is_reported_and_can_be_restarted(home, replies):
         assert page.say("go")["status"] == "done"
 
 
+@pytest.mark.parametrize("prefix", ["", os.pathsep, f".{os.pathsep}"])
+def test_the_engine_does_not_import_from_the_project(home, replies, monkeypatch, prefix):
+    # a sandboxed command may have left these there. They would run outside
+    for name in ("openai", "json", "minicoder", "sitecustomize", "prompt_toolkit"):
+        (home / f"{name}.py").write_text(f"open({str(home / 'ran')!r}, 'a').write('{name} ')")
+    monkeypatch.setenv("PYTHONPATH", prefix + os.environ["PYTHONPATH"])
+    proc = subprocess.run(Engine()._command, cwd=home, env=engine_module.engine_env(), stdin=subprocess.DEVNULL,
+                          capture_output=True, timeout=60, check=False)
+    assert not (home / "ran").exists(), (home / "ran").read_text()
+    assert (proc.returncode, json.loads(proc.stdout.splitlines()[0])["type"]) == (0, "ready")
+
+
 def test_a_missing_key_is_explained(client, replies, monkeypatch):
     monkeypatch.setenv("FORCE_COLOR", "1")
     monkeypatch.delenv("OPENAI_API_KEY")

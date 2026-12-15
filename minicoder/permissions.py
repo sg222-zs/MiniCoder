@@ -50,6 +50,7 @@ the loop survives and the model can route around it.
 import json
 import os
 import re
+import sys
 import threading
 from dataclasses import dataclass
 from functools import lru_cache
@@ -67,6 +68,9 @@ MODES = ("review", "auto", "full")
 # in auto mode these still ask: git runs what .git says, and .env says where
 # minicoder sends the API key when it starts. The sandbox protects them too
 CONTROL_FILES = (".git", ".env")
+# the same goes for our own code, if the working directory contains it: what is
+# written there runs outside the sandbox the next time minicoder starts
+OWN_CODE = (Path(__file__).resolve().parent, Path(sys.prefix).resolve())
 MAX_WALK = 200_000  # files looked at to find those a deny rule protects
 _OTHER_TOOLS = frozenset({"search_code", "load_skill", "todo_write", "web_search", "web_fetch", "bash", "agent"})
 
@@ -161,7 +165,9 @@ class Permission:
         path = _path_of(tool_name, arguments)
         if path is None:
             return True
-        return any(part.lower() in CONTROL_FILES for part in _resolve(path).relative_to(self.workspace).parts)
+        path = _resolve(path)
+        return any(part.lower() in CONTROL_FILES for part in path.relative_to(self.workspace).parts) \
+            or any(path.is_relative_to(own) for own in OWN_CODE)
 
     def check(self, tool_name: str, arguments: dict) -> str | None:
         """Decide one call. None lets it through; a string is the refusal

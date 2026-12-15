@@ -11,7 +11,7 @@ run without a question (permissions.py), and why each line here matters:
   write everywhere
 - credentials are hidden: well-known places, whatever the user's deny rules
   protect, and environment variables that look like keys
-- what would run later, outside, is read-only: .git, because `git status` is
+- what would run later, outside, is read-only: minicoder's own code, .git, because `git status` is
   enough to execute a command named in its config, and .env, which minicoder
   itself reads when it starts. All of .git, not just hooks and config: a file
   .git/commondir would redirect git to a config somewhere else
@@ -37,6 +37,7 @@ import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
+from . import permissions
 from .sandbox import SandboxError, _first_line
 from .shell import kill_tree
 
@@ -96,7 +97,9 @@ class Boundary:
         hidden = {os.path.realpath(p) for p in (*map(os.path.expanduser, CREDENTIALS), *hidden) if os.path.exists(p)}
         # nothing below a hidden directory can be, or needs to be, hidden again
         hidden = sorted(p for p in hidden if not any(str(above) in hidden for above in Path(p).parents))
-        readonly = sorted({git, *(os.path.realpath(p) for p in (dotenv, *readonly) if os.path.exists(p))})
+        own_code = map(str, permissions.OWN_CODE)
+        readonly = {git, *(os.path.realpath(p) for p in (dotenv, *own_code, *readonly) if os.path.exists(p))}
+        readonly = sorted(p for p in readonly if not any(str(a) in readonly or str(a) in hidden for a in Path(p).parents))
         if len(hidden) + len(readonly) > MAX_PROTECTED:
             raise SandboxError(f"the rules protect more than {MAX_PROTECTED} files; name their directory instead")
         return hidden, [p for p in readonly if self.inside(p)]
@@ -115,7 +118,9 @@ class Boundary:
         hidden, readonly = self.paths()
         argv = []
         for path in self.pinned(hidden + readonly):
-            argv += ["-v", f"{path}:{path}"]
+            # Docker sorts mounts by depth: below a read-only directory this one would be writable
+            if not any(Path(path).is_relative_to(p) for p in readonly):
+                argv += ["-v", f"{path}:{path}"]
         for path in readonly:
             argv += ["-v", f"{path}:{path}:ro"]
         for path in filter(self.inside, hidden):

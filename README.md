@@ -181,7 +181,7 @@ python -m pytest tests/ -q        # no internet, no API key; sandbox tests are s
 ruff check minicoder tests
 ```
 
-Next up: image and document uploads, document search, parallel sessions, and an evaluation task set. [Section 12 of the plan](docs/mini桌面版方案.md#12-进度) tracks progress.
+Next up: project management, image and document uploads, document search, parallel sessions, and an evaluation task set. [Section 13 of the plan](docs/mini桌面版方案.md#13-进度) tracks progress.
 
 ## License
 

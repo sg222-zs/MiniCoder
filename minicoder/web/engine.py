@@ -29,11 +29,25 @@ from ..session import read_session
 LOG_DIR = Path.home() / ".minicoder" / "web"
 _COLORS = re.compile(r"\x1b\[[0-9;]*m")  # with FORCE_COLOR set, rich colors even a pipe
 DELTAS = ("text_delta", "reasoning_delta")
+# Not `python -m minicoder`: that looks for modules in the current directory
+# first, so an openai.py in the project would run here, outside the sandbox.
+# -c does the same by putting "" in front of the path, but lets us take it out
+# before the first import. (python -P does this too, from 3.11 on.)
+LAUNCH = "import sys; sys.path[:] = [p for p in sys.path if p]; from minicoder.cli import main; main()"
+
+
+def engine_env() -> dict[str, str]:
+    env = {**os.environ, "MINICODER_AUTOSAVE": "1"}
+    if "PYTHONPATH" in env:
+        # an empty or relative entry means the current directory again, and
+        # `PYTHONPATH=$PYTHONPATH:/x` easily makes an empty one
+        env["PYTHONPATH"] = os.pathsep.join(p for p in env["PYTHONPATH"].split(os.pathsep) if os.path.isabs(p))
+    return env
 
 
 class Engine:
     def __init__(self, command: list[str] | None = None):
-        self._command = command or [sys.executable, "-m", "minicoder", "--serve"]
+        self._command = command or [sys.executable, "-c", LAUNCH, "--serve"]
         self.log: list[dict] = []  # log[i]["seq"] == i + 1
         self.stream = ""  # names this log; a new one means "forget what you have"
         self.session_id: str | None = None
@@ -79,7 +93,7 @@ class Engine:
         self._proc = await asyncio.create_subprocess_exec(
             *self._command, *argv,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            env={**os.environ, "MINICODER_AUTOSAVE": "1"},
+            env=engine_env(),
             # Ctrl+C in our terminal is for us; we then stop the child in order
             start_new_session=True,
         )
