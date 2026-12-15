@@ -24,11 +24,12 @@ This is a learning project: the core features of tools like Codex and Claude Cod
 - **Cross-session memory**: recalled by relevance, with secrets filtered out before saving
 - **Sub-agents**: work on sub-tasks in their own context, in parallel if you like
 - **Background commands**: slow commands run on the side, and their results join the conversation when they end
+- **Web and documents**: search, read web pages, and read PDF, Word and Excel files, with sources in the answer
 - **Extensions**: MCP servers, skills, hooks, `AGENTS.md`
 
 **Safety and cost**
 - **Docker sandbox**: bash runs in a non-root container without network access. If Docker is unavailable it stops with an error and never falls back to the host
-- **Approval per tool**: anything that changes files or runs commands asks first by default
+- **Approvals and permission rules**: changing files, running commands, opening web pages and reading outside the working directory ask first by default; rules can match paths, commands and hosts
 - **Cost limit**: each request is estimated before it is sent, and not sent if it could exceed the budget
 
 ## Quick start
@@ -38,7 +39,7 @@ You need Python 3.10 or later and a model service with an OpenAI-compatible API.
 ```bash
 git clone https://github.com/sg222-zs/code-agent
 cd code-agent
-pip install -e ".[web]"
+pip install -e ".[web,docs]"
 
 # DeepSeek as an example; OPENAI_API_KEY works too
 export DEEPSEEK_API_KEY=...
@@ -69,6 +70,8 @@ These features are off by default. Turn them on with environment variables, in a
 | `MINICODER_BACKGROUND=1` | Let bash run commands in the background; `/tasks` lists them |
 | `MINICODER_SAFE_PARALLEL=1` | Within a batch of tool calls, only read-only ones run in parallel; the rest keep their order |
 | `MINICODER_PROJECT_DOC=1` | Read `AGENTS.md` from the git root down to the working directory |
+| `MINICODER_WEB=1` | Add `web_fetch`. For search, also set `MINICODER_SEARCH=tavily` and `TAVILY_API_KEY`, or `MINICODER_SEARCH=searxng` and `MINICODER_SEARXNG_URL` |
+| `MINICODER_DOCS=1` | Add `read_document` for PDF, Word and Excel files |
 | `MINICODER_AUTOSAVE=1` | Save the session after every turn in the terminal (always on in the web page) |
 | `MINICODER_MAX_COST_USD=0.25` | Cost limit in US dollars |
 
@@ -104,12 +107,27 @@ A good order to read the code in:
 | `minicoder/tools/` | Built-in tools: reading, writing and editing files, bash, glob, grep, to-do list, sub-agents and more |
 | `minicoder/context.py` | Context compaction in three layers |
 | `minicoder/llm.py` | Model API, retries, fallback models, cost estimates |
-| `minicoder/permissions.py` | Approvals |
+| `minicoder/permissions.py` | Approvals and permission rules |
+| `minicoder/webpage.py`, `documents.py` | Fetching web pages as text, reading documents |
 | `minicoder/events.py`, `serve.py` | The event stream and the JSON Lines protocol |
 | `minicoder/web/` | The web server and the page |
 | `minicoder/sandbox.py`, `goal.py`, `memory.py`, `repomap.py`, `skills.py`, `background.py` | The optional features, one file each |
 
 The design documents (in Chinese) explain why each feature is built the way it is, what was decided against, and what manual runs showed: [core features](docs/改造方案.md), [event stream and web page](docs/mini桌面版方案.md).
+
+## Permission rules
+
+They live in `~/.minicoder/permissions.json` and hold in every mode. Answering "always" to an approval adds a rule here too.
+
+```json
+{
+  "allow": ["bash:git status", "web_fetch:docs.python.org"],
+  "ask":   ["edit_file:*"],
+  "deny":  ["read_file:~/.ssh/**", "read_file:**/secrets/**", "read_file:.env"]
+}
+```
+
+`deny` comes first, and even `--yes` does not override it. A `deny` for `read_file` covers every file tool, searches included.
 
 ## Hooks and MCP
 
@@ -137,7 +155,9 @@ The design documents (in Chinese) explain why each feature is built the way it i
 ## Security boundaries
 
 - Without the sandbox, bash runs directly on your machine. The built-in filter for dangerous commands only catches slips; it is not isolation. Turn the sandbox on for code you do not trust
-- The sandbox covers bash only. The file tools still run on the host, and `read_file` needs no approval: it can read anything you can
+- The sandbox covers bash only. The file and web tools still run on the host
+- Paths in permission rules bind the file tools only, and bash can read files too. For real isolation, turn the sandbox on
+- Files in the working directory are read without approval, `.env` included. Add a `deny` rule for what it should not see
 - The web server listens on `127.0.0.1` only and checks the origin and a token generated at start-up. The address it prints contains that token, so do not share it
 
 ## Development
@@ -148,7 +168,7 @@ python -m pytest tests/ -q        # no internet, no API key; sandbox integration
 ruff check minicoder tests
 ```
 
-Next up: an evaluation task set, web access and document reading, fine-grained permissions, a document knowledge base, and parallel sessions. [Section 10 of the plan](docs/mini桌面版方案.md#10-进度) tracks progress.
+Next up: a document knowledge base, parallel sessions, and an evaluation task set. [Section 10 of the plan](docs/mini桌面版方案.md#10-进度) tracks progress.
 
 ## License
 

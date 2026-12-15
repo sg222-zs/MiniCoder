@@ -77,14 +77,15 @@ class Client:
             pass
 
 
-def serve(script, client_code, tools=(), llm=None, runner=None, allow_all=False, **kwargs):
+def serve(script, client_code, tools=(), llm=None, runner=None, allow_all=False, permission=None, **kwargs):
     """Run a server on this (main) thread and client_code(client) on another."""
     (in_r, in_w), (out_r, out_w) = os.pipe(), os.pipe()
     client = Client(in_w, out_r)
     server = Server(os.fdopen(in_r, "rb"), os.fdopen(out_w, "wb"))
+    permission = permission or Permission(allow_all=allow_all)
+    permission.ask = server.ask
     agent = Agent(
-        llm=llm or ScriptedLLM(script), tools=list(tools), on_event=server.events,
-        permission=Permission(ask=server.ask, allow_all=allow_all), **kwargs,
+        llm=llm or ScriptedLLM(script), tools=list(tools), on_event=server.events, permission=permission, **kwargs,
     )
     failure = []
 

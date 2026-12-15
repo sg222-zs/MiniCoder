@@ -41,7 +41,8 @@ packages = ["minicoder"]
 [project.optional-dependencies]
 litellm = ["litellm>=1.60.0,<2.0.0"]
 web = ["fastapi>=0.110", "uvicorn>=0.29", "websockets>=12.0"]
-dev = ["pytest>=7.0", "ruff>=0.9.0", "minicoder[web]"]
+docs = ["pypdf>=5.0", "openpyxl>=3.1"]
+dev = ["pytest>=7.0", "ruff>=0.9.0", "minicoder[web,docs]"]
 
 [project.scripts]
 minicoder = "minicoder.cli:main"

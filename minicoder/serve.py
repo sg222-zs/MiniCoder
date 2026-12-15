@@ -183,8 +183,11 @@ class Server:
         answer = self._approvals[request_id] = queue.SimpleQueue()
         decision = None
         try:
+            permission = self._agent.permission
             self.events.emit("approval_requested", request_id=request_id, name=name, arguments=arguments,
-                             preview=change_preview(name, arguments))
+                             preview=change_preview(name, arguments),
+                             always=permission.always_rule(name, arguments),
+                             outside=permission.outside(name, arguments))
             if self._cancelled:
                 self.check()
             # registered before this look at _eof, and _read_loop sets _eof

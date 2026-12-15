@@ -15,6 +15,7 @@ from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.patch_stdout import patch_stdout
 from rich.console import Console
 from rich.markdown import Markdown
+from rich.markup import escape
 from rich.panel import Panel
 
 from . import __version__, checkpoints
@@ -50,8 +51,14 @@ from .session import (
 from .skills import SkillLoader
 from .tools import ALL_TOOLS, BashTool
 from .tools.background_bash import BackgroundBashTool
+from .tools.glob_tool import GlobTool
+from .tools.grep import GrepTool
 from .tools.load_skill import LoadSkillTool
+from .tools.read_document import ReadDocumentTool
 from .tools.search_code import SearchCodeTool
+from .tools.web_fetch import WebFetchTool
+from .tools.web_search import WebSearchTool
+from .websearch import make_search
 
 console = Console()
 err_console = Console(stderr=True)
@@ -383,14 +390,21 @@ def main():
         on_fallback=lambda model: err_console.print(f"[dim]Using fallback model: {model}[/dim]"),
     )
     # consent layer: ask in the REPL, refuse in one-shot mode, --yes skips it
-    if args.yes:
-        permission = Permission(allow_all=True)
-    elif args.prompt:
-        permission = Permission()
-    elif server is not None:
-        permission = Permission(ask=server.ask, persist_path=DEFAULT_STORE)
-    else:
-        permission = Permission(ask=_ask_permission, persist_path=DEFAULT_STORE)
+    # (but not the deny rules, which hold in every mode)
+    own_dirs: list = []  # functions that name a directory outside cwd the model is sent to, or None
+    permission = Permission(
+        allow_all=args.yes, persist_path=DEFAULT_STORE, workspace=os.getcwd(),
+        readable=lambda: [d for d in (get() for get in own_dirs) if d is not None],
+    )
+    if permission.problem:
+        # going on without the rules would lift every deny in silence
+        err_console.print(f"Cannot use the permission rules: {permission.problem}", style="red", markup=False, soft_wrap=True)
+        sys.exit(1)
+    if server is not None:
+        permission.ask = server.ask
+    elif not args.prompt and not args.yes:
+        permission.ask = lambda name, arguments: _ask_permission(
+            name, arguments, permission.always_rule(name, arguments), permission.outside(name, arguments))
     # start the sandbox before anything else spawns processes: if it was asked
     # for and cannot start, stop here rather than run bash on the host
     runner = _start_sandbox(config) if config.sandbox == "docker" else None
@@ -400,19 +414,26 @@ def main():
     if runner is not None:
         # a fresh BashTool, never a mutated ALL_TOOLS singleton
         tools = [BashTool(runner=runner) if t.name == "bash" else t for t in tools]
+    searches = {"grep": GrepTool, "glob": GlobTool}
+    tools = [searches[t.name](visible=permission.visible) if t.name in searches else t for t in tools]
     if config.background:
         manager = _background_manager(runner or HostRunner(), one_shot=bool(args.prompt))
+        own_dirs.append(lambda: manager.log_dir)
         tools = [BackgroundBashTool(runner=manager.runner, manager=manager) if t.name == "bash" else t for t in tools]
     # one index serves both the search tool and the startup repo map
-    index = RepoIndex(os.getcwd()) if (config.code_search or config.repo_map) else None
+    index = RepoIndex(os.getcwd(), visible=permission.visible) if (config.code_search or config.repo_map) else None
     if config.code_search:
         tools.insert(len(ALL_TOOLS), SearchCodeTool(index))
+    tools += _web_tools(config)
+    if config.docs:
+        tools.append(ReadDocumentTool())
     repo_map = index.repo_map() if config.repo_map else None
     if config.skills:
         # no skills found -> no tool and no catalog: nothing to choose from
         loader = SkillLoader(os.getcwd())
         if loader.skills:
             tools.append(LoadSkillTool(loader))
+            own_dirs += [lambda: loader.user_dir, lambda: loader.project_dir]
     docs = find_project_docs(os.getcwd()) if config.project_doc else []
     if docs:
         err_console.print(f"Project instructions: {', '.join(map(str, docs))}", style="dim", markup=False, soft_wrap=True)
@@ -485,6 +506,18 @@ def _write_stats(path: str, report: dict) -> None:
         Path(path).write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     except OSError as e:
         err_console.print(f"Could not write {path}: {e}", style="red", markup=False)
+
+
+def _web_tools(config: Config) -> list:
+    """web_fetch, and web_search if a search service is configured."""
+    if not config.web:
+        return []
+    try:
+        search = make_search(config.search, config.searxng_url)
+    except ValueError as e:
+        err_console.print(str(e), style="red", markup=False)
+        sys.exit(1)
+    return [WebFetchTool(), *([WebSearchTool(search)] if search else [])]
 
 
 def _start_sandbox(config: Config) -> DockerRunner:
@@ -639,11 +672,24 @@ def _report_goal(goal) -> None:
     err_console.print(f"{label}: {goal.last_reason}" if goal.last_reason else label, style=style, markup=False)
 
 
-def _ask_permission(tool_name: str, arguments: dict) -> str:
-    """REPL consent prompt. Anything but a clear yes counts as a no."""
-    console.print(f"\n[bold yellow]permission requested:[/] [cyan]{tool_name}[/cyan]({_brief(arguments)})")
+def _printable(text: str) -> str:
+    """Control characters could redraw the line that is being approved."""
+    return "".join(c if c.isprintable() else "?" for c in text)
+
+
+def _ask_permission(tool_name: str, arguments: dict, always: str | None = None, outside: bool = False) -> str:
+    """REPL consent prompt. Anything but a clear yes counts as a no.
+    always: the rule that an "always" answer would add, if there is one."""
+    console.print(f"\n[bold yellow]permission requested:[/] [cyan]{tool_name}[/cyan]({escape(_brief(arguments))})")
+    if tool_name == "web_fetch" or outside:
+        # what is being approved must not be hidden by the shortening above
+        target = arguments.get("url") or arguments.get("file_path") or arguments.get("path")
+        console.print(_printable(f"  {'outside the working directory: ' if outside else ''}{target}"),
+                      markup=False, soft_wrap=True)
+    if always is not None:
+        console.print(_printable(f"  [a] adds the rule: {always}"), style="dim", markup=False, soft_wrap=True)
     try:
-        answer = pt_prompt("  [y] allow once  [a] always allow this tool  [n] deny: ").strip().lower()
+        answer = pt_prompt("  [y] allow once  [a] always allow  [n] deny: ").strip().lower()
     except (EOFError, KeyboardInterrupt):
         console.print("[dim]denied[/dim]")
         return "deny"
@@ -658,7 +704,7 @@ def _run_once(agent: Agent, prompt: str):
     """Non-interactive: run one prompt and exit."""
     perm = agent.permission
     if perm is not None and perm.ask is None and not perm.allow_all:
-        console.print("[dim]one-shot mode: mutating tools are refused unless you pass --yes[/dim]")
+        console.print("[dim]one-shot mode: mutating tools are refused unless a rule allows them or you pass --yes[/dim]")
 
     def on_token(tok):
         print(tok, end="", flush=True)

@@ -37,6 +37,12 @@ def _skills_isolated(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _permissions_isolated(tmp_path, monkeypatch):
+    """Rules must never be read from or written to the real ~/.minicoder."""
+    monkeypatch.setattr(cli, "DEFAULT_STORE", tmp_path / "permissions.json")
+
+
+@pytest.fixture(autouse=True)
 def _sandbox_env_isolated(monkeypatch):
     """Feature switches exported in the developer's shell must not leak into
     tests (e.g. MINICODER_SANDBOX would make CLI tests try to start Docker)."""
@@ -46,6 +52,7 @@ def _sandbox_env_isolated(monkeypatch):
         "MINICODER_GOAL_MAX_BLOCKS", "MINICODER_JUDGE_MODEL", "MINICODER_MEMORY",
         "MINICODER_SKILLS", "MINICODER_SAFE_PARALLEL", "MINICODER_BACKGROUND",
         "MINICODER_AUTOSAVE", "MINICODER_PROJECT_DOC",
+        "MINICODER_WEB", "MINICODER_SEARCH", "MINICODER_SEARXNG_URL", "MINICODER_DOCS",
     ):
         monkeypatch.delenv(name, raising=False)
 

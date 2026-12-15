@@ -24,11 +24,12 @@
 - **跨会话记忆**：按相关性召回，保存前过滤密钥
 - **子 agent**：在独立的上下文里完成子任务，可以并行
 - **后台命令**：慢命令放到后台跑，结束后结果自动进入对话
+- **联网和文档**：搜索、读网页，读取 PDF、Word、Excel，回答带出处
 - **扩展**：MCP 服务器、Skills、Hooks、`AGENTS.md`
 
 **安全和成本**
 - **Docker 沙箱**：bash 在断网、非 root 的容器里执行；Docker 不可用时直接报错，不会退回本机
-- **按工具审批**：会改动文件或执行命令的操作，默认都要你确认
+- **审批和权限规则**：改文件、跑命令、打开网页、读工作目录以外的文件，默认都要你确认；可以按路径、命令、域名写规则
 - **费用上限**：发送请求之前先估算，可能超出预算就不发
 
 ## 快速开始
@@ -38,7 +39,7 @@
 ```bash
 git clone https://github.com/sg222-zs/code-agent
 cd code-agent
-pip install -e ".[web]"
+pip install -e ".[web,docs]"
 
 # 以 DeepSeek 为例，也可以用 OPENAI_API_KEY
 export DEEPSEEK_API_KEY=...
@@ -69,6 +70,8 @@ minicoder --demo                              # 离线演示，不需要 API key
 | `MINICODER_BACKGROUND=1` | bash 支持后台执行，用 `/tasks` 查看 |
 | `MINICODER_SAFE_PARALLEL=1` | 同一批工具调用里只并行只读操作，其余按顺序执行 |
 | `MINICODER_PROJECT_DOC=1` | 读取从 git 根目录到当前目录的 `AGENTS.md` |
+| `MINICODER_WEB=1` | 增加 `web_fetch`。要搜索时再加 `MINICODER_SEARCH=tavily` 和 `TAVILY_API_KEY`，或 `MINICODER_SEARCH=searxng` 和 `MINICODER_SEARXNG_URL` |
+| `MINICODER_DOCS=1` | 增加 `read_document`，读取 PDF、Word、Excel |
 | `MINICODER_AUTOSAVE=1` | 命令行里每轮自动保存会话（网页界面始终开启） |
 | `MINICODER_MAX_COST_USD=0.25` | 费用上限，单位美元 |
 
@@ -104,12 +107,27 @@ echo '{"type": "user_message", "text": "这个项目是做什么的？"}' | mini
 | `minicoder/tools/` | 内置工具：读写和修改文件、bash、glob、grep、待办、子 agent 等 |
 | `minicoder/context.py` | 三层上下文压缩 |
 | `minicoder/llm.py` | 模型接口、重试、备用模型、费用估算 |
-| `minicoder/permissions.py` | 审批 |
+| `minicoder/permissions.py` | 审批和权限规则 |
+| `minicoder/webpage.py`、`documents.py` | 下载网页并提取正文、解析文档 |
 | `minicoder/events.py`、`serve.py` | 事件流和 JSONL 协议 |
 | `minicoder/web/` | 网页的服务端和页面 |
 | `minicoder/sandbox.py`、`goal.py`、`memory.py`、`repomap.py`、`skills.py`、`background.py` | 各项可选功能，一个文件一项 |
 
 每项功能为什么这么设计、放弃了哪些做法、实际测试的结果，都写在设计文档里：[基础能力](docs/改造方案.md)、[事件流和网页界面](docs/mini桌面版方案.md)。
+
+## 权限规则
+
+写在 `~/.minicoder/permissions.json`，所有模式都适用。点“总是允许”时也会往这里添加规则。
+
+```json
+{
+  "allow": ["bash:git status", "web_fetch:docs.python.org"],
+  "ask":   ["edit_file:*"],
+  "deny":  ["read_file:~/.ssh/**", "read_file:**/secrets/**", "read_file:.env"]
+}
+```
+
+`deny` 优先级最高，`--yes` 也不能绕过。`read_file` 的 `deny` 对所有文件工具有效，包括搜索。
 
 ## 配置 Hooks 和 MCP
 
@@ -137,7 +155,9 @@ echo '{"type": "user_message", "text": "这个项目是做什么的？"}' | mini
 ## 安全边界
 
 - 不开沙箱时，bash 直接在本机执行。内置的危险命令拦截只能防手滑，不能当作安全隔离；处理不可信的代码时请打开沙箱
-- 沙箱只约束 bash。读写文件的工具仍在本机运行，而且 `read_file` 不需要确认，能读取你有权限读的任何文件
+- 沙箱只约束 bash。读写文件和联网的工具仍在本机运行
+- 权限规则里的路径只约束文件工具，bash 同样能读文件。要真正隔离请打开沙箱
+- 工作目录里的文件可以不经确认读取，包括 `.env`。不想让它读的，请加 `deny` 规则
 - 网页服务只监听 `127.0.0.1`，并校验来源和启动时生成的 token。启动时打印的地址包含 token，不要分享
 
 ## 开发
@@ -148,7 +168,7 @@ python -m pytest tests/ -q        # 不访问外网，不需要 API key；没有
 ruff check minicoder tests
 ```
 
-接下来要做的：任务集评测、联网和文档读取、细粒度权限、文档知识库、多会话并行。进度见[方案第 10 节](docs/mini桌面版方案.md#10-进度)。
+接下来要做的：文档知识库、多会话并行、任务集评测。进度见[方案第 10 节](docs/mini桌面版方案.md#10-进度)。
 
 ## 许可
 

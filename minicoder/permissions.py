@@ -1,45 +1,119 @@
 """User consent for tool calls, distilled from Claude Code's permissions.
 
-The tools split in two. Read-only ones (read_file, glob, grep, search_code,
-load_skill, todo_write) run the moment the model asks; the mutating ones
-(edit_file, write_file, bash, and spawning a sub-agent) stop for a yes first. "Always allow" is
-remembered per tool, and the REPL passes a persist_path so the grant also
-survives restarts via ~/.minicoder/permissions.json. Per tool rather than
-per command, because one approved bash prefix says nothing about the next
-command anyway.
+Without any rules the tools split in two. Those that change nothing run the
+moment the model asks, as long as they stay inside the working directory; the
+others (edit_file, write_file, bash, web_fetch, a sub-agent, MCP tools) stop
+for a yes first. ~/.minicoder/permissions.json refines that with rules:
+
+    {"allow": ["bash:git status", "web_fetch:docs.python.org"],
+     "ask":   ["edit_file:*"],
+     "deny":  ["read_file:~/.ssh/**", "read_file:**/secrets/**"]}
+
+A rule is `tool` or `tool:pattern`. What the pattern means depends on the tool:
+a path for the file tools, a host for web_fetch, the beginning of the command
+for bash (or, written `bash:=command`, all of it). Precedence: deny, --yes,
+ask, allow, then the default above.
+
+One principle decides every doubtful case: rules that stop a call reach wide,
+rules that let one through reach narrow.
+
+                     deny, ask                        allow
+    tool             read_file: every file tool       only the tool it names
+                     edit_file: write_file too
+    path             any spelling, through symlinks,  only the real path; outside the
+                     ignoring case; a bare name in    working directory only if absolute
+                     any directory
+    host             subdomains too                   exactly that host, or *.host
+    bash             any part of a compound command   only commands without shell syntax
+
+File rules bind the file tools only. bash reads files too, and no pattern on
+a command line can prevent that: for real isolation there is the sandbox.
 
 When there is nobody to ask (one-shot -p mode, or a library embedding with
-no callback), a mutating call is refused instead of blocking on input that
-can never arrive. The refusal travels back as an ordinary tool result, so
+no callback), a call that needs a yes is refused instead of blocking on input
+that can never arrive. The refusal travels back as an ordinary tool result, so
 the loop survives and the model can route around it.
 """
 
 import json
+import os
+import re
 import threading
+from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
+from .webpage import host_of
+
 DEFAULT_STORE = Path.home() / ".minicoder" / "permissions.json"
+
+FILE_READERS = frozenset({"read_file", "read_document", "grep", "glob"})
+FILE_WRITERS = frozenset({"edit_file", "write_file"})
+KINDS = ("allow", "ask", "deny")
+_OTHER_TOOLS = frozenset({"search_code", "load_skill", "todo_write", "web_search", "web_fetch", "bash", "agent"})
+
+# what makes a command more than one program with its arguments
+_SHELL_SYNTAX = re.compile(r"[;&|<>()`$\\\r\n]")
+_SEPARATORS = re.compile(r"[;&|()`{}\r\n]+")
+_ASSIGNMENTS = re.compile(r"^(?:\w+=\S*\s+)+")
+
+
+@dataclass(frozen=True)
+class Rule:
+    tool: str
+    pattern: str = "*"
+
+    @classmethod
+    def parse(cls, text) -> "Rule":
+        """Raises ValueError. A deny rule with a typo must not be skipped in silence."""
+        if not isinstance(text, str):
+            raise ValueError(f"a rule must be a string, not {text!r}")  # noqa: TRY004 -- one kind of error for callers
+        tool, colon, pattern = (part.strip() for part in text.partition(":"))
+        known = tool in FILE_READERS | FILE_WRITERS | _OTHER_TOOLS or tool.startswith("mcp__")
+        if not known or (colon and not pattern):
+            raise ValueError(f"not a valid rule: {text!r}")
+        if pattern not in ("", "*") and tool not in FILE_READERS | FILE_WRITERS | {"bash", "web_fetch"}:
+            raise ValueError(f"{tool} takes no pattern: {text!r}")
+        return cls(tool, pattern or "*")
+
+    def __str__(self) -> str:
+        return self.tool if self.pattern == "*" else f"{self.tool}:{self.pattern}"
 
 
 class Permission:
     """Session-scoped consent state. No prompts itself: the CLI hands in
-    `ask`, and the only I/O is the optional always-allow store."""
+    `ask`, and the only I/O is the rules file (persist_path).
 
-    READ_ONLY = frozenset({"read_file", "glob", "grep", "search_code", "load_skill", "todo_write"})
+    Without a `workspace`, file tools have no "outside": a library embedding
+    decides for itself. If the rules file cannot be understood, `problem` says
+    why and no rule is in force; whoever passed the path has to check it."""
 
-    def __init__(self, ask=None, allow_all: bool = False, persist_path: Path | None = None):
+    READ_ONLY = frozenset({"read_file", "read_document", "glob", "grep", "search_code", "load_skill", "todo_write",
+                           "web_search"})
+    # what plan mode and research sub-agents may use. web_fetch changes nothing
+    # here either, but the address itself can carry data away, so it asks first
+    CHANGES_NOTHING = READ_ONLY | {"web_fetch"}
+
+    def __init__(self, ask=None, allow_all: bool = False, persist_path: Path | None = None,
+                 workspace: str | Path | None = None, readable=None):
         # ask(tool_name, arguments) -> "once" | "always" | "deny"
         self.ask = ask
         self.allow_all = allow_all
-        self._always: set[str] = set()
+        self.workspace = Path(workspace).resolve() if workspace is not None else None
+        # readable() -> directories outside the workspace that the agent itself
+        # points the model to (skills, logs of background tasks)
+        self._readable = readable or (lambda: ())
+        self.rules: dict[str, list[Rule]] = {kind: [] for kind in KINDS}
+        self.problem: str | None = None
         self._persist_path = persist_path
         self._lock = threading.RLock()
         if persist_path is not None:
             try:
-                saved = json.loads(persist_path.read_text(encoding="utf-8"))
-                self._always = {t for t in saved.get("always", []) if isinstance(t, str)}
-            except (OSError, ValueError, AttributeError):
-                pass  # a missing or corrupt store just means nothing granted yet
+                self.rules = _parse_rules(_read_store(persist_path))
+            except (OSError, ValueError) as e:
+                self.problem = f"{persist_path}: {e}"
+
+    # -- deciding ----------------------------------------------------------------
 
     def check(self, tool_name: str, arguments: dict) -> str | None:
         """Decide one call. None lets it through; a string is the refusal
@@ -48,18 +122,38 @@ class Permission:
             return self._check(tool_name, arguments)
 
     def _check(self, tool_name: str, arguments: dict) -> str | None:
-        if tool_name in self.READ_ONLY or self.allow_all or tool_name in self._always:
-            return None
-        if self.ask is None:
+        rule = self._stopped_by("deny", tool_name, arguments)
+        if rule is not None:
             return (
-                f"Permission denied: {tool_name} mutates state and this session is "
+                f"Permission denied: the user's rule \"{rule}\" forbids this {tool_name} call. "
+                "Do not try to reach the same thing another way; tell the user what you needed it for."
+            )
+        if self.allow_all:
+            return None
+        if self._stopped_by("ask", tool_name, arguments) is None:
+            if tool_name in self.READ_ONLY and not self.outside(tool_name, arguments):
+                return None
+            if any(self._allows(rule, tool_name, arguments) for rule in self.rules["allow"]):
+                return None
+        if self.ask is None:
+            if self.outside(tool_name, arguments):
+                reason = "reaches outside the working directory"
+            elif tool_name == "web_fetch":
+                reason = "sends a request to a site no rule allows"
+            elif tool_name in self.READ_ONLY:
+                reason = "needs the user's approval"
+            else:
+                reason = "mutates state"
+            return (
+                f"Permission denied: {tool_name} {reason} and this session is "
                 "non-interactive, so nobody can approve it. Rerun with --yes, or "
                 "tell the user the exact step so they can run it themselves."
             )
         verdict = self.ask(tool_name, arguments)
         if verdict == "always":
-            self._always.add(tool_name)
-            self._save()
+            rule = self.always_rule(tool_name, arguments)
+            if rule is not None:
+                self._grant(rule)
             return None
         if verdict == "once":
             return None
@@ -68,14 +162,242 @@ class Permission:
             "Do not retry it unchanged; ask what they would prefer instead."
         )
 
-    def _save(self) -> None:
-        if self._persist_path is None:
+    def outside(self, tool_name: str, arguments: dict) -> bool:
+        """Does a file tool leave the working directory?"""
+        path = _path_of(tool_name, arguments)
+        return path is not None and self._is_outside(_resolve(path), writes=tool_name in FILE_WRITERS)
+
+    def _is_outside(self, path: Path, writes: bool = False) -> bool:
+        if self.workspace is None:
+            return False
+        if writes:
+            # these rules, hooks and MCP servers decide what runs without a
+            # question, so changing them takes one, also when working in ~
+            return not path.is_relative_to(self.workspace) or path.is_relative_to(DEFAULT_STORE.parent.resolve())
+        return not any(path.is_relative_to(Path(root).resolve()) for root in (self.workspace, *self._readable()))
+
+    def _stopped_by(self, kind: str, tool_name: str, arguments: dict) -> Rule | None:
+        """The first deny or ask rule that covers this call."""
+        path = None
+        for rule in self.rules[kind]:
+            if not (
+                rule.tool == tool_name
+                or (rule.tool == "read_file" and tool_name in FILE_READERS | FILE_WRITERS)  # edit_file quotes the file
+                or (rule.tool == "edit_file" and tool_name in FILE_WRITERS)
+            ):
+                continue
+            if rule.pattern == "*":
+                return rule
+            if tool_name == "bash":
+                if _command_hits(rule.pattern, arguments.get("command")):
+                    return rule
+            elif tool_name == "web_fetch":
+                host, wanted = host_of(arguments.get("url")), rule.pattern.lower().removeprefix("*.")
+                if host is not None and (host == wanted or host.endswith("." + wanted)):
+                    return rule
+            else:
+                path = path or _path_of(tool_name, arguments)
+                if path is not None and self._path_hits(rule.pattern, path):
+                    return rule
+        return None
+
+    def _path_hits(self, pattern: str, path: Path) -> bool:
+        spellings = {Path(os.path.abspath(path)).as_posix(), _resolve(path).as_posix()}
+        return any(
+            regex.fullmatch(spelling) for regex in _path_regexes(pattern, self._base(), True) for spelling in spellings
+        )
+
+    def _allows(self, rule: Rule, tool_name: str, arguments: dict) -> bool:
+        if rule.tool != tool_name:
+            return False
+        if tool_name in FILE_READERS | FILE_WRITERS:
+            path = _path_of(tool_name, arguments)
+            if rule.pattern == "*" or path is None:
+                return rule.pattern == "*" and not self.outside(tool_name, arguments)
+            if not _is_absolute(rule.pattern) and self.outside(tool_name, arguments):
+                return False
+            real = _resolve(path).as_posix()
+            return any(regex.fullmatch(real) for regex in _path_regexes(rule.pattern, self._base(), False))
+        if rule.pattern == "*":
+            return True
+        if tool_name == "bash":
+            command = arguments.get("command")
+            if not isinstance(command, str) or _SHELL_SYNTAX.search(command.strip()):
+                return False
+            command = command.strip()
+            if rule.pattern.startswith("="):
+                return command == rule.pattern[1:].strip()
+            return command == rule.pattern or command.startswith(rule.pattern + " ")
+        host, wanted = host_of(arguments.get("url")), rule.pattern.lower()
+        if wanted.startswith("*."):
+            return host is not None and (host == wanted[2:] or host.endswith(wanted[1:]))
+        return host == wanted
+
+    def _base(self) -> Path:
+        return self.workspace or Path.cwd()
+
+    # -- searches ------------------------------------------------------------------
+
+    def visible(self, base: str | Path):
+        """A filter for tools that walk a directory: which files below `base`,
+        whose search itself was approved, may be looked at. Leaves out files
+        that a rule protects and links that lead out of the directory."""
+        real_base = _resolve(Path(base))
+        base_asks = self._stopped_by("ask", "read_file", {"file_path": str(base)}) is not None
+
+        def is_visible(path: Path) -> bool:
+            call = {"file_path": str(path)}
+            if self._stopped_by("deny", "read_file", call) is not None:
+                return False
+            if self.allow_all or self.workspace is None:
+                return True
+            if not base_asks and self._stopped_by("ask", "read_file", call) is not None:
+                return False
+            real = _resolve(path)
+            return real.is_relative_to(real_base) or not self._is_outside(real)
+
+        return is_visible
+
+    # -- remembering ---------------------------------------------------------------
+
+    def always_rule(self, tool_name: str, arguments: dict) -> str | None:
+        """The rule an "always" answer would add, for the prompt to show. None
+        if there is no rule both useful and narrow enough: the answer then
+        counts once."""
+        if self._stopped_by("ask", tool_name, arguments) is not None:
+            return None  # the user wants to be asked
+        if tool_name == "bash" and isinstance(arguments.get("command"), str):
+            command = arguments["command"].strip()
+            # the whole command, not its beginning: "cat a.txt" must not turn
+            # into permission for "cat a.txt ~/.ssh/id_rsa"
+            return None if not command or _SHELL_SYNTAX.search(command) else f"bash:={command}"
+        if tool_name == "web_fetch":
+            host = host_of(arguments.get("url"))
+            return f"web_fetch:{host}" if host else None
+        if self.outside(tool_name, arguments):
+            path = _resolve(_path_of(tool_name, arguments))
+            if path.is_dir():
+                if any(root.is_relative_to(path) for root in (Path.home().resolve(), self.workspace)):
+                    return None  # all of the home directory, or more
+                path = path / "**"
+            elif re.search(r"[*?]", path.name):
+                return None
+            return f"{tool_name}:{path.as_posix()}"
+        return tool_name
+
+    def _grant(self, rule: str) -> None:
+        if rule not in map(str, self.rules["allow"]):
+            self.rules["allow"].append(Rule.parse(rule))
+        if self._persist_path is None or self.problem:
             return
         try:
+            # read again: the user or another session may have changed it
+            store = _read_store(self._persist_path)
+            _parse_rules(store)
+            if rule in store.get("allow", []):
+                return
+            store["allow"] = [*store.get("allow", []), rule]
             self._persist_path.parent.mkdir(parents=True, exist_ok=True)
-            self._persist_path.write_text(
-                json.dumps({"always": sorted(self._always)}, indent=2) + "\n",
-                encoding="utf-8",
-            )
-        except OSError:
+            # replaced as a whole, so a crash cannot cut off the deny rules
+            temporary = self._persist_path.with_suffix(f".{os.getpid()}.tmp")
+            temporary.write_text(json.dumps(store, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            os.replace(temporary, self._persist_path)
+        except (OSError, ValueError):
             pass  # the grant still stands for the rest of this session
+
+
+# -- the rules file --------------------------------------------------------------------
+
+
+def _read_store(path: Path) -> dict:
+    try:
+        store = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(store, dict):
+        raise ValueError("must contain a JSON object")  # noqa: TRY004
+    return store
+
+
+def _parse_rules(store: dict) -> dict[str, list[Rule]]:
+    # "always" holds the grants of older versions: names of tools
+    unknown = set(store) - {*KINDS, "always"}
+    if unknown:
+        raise ValueError(f"unknown key {min(unknown)!r} (expected {', '.join(KINDS)})")
+    for key, rules in store.items():
+        if not isinstance(rules, list):
+            raise ValueError(f"{key!r} must be a list")  # noqa: TRY004
+    parsed = {kind: [Rule.parse(rule) for rule in store.get(kind, [])] for kind in KINDS}
+    parsed["allow"] += [Rule(tool) for tool in store.get("always", []) if isinstance(tool, str)]
+    return parsed
+
+
+# -- matching --------------------------------------------------------------------------
+
+
+def _path_of(tool_name: str, arguments: dict) -> Path | None:
+    """The path a file tool will open; None for other tools and unusable arguments."""
+    if tool_name not in FILE_READERS | FILE_WRITERS:
+        return None
+    path = (arguments.get("path") or ".") if tool_name in ("grep", "glob") else arguments.get("file_path")
+    try:
+        return Path(path).expanduser()
+    except (TypeError, RuntimeError):  # not a string; "~nobody"
+        return None
+
+
+def _resolve(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError, ValueError):  # a symlink loop, a null byte: the tool will fail as well
+        return Path(os.path.abspath(str(path).replace("\0", "")))
+
+
+def _is_absolute(pattern: str) -> bool:
+    return pattern.startswith(("/", "~")) or Path(pattern).is_absolute()
+
+
+@lru_cache(maxsize=256)
+def _path_regexes(pattern: str, base: Path, wide: bool) -> tuple[re.Pattern, ...]:
+    """A path pattern as regexes over absolute paths with forward slashes.
+    `*` and `?` stop at a slash, `**` does not. `dir/**` includes dir itself.
+    wide: for rules that stop a call. Any case, everything below a match, and
+    a leading `**/` means anywhere, not just in the working directory. So does
+    a bare name: `read_file:.env` protects every .env."""
+    text = Path(pattern).expanduser().as_posix() if pattern.startswith("~") else pattern
+    if os.name == "nt":
+        text = text.replace("\\", "/")
+    if wide and "/" not in text:
+        text = f"**/{text}"
+    if text.startswith("**"):
+        spellings = {text} if wide else {f"{base.as_posix()}/{text}"}
+    else:
+        if not _is_absolute(text):
+            text = f"{base.as_posix()}/{text.removeprefix('./')}"
+        # the part without wildcards may lead through a symlink
+        fixed = re.match(r"[^*?]*(?=/|$)", text).group()
+        spellings = {text, _resolve(Path(fixed)).as_posix().rstrip("/") + text[len(fixed):]} if fixed else {text}
+    tail, flags = ("(?:/.*)?", re.IGNORECASE | re.DOTALL) if wide else ("", re.DOTALL)
+    return tuple(re.compile(_translate(s) + tail, flags) for s in spellings)
+
+
+def _translate(pattern: str) -> str:
+    suffix = ""
+    if pattern.endswith("/**"):
+        pattern, suffix = pattern[:-3], "(?:/.*)?"
+    parts = {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
+    return "".join(parts.get(p) or re.escape(p) for p in re.split(r"(\*\*/|\*\*|\*|\?)", pattern) if p) + suffix
+
+
+def _command_hits(pattern: str, command) -> bool:
+    """Does any part of a command begin like the pattern? Catches `cd x && git
+    push`, not somebody who hides it: quotes and variables can spell anything."""
+    if not isinstance(command, str):
+        return False
+    exact = pattern.startswith("=")
+    wanted = " ".join(pattern.removeprefix("=").split())
+    for part in (command, *_SEPARATORS.split(command)):
+        part = " ".join(_ASSIGNMENTS.sub("", part.strip()).split())
+        if part == wanted or (not exact and part.startswith(wanted + " ")):
+            return True
+    return False

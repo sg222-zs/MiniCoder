@@ -29,7 +29,7 @@ from .tools.todo import TodoWriteTool
 
 # todo_write asks for no consent, but each call replaces the whole list: two in
 # one batch must land in call order, so it does not count as safe to parallelize
-PARALLEL_SAFE = Permission.READ_ONLY - {"todo_write"}
+PARALLEL_SAFE = Permission.CHANGES_NOTHING - {"todo_write"}
 
 
 class Agent:
@@ -326,7 +326,7 @@ class Agent:
         """Consent check for one call. None means go ahead; a string is the
         refusal, returned as the tool result instead of executing."""
         # plan mode outranks consent, even --yes: while it's on nothing mutates
-        if self.plan_mode and tc.name not in Permission.READ_ONLY:
+        if self.plan_mode and tc.name not in Permission.CHANGES_NOTHING:
             return (
                 "Plan mode is on, so this call was refused: plan mode is "
                 "read-only. Do not retry it. Keep investigating with the "

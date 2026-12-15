@@ -205,8 +205,9 @@ class Hit:
 class RepoIndex:
     """BM25 over the chunks of one directory tree, refreshed on every query."""
 
-    def __init__(self, root: str, max_files: int = MAX_FILES):
+    def __init__(self, root: str, max_files: int = MAX_FILES, visible=None):
         self.root = os.path.realpath(root)
+        self._visible = visible(self.root) if visible is not None else None  # Permission.visible
         self.max_files = max_files
         self._files: dict[str, _FileEntry] = {}
         self._df: Counter = Counter()  # term -> number of chunks containing it
@@ -220,6 +221,8 @@ class RepoIndex:
         files = self._git_files()
         if files is None:
             files = self._walk_files()
+        if self._visible is not None:
+            files = [f for f in files if self._visible(Path(self.root, f))]
         self.truncated = len(files) > self.max_files
         return sorted(files)[: self.max_files]
 

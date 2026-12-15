@@ -91,7 +91,7 @@ class AgentTool(Tool):
         for original in parent.tools:
             if original.name == "agent":
                 continue  # no recursive agents
-            if mode == "research" and original.name not in Permission.READ_ONLY:
+            if mode == "research" and original.name not in Permission.CHANGES_NOTHING:
                 continue
             if isinstance(original, BackgroundBashTool):
                 # results are delivered to the parent's conversation, and a

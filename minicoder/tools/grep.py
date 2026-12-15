@@ -4,7 +4,7 @@ import re
 from pathlib import Path
 from typing import ClassVar
 
-from .base import Tool
+from .base import Tool, keep_visible
 
 # skip these dirs to avoid noise
 _SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".tox", "dist", "build"}
@@ -35,6 +35,10 @@ class GrepTool(Tool):
         "required": ["pattern"],
     }
 
+    def __init__(self, visible=None):
+        # Permission.visible: approving a search does not open every file in it
+        self._visible = visible
+
     def execute(self, pattern: str, path: str = ".", include: str | None = None) -> str:
         try:
             regex = re.compile(pattern)
@@ -45,11 +49,14 @@ class GrepTool(Tool):
         if not base.exists():
             return f"Error: {path} not found"
 
+        note = ""
         if base.is_file():
             files = [base]
             scan_truncated = False
         else:
             files, scan_truncated = self._walk(base, include)
+            if self._visible is not None:
+                files, note = keep_visible(files, self._visible(base))
 
         scan_limit_msg = "... (5000 file scan limit reached; results may be incomplete)"
         matches = []
@@ -65,15 +72,15 @@ class GrepTool(Tool):
                         matches.append("... (200 match limit reached)")
                         if scan_truncated:
                             matches.append(scan_limit_msg)
-                        return "\n".join(matches)
+                        return "\n".join(matches) + note
 
         if matches:
             if scan_truncated:
                 matches.append(scan_limit_msg)
-            return "\n".join(matches)
+            return "\n".join(matches) + note
         if scan_truncated:
-            return f"No matches found in scanned files.\n{scan_limit_msg}"
-        return "No matches found."
+            return f"No matches found in scanned files.\n{scan_limit_msg}{note}"
+        return f"No matches found.{note}"
 
     @staticmethod
     def _walk(root: Path, include: str | None) -> tuple[list[Path], bool]:

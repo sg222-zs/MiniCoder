@@ -83,6 +83,11 @@ class BackgroundManager:
         self._changed = threading.Condition()
         self._log_dir: Path | None = None
 
+    @property
+    def log_dir(self) -> Path | None:
+        """Where the logs are that notices point the model to; None before the first task."""
+        return self._log_dir
+
     # -- starting and finishing ------------------------------------------------
 
     def start(self, command: str, cwd: str, timeout: int = DEFAULT_TIMEOUT) -> Task:

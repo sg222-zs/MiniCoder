@@ -114,6 +114,7 @@ details > summary::-webkit-details-marker { display: none; }
 
 .approval { margin: 10px 0 16px; border: 1px solid var(--accent); border-radius: 10px; overflow: hidden; }
 .approval > p { margin: 0; padding: 10px 14px; overflow-wrap: anywhere; }
+.approval > .warning { padding-top: 0; color: var(--bad); }
 .approval .diff, .approval > pre { max-height: 45vh; overflow: auto; padding-block: 8px; border-block: 1px solid var(--line); }
 .approval > pre { padding-inline: 14px; }
 .approval .row { padding: 10px 14px; flex-wrap: wrap; }

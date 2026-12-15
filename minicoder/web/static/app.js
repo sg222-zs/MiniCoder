@@ -236,7 +236,7 @@ const shorten = (path) => (path.startsWith(cwd + "/") ? path.slice(cwd.length + 
 
 // the one argument that says what a call is about
 function what(args) {
-  const value = args.command ?? args.file_path ?? args.pattern ?? args.query ?? args.task ?? args.path ?? args.name
+  const value = args.command ?? args.file_path ?? args.url ?? args.pattern ?? args.query ?? args.task ?? args.path ?? args.name
     ?? (Array.isArray(args.tasks) ? args.tasks.map((t) => t.name ?? t.task).join("、") : Object.values(args)[0]);
   return value === undefined ? "" : shorten(typeof value === "string" ? value : JSON.stringify(value));
 }
@@ -283,6 +283,12 @@ function diffView(text) {
   }));
 }
 
+function alwaysLabel(rule) {
+  const [tool] = rule.split(":", 1), pattern = rule.slice(tool.length + 1);
+  if (!pattern) return `总是允许 ${tool}`;
+  return tool === "bash" ? "总是允许这条命令" : `总是允许 ${tool} ${pattern}`;
+}
+
 function approvalCard(e) {
   const decide = (decision) => () => {
     if (!send({ type: "approval_response", request_id: e.request_id, decision })) return;
@@ -290,13 +296,19 @@ function approvalCard(e) {
   };
   const button = (label, decision, props = {}) => el("button", { type: "button", onclick: decide(decision), ...props }, label);
   const title = e.preview ? `要修改 ${shorten(e.arguments.file_path)}，可以吗？`
-    : e.name === "bash" ? "要运行这条命令，可以吗？" : `要使用 ${e.name}，可以吗？`;
+    : e.name === "bash" ? "要运行这条命令，可以吗？"
+    : e.name === "web_fetch" ? "要打开这个网页，可以吗？"
+    : e.outside ? `${e.name} 要访问工作目录以外的文件，可以吗？` : `要使用 ${e.name}，可以吗？`;
+  // the rule the answer would add. Absent in logs of older versions, null if
+  // there is none: then the button would promise more than it does
+  const rule = e.always === undefined ? e.name : e.always;
   const card = el("div", { className: "approval", role: "group", "aria-label": title },
     el("p", {}, title),
+    ...(e.outside && e.preview ? [el("p", { className: "warning" }, "这个文件在工作目录以外")] : []),
     e.preview ? diffView(e.preview) : el("pre", {}, describe(e.arguments)),
     el("div", { className: "row" },
       button("允许一次", "once", { className: "main" }),
-      button(`总是允许 ${e.name}`, "always", { title: `以后所有会话都不再询问 ${e.name}` }),
+      ...(rule ? [button(alwaysLabel(rule), "always", { title: `以后所有会话都不再询问。添加规则：${rule}` })] : []),
       button("拒绝", "deny")));
   card.dataset.what = `${e.name} ${what(e.arguments)}`;
   return card;

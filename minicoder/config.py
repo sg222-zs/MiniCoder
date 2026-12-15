@@ -94,6 +94,12 @@ class Config:
     autosave: bool = False
     # I: AGENTS.md from the git root down to cwd, in the system prompt
     project_doc: bool = False
+    # K: web_fetch, and web_search if a search service is configured
+    web: bool = False
+    search: str = "off"  # off | tavily | searxng
+    searxng_url: str | None = None
+    # K: read_document for PDF, Word and Excel files
+    docs: bool = False
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -134,4 +140,8 @@ class Config:
             background=_flag("MINICODER_BACKGROUND"),
             autosave=_flag("MINICODER_AUTOSAVE"),
             project_doc=_flag("MINICODER_PROJECT_DOC"),
+            web=_flag("MINICODER_WEB"),
+            search=_choice("MINICODER_SEARCH", "off", ("off", "tavily", "searxng")),
+            searxng_url=(os.getenv("MINICODER_SEARXNG_URL") or "").strip() or None,
+            docs=_flag("MINICODER_DOCS"),
         )
