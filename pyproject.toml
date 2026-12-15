@@ -40,10 +40,12 @@ packages = ["corecoder"]
 
 [project.optional-dependencies]
 litellm = ["litellm>=1.60.0,<2.0.0"]
-dev = ["pytest>=7.0", "ruff>=0.9.0"]
+web = ["fastapi>=0.110", "uvicorn>=0.29", "websockets>=12.0"]
+dev = ["pytest>=7.0", "ruff>=0.9.0", "corecoder[web]"]
 
 [project.scripts]
 corecoder = "corecoder.cli:main"
+corecoder-web = "corecoder.web.app:main"
 
 [project.urls]
 Homepage = "https://github.com/he-yufeng/CoreCoder"

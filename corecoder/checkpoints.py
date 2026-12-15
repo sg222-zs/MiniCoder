@@ -5,6 +5,10 @@ pops the latest one and restores the previous bytes (or removes the file if
 it did not exist). The stack persists to ~/.corecoder/checkpoints.json so
 /undo still reaches back into earlier sessions after a restart. Bash side
 effects are not tracked, only the two file-writing tools.
+
+A --serve session with autosave keeps its own stack instead (use_session), so
+undo in one conversation cannot revert what another one did, and the web UI
+can show what a conversation changed (changed_files).
 """
 
 import base64
@@ -29,17 +33,14 @@ def _encode(data: bytes | None) -> str | None:
     return base64.b64encode(data).decode("ascii") if data is not None else None
 
 
-def _ensure_loaded() -> None:
-    global _loaded
-    if _loaded:
-        return
-    _loaded = True
+def _read(file: Path) -> list[_Checkpoint]:
+    stack: list[_Checkpoint] = []
     try:
-        entries = json.loads(CHECKPOINTS_FILE.read_text(encoding="utf-8"))
+        entries = json.loads(file.read_text(encoding="utf-8"))
         for e in entries:
             prior = e["prior"]
             after = e.get("after")
-            _stack.append(_Checkpoint(
+            stack.append(_Checkpoint(
                 e["path"],
                 base64.b64decode(prior) if prior is not None else None,
                 base64.b64decode(after) if after is not None else None,
@@ -47,6 +48,36 @@ def _ensure_loaded() -> None:
     except (OSError, ValueError, KeyError, TypeError):
         # a missing or corrupt stack just means nothing to undo
         pass
+    return stack
+
+
+def _ensure_loaded() -> None:
+    global _loaded
+    if _loaded:
+        return
+    _loaded = True
+    _stack.extend(_read(CHECKPOINTS_FILE))
+
+
+def session_file(session_id: str) -> Path:
+    return CHECKPOINTS_FILE.parent / "checkpoints" / f"{session_id}.json"
+
+
+def use_session(session_id: str) -> None:
+    """From now on this process records and undoes in the session's own stack."""
+    global CHECKPOINTS_FILE, _loaded
+    CHECKPOINTS_FILE = session_file(session_id)
+    _stack.clear()
+    _loaded = False
+
+
+def changed_files(session_id: str) -> dict[str, bytes | None]:
+    """Every file the session has changed -> its bytes before the first change
+    (None: it did not exist). Reads the disk, so another process can ask."""
+    originals: dict[str, bytes | None] = {}
+    for checkpoint in _read(session_file(session_id)):
+        originals.setdefault(checkpoint.path, checkpoint.prior)
+    return originals
 
 
 def _save() -> None:

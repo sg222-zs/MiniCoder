@@ -9,6 +9,7 @@ engine this way; `echo '{"type": "user_message", "text": "hi"}' | corecoder
     {"type": "approval_response", "request_id": "...", "decision": "once|always|deny"}
     {"type": "interrupt"}                          stop the running turn
     {"type": "set_plan_mode", "enabled": true}     at once, also mid-turn
+    {"type": "set_model", "model": "..."}          from the next model call on
     {"type": "undo"}                               after the turns queued before it
     {"type": "shutdown"}                           interrupt, then exit
 
@@ -80,8 +81,9 @@ class Server:
 
     # -- main thread ---------------------------------------------------------------
 
-    def run(self, agent, runner=None, after_turn=None, **info) -> int:
-        """Serve until shutdown or the end of stdin. Returns the exit code."""
+    def run(self, agent, runner=None, save=None, **info) -> int:
+        """Serve until shutdown or the end of stdin. Returns the exit code.
+        save() runs after every turn and returns the session ID if it worked."""
         self._agent, self._runner = agent, runner
         agent.check_interrupt = self.check
         handlers = {
@@ -97,8 +99,8 @@ class Server:
                     self.events.emit("undo_finished", message=undo(), remaining=pending())
                     continue
                 self._turn(command["text"])
-                if after_turn is not None:
-                    after_turn()
+                if save is not None and (session_id := save()):
+                    self.events.emit("session_saved", session_id=session_id)
         except KeyboardInterrupt:
             self._exit_code = 130  # Ctrl+C in a terminal, with no turn to stop
         finally:
@@ -255,6 +257,12 @@ class Server:
                 return "set_plan_mode needs a boolean 'enabled'"
             self._agent.plan_mode = command["enabled"]
             self.events.emit("plan_mode_changed", enabled=command["enabled"])
+        elif kind == "set_model":
+            model = command.get("model")
+            if not isinstance(model, str) or not model.strip():
+                return "set_model needs a non-empty 'model' string"
+            self._agent.llm.model = model.strip()
+            self.events.emit("model_changed", model=model.strip())
         elif kind == "undo":
             self._commands.put({"type": kind})
         elif kind == "shutdown":

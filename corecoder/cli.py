@@ -17,7 +17,7 @@ from rich.console import Console
 from rich.markdown import Markdown
 from rich.panel import Panel
 
-from . import __version__
+from . import __version__, checkpoints
 from .agent import Agent
 from .background import BackgroundManager
 from .config import Config
@@ -465,18 +465,19 @@ def _serve(server: Server, agent: Agent, runner, config: Config, saved: SavedSes
         return server.run(agent, runner, session_id=None)
     # the client hears the ID before the first turn, so it can list the session
     session_id = saved.session_id if saved is not None else _new_session_id()
-    return server.run(agent, runner, after_turn=lambda: _autosave(agent, session_id), session_id=session_id)
+    checkpoints.use_session(session_id)
+    return server.run(agent, runner, save=lambda: _autosave(agent, session_id), session_id=session_id)
 
 
 def _autosave(agent: Agent, session_id: str | None) -> str | None:
-    """Save after a turn, however it ended. Returns the ID to use next time."""
+    """Save after a turn, however it ended. Returns the session ID, or None if nothing was saved."""
     if not agent.messages:
-        return session_id
+        return None
     try:
         return save_session(agent.messages, agent.llm.model, session_id, cwd=os.getcwd())
     except (OSError, ValueError, TypeError) as e:
         err_console.print(f"Autosave failed: {e}", style="yellow", markup=False)
-        return session_id
+        return None
 
 
 def _write_stats(path: str, report: dict) -> None:
@@ -921,7 +922,7 @@ def _repl(agent: Agent, config: Config, *, session_id: str | None = None):
             # keep the REPL alive no matter what chat() throws
             console.print(f"\n[red]Error: {e}[/red]")
         if config.autosave:
-            session_id = _autosave(agent, session_id)
+            session_id = _autosave(agent, session_id) or session_id
 
 
 def _mcp(arg: str):

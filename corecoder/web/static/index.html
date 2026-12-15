@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>CoreCoder</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='4' fill='%232b5fd9'/%3E%3Cpath d='M4.5 5 7.5 8l-3 3M8.5 11h3' stroke='white' stroke-width='1.5' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/style.css">
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body>
+  <aside id="sidebar" aria-label="会话">
+    <div class="side-head">
+      <strong id="project">CoreCoder</strong>
+      <button id="new-session" type="button">新对话</button>
+    </div>
+    <nav id="sessions"></nav>
+  </aside>
+
+  <main>
+    <header id="topbar">
+      <button id="toggle-sidebar" class="quiet" type="button" aria-controls="sidebar" aria-expanded="false">会话</button>
+      <span id="cwd"></span>
+      <button id="toggle-changes" class="quiet" type="button" aria-controls="changes" hidden></button>
+    </header>
+
+    <div id="scroll">
+      <div id="log" role="log" aria-label="对话"></div>
+      <p id="empty" hidden>想让它做什么？它会在这个目录里读代码、改文件、跑命令，改动之前先问你。</p>
+    </div>
+
+    <div id="notice" role="alert" hidden><span></span><button type="button" hidden></button></div>
+
+    <form id="composer">
+      <button id="run-plan" type="button" hidden>按这个计划执行</button>
+      <div class="box">
+        <textarea id="input" rows="1" placeholder="输入消息，Enter 发送，Shift+Enter 换行" aria-label="消息"></textarea>
+        <div class="row">
+          <input id="model" list="models" aria-label="模型" title="模型，改完按 Enter" spellcheck="false" autocomplete="off">
+          <datalist id="models"></datalist>
+          <label id="plan" title="只读调查并给出计划，不做任何改动"><input type="checkbox"> 计划模式</label>
+          <span id="usage"></span>
+          <button id="send" type="submit">发送</button>
+        </div>
+      </div>
+    </form>
+  </main>
+
+  <aside id="changes" aria-label="文件改动" hidden>
+    <div class="side-head">
+      <strong>文件改动</strong>
+      <button id="undo" class="quiet" type="button">撤销上一处</button>
+      <button id="close-changes" class="quiet" type="button">收起</button>
+    </div>
+    <div id="files"></div>
+  </aside>
+
+  <dialog id="confirm">
+    <p>当前回复还没结束，切换会话会中断它。</p>
+    <div class="row"><button type="button" value="yes">中断并切换</button><button type="button" value="" class="quiet">留在这里</button></div>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>
