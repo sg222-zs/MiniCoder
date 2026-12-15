@@ -191,8 +191,9 @@ class Agent:
 
             # tool calls -> execute (parallel when multiple, like Claude Code's
             # StreamingToolExecutor which runs independent tools concurrently)
+            request = resp.message
             try:
-                self.messages.append(resp.message)
+                self.messages.append(request)
                 if len(resp.tool_calls) == 1:
                     tc = resp.tool_calls[0]
                     self._announce(tc, on_tool)
@@ -217,7 +218,10 @@ class Agent:
             except KeyboardInterrupt:
                 # Ctrl+C mid-execution would leave the assistant tool_calls
                 # message without replies, poisoning the next request; backfill
-                self._answer_pending_tool_calls(resp.tool_calls)
+                # unless it came before the append above: replies to calls the
+                # history does not contain would poison it just the same
+                if any(m is request for m in self.messages):
+                    self._answer_pending_tool_calls(resp.tool_calls)
                 raise
 
             # compress if tool outputs are big
@@ -447,8 +451,6 @@ class Agent:
         answered = set()
         for m in reversed(self.messages):
             if m.get("role") != "tool":
-                if not m.get("tool_calls"):
-                    return  # interrupted before the calls entered the history
                 break
             answered.add(m.get("tool_call_id"))
         for tc in tool_calls:

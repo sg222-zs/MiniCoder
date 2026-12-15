@@ -137,6 +137,23 @@ def test_a_reused_call_id_still_gets_its_reply():
     assert [m["content"] for m in agent.messages if m["role"] == "tool"] == ["fine", "[interrupted]"]
 
 
+def test_interrupt_before_the_calls_enter_the_history():
+    """The moment between receiving a reply and recording it: the last calls in
+    the history are then those of the round before, which are all answered."""
+    class History(list):
+        def append(self, message):
+            if message.get("tool_calls") and len(message["tool_calls"]) == 3:
+                raise KeyboardInterrupt
+            super().append(message)
+
+    agent = Agent(llm=ScriptedLLM([calls("read_file"), calls("read_file", "grep", "read_file")]),
+                  tools=[_Tool(), _Tool("grep")])
+    agent.messages = History()
+    with pytest.raises(KeyboardInterrupt):
+        agent.chat("go")
+    assert [m["role"] for m in agent.messages] == ["user", "assistant", "tool"]
+
+
 def test_round_limit_and_errors_end_the_turn():
     _, events = run([calls("read_file"), calls("read_file")], [_Tool()], max_rounds=2)
     assert events[-1]["status"] == "max_rounds"

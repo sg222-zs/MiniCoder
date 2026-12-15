@@ -74,14 +74,14 @@ class _RecordingLLM(ScriptedLLM):
 
 def test_start_returns_at_once_and_the_result_is_collected_once(manager, tmp_path):
     began = time.monotonic()
-    task = manager.start("sleep 0.5; echo finished", str(tmp_path))
-    assert time.monotonic() - began < 0.4
+    task = manager.start("sleep 2; echo finished", str(tmp_path))
+    assert time.monotonic() - began < 1.5
     assert [t.id for t in manager.running()] == ["bg_1"] and manager.collect() == []
 
     manager.wait_all()
     [notice] = manager.collect()
     assert notice.startswith(f"{NOTICE_PREFIX}bg_1: completed, exit code 0, ")
-    assert "Command: sleep 0.5; echo finished" in notice
+    assert "Command: sleep 2; echo finished" in notice
     assert notice.endswith("Output:\nfinished")
     assert str(task.log) in notice
     assert manager.collect() == [] and manager.tasks() == []
@@ -207,16 +207,19 @@ def test_subagents_get_the_plain_bash_tool_on_the_same_runner(manager):
 
 # --- the loop ----------------------------------------------------------------------
 
-def test_result_reaches_the_model_between_two_rounds(manager):
+def test_result_reaches_the_model_between_two_rounds(manager, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
     class _Wait(BashTool):
         name = "other_work"
 
         def execute(self, command: str) -> str:
+            (tmp_path / "go").touch()  # not before: the result must not arrive a round early
             manager.wait_all()
             return "did something else"
 
     llm = _RecordingLLM([
-        _bash("echo from-background"),
+        _bash("while [ ! -e go ]; do sleep 0.05; done; echo from-background"),
         LLMResponse(tool_calls=[ToolCall(id="o1", name="other_work", arguments={"command": "x"})]),
         LLMResponse(content="all done"),
     ])
@@ -229,7 +232,7 @@ def test_result_reaches_the_model_between_two_rounds(manager):
 
 
 def test_repl_style_turn_ends_without_waiting_and_delivers_next_turn(manager):
-    llm = _RecordingLLM([_bash("sleep 0.5; echo late"), LLMResponse(content="started"), LLMResponse(content="it passed")])
+    llm = _RecordingLLM([_bash("sleep 2; echo late"), LLMResponse(content="started"), LLMResponse(content="it passed")])
     agent = Agent(llm=llm, tools=[BackgroundBashTool(manager=manager)])
     assert agent.chat("run it") == "started"
     assert manager.running()
