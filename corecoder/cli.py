@@ -397,6 +397,7 @@ def main():
         # one-shot runs only recall: scripts and batch jobs should not
         # accumulate memories that make every later run behave differently
         memory=Memory(os.getcwd(), extract=not args.prompt, on_event=_show_memory_event) if config.memory else None,
+        safe_parallel=config.safe_parallel,
     )
     if args.goal is not None:
         try:

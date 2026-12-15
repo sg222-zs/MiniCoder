@@ -44,7 +44,7 @@ def _sandbox_env_isolated(monkeypatch):
         "CORECODER_SANDBOX", "CORECODER_SANDBOX_IMAGE", "CORECODER_SANDBOX_NETWORK",
         "CORECODER_CODE_SEARCH", "CORECODER_REPO_MAP",
         "CORECODER_GOAL_MAX_BLOCKS", "CORECODER_JUDGE_MODEL", "CORECODER_MEMORY",
-        "CORECODER_SKILLS",
+        "CORECODER_SKILLS", "CORECODER_SAFE_PARALLEL",
     ):
         monkeypatch.delenv(name, raising=False)
 

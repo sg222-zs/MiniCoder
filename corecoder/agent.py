@@ -22,6 +22,10 @@ from .tools.base import Tool
 from .tools.load_skill import LoadSkillTool
 from .tools.todo import TodoWriteTool
 
+# todo_write asks for no consent, but each call replaces the whole list: two in
+# one batch must land in call order, so it does not count as safe to parallelize
+PARALLEL_SAFE = Permission.READ_ONLY - {"todo_write"}
+
 
 class Agent:
     def __init__(
@@ -35,6 +39,7 @@ class Agent:
         repo_map: str | None = None,
         goal=None,
         memory=None,
+        safe_parallel: bool = False,
     ):
         self.llm = llm
         self.tools = tools if tools is not None else ALL_TOOLS
@@ -44,6 +49,7 @@ class Agent:
         self.messages: list[dict] = []
         self.context = ContextManager(max_tokens=max_context_tokens)
         self.max_rounds = max_rounds
+        self.safe_parallel = safe_parallel  # only read-only calls of a batch overlap
         # the skill catalog follows the load_skill tool, so a sub-agent that
         # inherits the tool (research mode included) also sees the catalog
         skills = next((t for t in self.tools if isinstance(t, LoadSkillTool)), None)
@@ -227,14 +233,14 @@ class Agent:
             return f"Error executing {tc.name}: {e}"
 
     def _exec_tools_parallel(self, tool_calls, on_tool=None) -> list[str]:
-        """Run multiple tool calls concurrently using threads.
+        """Run multiple tool calls, concurrently where allowed.
 
         This is inspired by Claude Code's StreamingToolExecutor which starts
         executing tools while the model is still generating.  We simplify to:
         when the model returns N tool calls at once, run them in parallel.
+        With safe_parallel only neighbouring read-only calls overlap; see
+        _exec_in_segments.
         """
-        from .tools.bash import get_tracked_cwd, set_tracked_cwd
-
         for tc in tool_calls:
             if on_tool:
                 on_tool(tc.name, tc.arguments)
@@ -242,6 +248,51 @@ class Agent:
         # hooks and consent are settled up front on this thread: prompting
         # from pool workers would interleave several prompts on one terminal
         results = [self._pre_hooks(tc) or self._permit(tc) for tc in tool_calls]
+        pending = [i for i, refusal in enumerate(results) if refusal is None]
+        if self.safe_parallel:
+            self._exec_in_segments(tool_calls, pending, results)
+            return results
+        self._exec_pool(tool_calls, pending, results)
+        for i in pending:
+            self._post_hooks(tool_calls[i], results[i])
+        return results
+
+    def _exec_in_segments(self, tool_calls, pending, results) -> None:
+        """Keep the model's order around every call that changes something.
+
+        [read, read, edit, bash, read] runs as (read | read), edit, bash, read:
+        consecutive read-only calls share the pool, anything else runs alone on
+        this thread, so `pip install` finishes before `pytest` starts and a
+        `cd` applies to the next command. PostToolUse hooks (a formatter, say)
+        fire before the next segment sees the files.
+        """
+        segments: list[list[int]] = []
+        for i in pending:
+            safe = tool_calls[i].name in PARALLEL_SAFE
+            if safe and segments and tool_calls[segments[-1][-1]].name in PARALLEL_SAFE:
+                segments[-1].append(i)
+            else:
+                segments.append([i])
+        try:
+            for segment in segments:
+                if len(segment) == 1:
+                    results[segment[0]] = self._exec_tool(tool_calls[segment[0]])
+                else:
+                    self._exec_pool(tool_calls, segment, results)
+                for i in segment:
+                    self._post_hooks(tool_calls[i], results[i])
+        except KeyboardInterrupt:
+            # earlier segments did happen: keep their real results, so the model
+            # does not redo them; chat() marks only the rest as interrupted
+            for tc, result in zip(tool_calls, results):
+                if result is not None:
+                    self.messages.append({"role": "tool", "tool_call_id": tc.id, "content": result})
+            raise
+
+    def _exec_pool(self, tool_calls, indices, results) -> None:
+        """Run the given calls on worker threads and fill in their results."""
+        from .tools.bash import get_tracked_cwd, set_tracked_cwd
+
         # the tracked cwd is thread-local, so pool workers would otherwise
         # start from the launch directory: hand the session cwd in, and merge
         # any cd back in call order so the batch behaves like a sequence
@@ -259,19 +310,12 @@ class Agent:
                 # sibling that merely inherited the base must not revert a cd
                 return i, out, cwd_after if cwd_after != base_cwd else None
 
-            futures = {
-                i: pool.submit(run, i, tc, session_cwd)
-                for i, tc in enumerate(tool_calls)
-                if results[i] is None
-            }
-            for i, future in futures.items():
+            futures = [pool.submit(run, i, tool_calls[i], session_cwd) for i in indices]
+            for future in futures:
                 i, results[i], worker_cwd = future.result()
                 if worker_cwd is not None:
                     session_cwd = worker_cwd
                     set_tracked_cwd(worker_cwd)
-        for i in futures:
-            self._post_hooks(tool_calls[i], results[i])
-        return results
 
     def _answer_pending_tool_calls(self, tool_calls):
         """Backfill a tool reply for every call that didn't get one.

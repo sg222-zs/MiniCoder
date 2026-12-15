@@ -40,7 +40,7 @@ Here the boundary of the simplification needs drawing clearly. Claude Code's con
 
 One is that it executes while generating. With the model still emitting later content, an already-formed tool call up front can start running, without waiting for the whole response to finish. CoreCoder dutifully waits for the model to finish this round and gets the complete tool-call list before it starts executing. Without this "speculative execution," what's saved is implementation complexity, what's lost is a little latency.
 
-Two is that it distinguishes whether a tool is safe to run concurrently. In public teardowns Claude Code tags each tool with an `isConcurrencySafe`: read-only tools (read a file, search) can be run concurrently with confidence, while write tools (edit a file, run a command) need care. CoreCoder doesn't make this distinction; it throws a batch of tool calls into the thread pool all at once, regardless of whether they read or write.
+Two is that it distinguishes whether a tool is safe to run concurrently. In public teardowns Claude Code tags each tool with an `isConcurrencySafe`: read-only tools (read a file, search) can be run concurrently with confidence, while write tools (edit a file, run a command) need care. CoreCoder doesn't make this distinction; by default it throws a batch of tool calls into the thread pool all at once, regardless of whether they read or write. (This fork adds a switch: with `CORECODER_SAFE_PARALLEL=1` only neighbouring read-only calls overlap, and writes run alone, in order.)
 
 The second point isn't just "a missing optimization," it hides a real problem.
 
@@ -73,7 +73,7 @@ I pull this passage out on its own because it's a particularly good teaching poi
 
 ## Sub-agents: spawning a clone of yourself
 
-The `agent` tool (`corecoder/tools/agent.py`, 244 lines) solves a different problem. Some subtasks are heavy, say "go over this unfamiliar codebase and tell me how authentication is implemented." If the main agent does this itself, it has to read a pile of files and run a bunch of searches, and all that intermediate process piles into the main conversation's window; by the time it's figured things out, the window is nearly stuffed with exploration garbage and the real task has no room left.
+The `agent` tool (`corecoder/tools/agent.py`, 245 lines) solves a different problem. Some subtasks are heavy, say "go over this unfamiliar codebase and tell me how authentication is implemented." If the main agent does this itself, it has to read a pile of files and run a bunch of searches, and all that intermediate process piles into the main conversation's window; by the time it's figured things out, the window is nearly stuffed with exploration garbage and the real task has no room left.
 
 The sub-agent's idea is: dispatch a clone with its own independent context to do this heavy work, let it churn in its own window, and hand back only a distilled conclusion when done. The main agent's window stays clean throughout, with just one extra line, "authentication is implemented this way."
 

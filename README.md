@@ -9,7 +9,7 @@
 [![Tests](https://github.com/sg222-zs/code-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/sg222-zs/code-agent/actions)
 [![Python](https://img.shields.io/badge/python-3.10+-blue)](https://python.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![engine](https://img.shields.io/badge/engine-2123_LoC-blue)](article/00-index_EN.md)
+[![engine](https://img.shields.io/badge/engine-2160_LoC-blue)](article/00-index_EN.md)
 
 </div>
 
@@ -35,7 +35,8 @@ The package and command keep the name `corecoder`, so upstream changes can still
 | B | **Cross-session memory**: one file per memory, relevance-based recall each turn, extraction with secret filtering | `CORECODER_MEMORY=1` | ✅ done |
 | E | **Skills on demand**: only each skill's name and description go into the system prompt; the read-only `load_skill` tool returns the full `SKILL.md` from `~/.corecoder/skills/` or `<project>/.corecoder/skills/` | `CORECODER_SKILLS=1` | ✅ done |
 | H | **Pre-request cost check**: before each call, the worst case (estimated input plus the output cap, at the serving model's price) is added to what was already spent; over budget means the request is not sent | `CORECODER_MAX_COST_USD` | ✅ done |
-| F, G | Background tasks, read/write-aware parallelism | various | optional |
+| G | **Read/write-aware parallelism**: in a batch of tool calls only neighbouring read-only ones overlap; everything else runs alone, in the model's order | `CORECODER_SAFE_PARALLEL=1` | ✅ done |
+| F | Background tasks | — | optional |
 
 After the features, an evaluation phase compares switch combinations on a self-built task set and a fixed SWE-bench sample. The design, trade-offs and implementation notes for each item are in [docs/改造方案.md](docs/改造方案.md).
 
@@ -83,7 +84,7 @@ MIT. The original CoreCoder is © 2026 Yufeng He; the changes in this repository
 
 | | CoreCoder | Claude Code | aider | nanoGPT |
 |---|---|---|---|---|
-| Lines of code | ~2,123 engine / 6,442 total | hundreds of thousands (closed) | tens of thousands of Python | ~600 (two files) |
+| Lines of code | ~2,160 engine / 6,491 total | hundreds of thousands (closed) | tens of thousands of Python | ~600 (two files) |
 | Time to read it all | one afternoon | can't (closed) | a few days of slogging | one afternoon |
 | Breakpoint, change, rerun? | yes, every line | no | yes, but there's a lot | yes |
 | What it's for | understand one, then fork your own | production coding assistant | terminal pair-programming | minimal GPT for teaching |
@@ -94,7 +95,7 @@ The nanoGPT column is there as a reference point: minimal, readable, but it teac
 
 I've always felt coding agents get talked about as if they were arcane. Strip a tool like Claude Code or Cursor all the way down and the core is a `while` loop wrapped around a large model, plus seven or eight tools that let it actually do things. The hard part was never the loop; it's everything the loop has to cope with once it meets the real world. CoreCoder is the minimal version that writes that core out honestly.
 
-The engine (loop, model interface, context, tools, sessions) is 2,123 lines once you drop blank lines and comments. Counting the outer CLI, config and packaging too, the whole package is 33 files: 6,442 physical lines, 5,406 net, every one short enough to read in a single sitting. The growth since the original 1,161-line snapshot went into visible features: plan mode, hooks and checkpoints, each documented below.
+The engine (loop, model interface, context, tools, sessions) is 2,160 lines once you drop blank lines and comments. Counting the outer CLI, config and packaging too, the whole package is 33 files: 6,491 physical lines, 5,446 net, every one short enough to read in a single sitting. The growth since the original 1,161-line snapshot went into visible features: plan mode, hooks and checkpoints, each documented below.
 
 And it really runs: reads and writes files, executes shell, spawns sub-agents, compacts context in three tiers, and tells you the tokens and dollars a run burned whenever you ask. Anything that would mutate your disk or run a command stops for your consent first. The offline suite runs on Linux, macOS and Windows, with a separate opt-in live smoke test. But the point of it running isn't to become your daily driver. It runs so the walkthrough can't lie: a reference that shows how an agent works has to actually work.
 

@@ -86,6 +86,8 @@ class Config:
     memory: bool = False
     # E: skills catalog in the system prompt, full SKILL.md via load_skill
     skills: bool = False
+    # G: in a batch of tool calls, only neighbouring read-only ones run in parallel
+    safe_parallel: bool = False
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -122,4 +124,5 @@ class Config:
             judge_model=(os.getenv("CORECODER_JUDGE_MODEL") or "").strip() or None,
             memory=_flag("CORECODER_MEMORY"),
             skills=_flag("CORECODER_SKILLS"),
+            safe_parallel=_flag("CORECODER_SAFE_PARALLEL"),
         )
