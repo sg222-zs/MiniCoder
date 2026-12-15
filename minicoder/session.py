@@ -357,7 +357,7 @@ def load_session(session_id: str) -> tuple[list[dict], str] | None:
 
 def list_sessions(
     query: str = "", *, cwd: Path | None = None, search_content: bool = False,
-    pinned: bool = False, limit: int | None = 20,
+    pinned: bool = False, limit: int | None = 20, include_cwd: bool = False,
 ) -> list[dict]:
     """List matching sessions, with pinned sessions ahead of recent filenames."""
     query = query.strip().casefold()
@@ -397,6 +397,8 @@ def list_sessions(
             "saved_at": saved.saved_at,
             "preview": preview,
         })
+        if include_cwd:
+            record["cwd"] = saved.cwd
         sessions.append((saved.pinned_at is not None, f.stem, record))
 
     sessions.sort(key=lambda item: (item[0], item[1]), reverse=True)

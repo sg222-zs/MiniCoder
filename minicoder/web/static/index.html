@@ -10,17 +10,17 @@
   <script type="module" src="/static/app.js"></script>
 </head>
 <body>
-  <aside id="sidebar" aria-label="会话">
+  <aside id="sidebar" aria-label="项目和对话">
     <div class="side-head">
-      <strong id="project">MiniCoder</strong>
       <button id="new-session" type="button">新对话</button>
+      <button id="open-folder" type="button">打开文件夹</button>
     </div>
-    <nav id="sessions"></nav>
+    <nav id="projects"></nav>
   </aside>
 
   <main>
     <header id="topbar">
-      <button id="toggle-sidebar" class="quiet" type="button" aria-controls="sidebar" aria-expanded="false">会话</button>
+      <button id="toggle-sidebar" class="quiet" type="button" aria-controls="sidebar" aria-expanded="false">项目</button>
       <span id="cwd"></span>
       <button id="toggle-changes" class="quiet" type="button" aria-controls="changes" hidden></button>
     </header>
@@ -60,6 +60,19 @@
     <div id="files"></div>
   </aside>
 
+  <dialog id="folders" aria-labelledby="folders-title">
+    <h2 id="folders-title">打开文件夹</h2>
+    <form id="folder-form" class="row">
+      <input id="folder-path" aria-label="文件夹路径" spellcheck="false" autocomplete="off">
+      <button type="submit">转到</button>
+    </form>
+    <p id="folder-error" class="status bad" role="alert" hidden></p>
+    <div id="folder-list"></div>
+    <div class="row">
+      <button id="folder-open" class="main" type="button">打开这个文件夹</button>
+      <button id="folder-cancel" class="quiet" type="button">取消</button>
+    </div>
+  </dialog>
   <dialog id="confirm">
     <p></p>
     <div class="row"><button type="button" value="yes"></button><button type="button" value="" class="quiet"></button></div>

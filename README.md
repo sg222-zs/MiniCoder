@@ -14,6 +14,7 @@ This is a learning project: the core features of tools like Codex and Claude Cod
 
 **Everyday use**
 - **Web page**: streaming chat, approvals with diffs, interrupts at any moment, a session list and a file changes panel. It picks up where it was after a reload or a lost connection
+- **Projects**: open any folder from the page; conversations are grouped by project, and you can switch at any time
 - **Plan mode**: investigate read-only, present a plan, execute once you agree
 - **Undo**: revert the agent's file changes step by step
 - **Sessions**: autosave, resume, fork, search, export
@@ -48,7 +49,7 @@ export MINICODER_BASE_URL=https://api.deepseek.com
 export MINICODER_MODEL=deepseek-flash
 ```
 
-Then, in your project's directory:
+Then, in your project's directory (the page can open other folders later):
 
 ```bash
 minicoder-web                                 # web page, opens your browser
@@ -181,7 +182,7 @@ python -m pytest tests/ -q        # no internet, no API key; sandbox tests are s
 ruff check minicoder tests
 ```
 
-Next up: project management, image and document uploads, document search, parallel sessions, and an evaluation task set. [Section 13 of the plan](docs/mini桌面版方案.md#13-进度) tracks progress.
+Next up: image and document uploads, document search, parallel sessions, and an evaluation task set. [Section 13 of the plan](docs/mini桌面版方案.md#13-进度) tracks progress.
 
 ## License
 

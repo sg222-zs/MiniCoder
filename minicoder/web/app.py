@@ -1,4 +1,4 @@
-"""The web server behind the page: static files, two JSON reads, one WebSocket.
+"""The web server behind the page: static files, a few JSON requests, one WebSocket.
 
 Who may connect matters here, because this server runs commands. It listens
 on 127.0.0.1 only, but that is not enough: any website open in the user's
@@ -23,8 +23,8 @@ from pathlib import Path
 
 from .. import checkpoints
 from ..llm import PRICING_FILE
-from ..session import list_sessions
 from ..tools.edit import unified_diff
+from . import projects
 from .engine import Engine, coalesce
 
 STATIC = Path(__file__).parent / "static"
@@ -79,9 +79,20 @@ def create_app(token: str, port: int, engine: Engine | None = None):
     async def page():
         return FileResponse(STATIC / "index.html")
 
-    @app.get("/api/sessions")
-    def sessions():  # not async: it reads files, so FastAPI runs it on a thread
-        return list_sessions(cwd=Path.cwd(), limit=200)
+    @app.get("/api/projects")
+    def list_projects():  # not async: it reads files, so FastAPI runs it on a thread
+        return projects.list_projects(engine.cwd)
+
+    @app.delete("/api/projects")
+    def remove_project(path: str):
+        projects.remove(path)
+
+    @app.get("/api/folders")
+    def folders(path: str = "~"):
+        try:
+            return projects.list_folders(path)
+        except ValueError as e:
+            raise HTTPException(404, str(e)) from e
 
     @app.get("/api/changes")
     def changes(session_id: str):
@@ -105,7 +116,7 @@ def create_app(token: str, port: int, engine: Engine | None = None):
             return
         try:
             await engine.ensure_started()
-        except OSError as e:
+        except (OSError, ValueError) as e:
             await ws.send_json({"type": "problem", "message": f"cannot start the engine: {e}"})
 
         async def send_events():
@@ -141,7 +152,7 @@ async def _send_events(ws, engine: Engine, hello: dict) -> None:
             stream, after = engine.stream, 0
             await ws.send_json({
                 "type": "reset", "stream": stream, "session_id": engine.session_id,
-                "cwd": str(Path.cwd()), "models": _priced_models(),
+                "cwd": engine.cwd, "models": _priced_models(),
             })
         elif after < len(engine.log):
             events = engine.log[after:]
@@ -159,11 +170,11 @@ async def _receive(ws, engine: Engine) -> None:
     kind = command.get("type") if isinstance(command, dict) else None
     problem = None
     if kind == "open_session":
-        session_id = command.get("session_id")
+        session_id, project = command.get("session_id"), command.get("project")
         try:
-            if session_id is not None and not isinstance(session_id, str):
-                raise ValueError("session_id must be a string")
-            await engine.open(session_id)
+            if any(value is not None and not isinstance(value, str) for value in (session_id, project)):
+                raise ValueError("session_id and project must be strings")
+            await engine.open(session_id, project)
         except (OSError, ValueError) as e:
             problem = f"cannot open this session: {e}"
     elif kind in FORWARDED:
@@ -205,7 +216,7 @@ def session_changes(session_id: str) -> list[dict]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="minicoder-web", description="Local web page for minicoder, in this directory.")
+    parser = argparse.ArgumentParser(prog="minicoder-web", description="Local web page for minicoder. Starts in this directory; others can be opened on the page.")
     parser.add_argument("--port", type=int, default=8765, help="Port on 127.0.0.1 (default: 8765; 0 picks a free one)")
     parser.add_argument("--no-open", action="store_true", help="Only print the address, do not open a browser")
     args = parser.parse_args()

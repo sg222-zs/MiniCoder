@@ -19,6 +19,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from minicoder import checkpoints, session
 from minicoder.web import engine as engine_module
+from minicoder.web import projects
 from minicoder.web.app import create_app, session_changes
 from minicoder.web.engine import Engine, closing_events, coalesce, events_from_messages, load_history, save_history
 
@@ -37,7 +38,9 @@ def home(tmp_path, monkeypatch):
         monkeypatch.setenv(name, str(tmp_path / "home"))
     monkeypatch.setattr(session, "SESSIONS_DIR", base / "sessions")
     monkeypatch.setattr(engine_module, "LOG_DIR", base / "web")
+    monkeypatch.setattr(projects, "PROJECTS_FILE", base / "web" / "projects.json")
     monkeypatch.setattr(checkpoints, "CHECKPOINTS_FILE", base / "checkpoints.json")
+    (tmp_path / "home").mkdir()
     work = tmp_path / "work"
     work.mkdir()
     monkeypatch.chdir(work)
@@ -124,16 +127,17 @@ def test_page_is_served_with_a_strict_policy(client):
 
 
 def test_api_needs_the_token(client):
-    assert client.get("/api/sessions").status_code == 401
-    assert client.get("/api/sessions", headers={"authorization": "Bearer wrong"}).status_code == 401
-    assert client.get("/api/sessions", headers={"authorization": f"Bearer {TOKEN}"}).json() == []
+    for method, path in (("GET", "/api/projects"), ("GET", "/api/folders"), ("DELETE", "/api/projects?path=/x")):
+        assert client.request(method, path).status_code == 401
+        assert client.request(method, path, headers={"authorization": "Bearer wrong"}).status_code == 401
+        assert client.request(method, path, headers={"authorization": f"Bearer {TOKEN}"}).status_code == 200
 
 
 def test_a_foreign_host_name_is_refused(client):
     """DNS rebinding: evil.com resolves to 127.0.0.1, so only the name gives it away."""
     good = {"authorization": f"Bearer {TOKEN}"}
     assert client.get("/", headers={"host": "evil.com:8765"}).status_code == 403
-    assert client.get("/api/sessions", headers={**good, "host": "evil.com:8765"}).status_code == 403
+    assert client.get("/api/projects", headers={**good, "host": "evil.com:8765"}).status_code == 403
 
 
 @pytest.mark.parametrize("headers", [
@@ -173,7 +177,7 @@ def test_approve_an_edit_see_the_diff_undo_it(client, replies, home):
         def get(path):
             return client.get(path, headers={"authorization": f"Bearer {TOKEN}"})
 
-        assert [s["id"] for s in get("/api/sessions").json()] == [session_id]
+        assert [s["id"] for s in get("/api/projects").json()[0]["sessions"]] == [session_id]
         (change,) = get(f"/api/changes?session_id={session_id}").json()
         assert (change["path"], change["status"]) == (str(home / "a.txt"), "modified")
         assert get("/api/changes?session_id=another").status_code == 404

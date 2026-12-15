@@ -25,6 +25,7 @@ from ..background import is_notice
 from ..context import ContextManager
 from ..events import tool_status
 from ..session import read_session
+from . import projects
 
 LOG_DIR = Path.home() / ".minicoder" / "web"
 _COLORS = re.compile(r"\x1b\[[0-9;]*m")  # with FORCE_COLOR set, rich colors even a pipe
@@ -51,6 +52,7 @@ class Engine:
         self.log: list[dict] = []  # log[i]["seq"] == i + 1
         self.stream = ""  # names this log; a new one means "forget what you have"
         self.session_id: str | None = None
+        self.cwd = os.path.realpath(os.getcwd())  # the project: where the child runs
         self.bell = asyncio.Event()  # rings once for every change, see _ring()
         self._proc: asyncio.subprocess.Process | None = None
         self._pump: asyncio.Task | None = None
@@ -64,11 +66,12 @@ class Engine:
 
     # -- the child process -----------------------------------------------------------
 
-    async def open(self, session_id: str | None = None) -> None:
-        """Switch to a saved session, or start a new one. Raises OSError or
-        ValueError, with the current session untouched, if it cannot be read."""
+    async def open(self, session_id: str | None = None, project: str | None = None) -> None:
+        """Switch to a saved session, or start a new one in `project` (default:
+        where we are). Raises OSError or ValueError, with the current session
+        untouched, if the session cannot be read or the folder not be opened."""
         async with self._lock:
-            await self._open(session_id)
+            await self._open(session_id, project)
 
     async def ensure_started(self) -> None:
         """For the first page that connects; later ones join what is there."""
@@ -76,12 +79,17 @@ class Engine:
             if not self.stream:
                 await self._open(None)
 
-    async def _open(self, session_id: str | None) -> None:
+    async def _open(self, session_id: str | None, project: str | None = None) -> None:
         # checked before the current child is stopped, read after it: it
         # may be this very session, with a turn to finish
         if session_id is not None:
-            session_id = (await asyncio.to_thread(read_session, session_id)).session_id
+            saved = await asyncio.to_thread(read_session, session_id)
+            # a conversation goes on where it was held, whatever the page says
+            session_id, project = saved.session_id, saved.cwd
+        cwd = await asyncio.to_thread(projects.resolve_folder, project or self.cwd)
         await self._stop()
+        self.cwd = cwd
+        await asyncio.to_thread(projects.touch, cwd)
         history = await asyncio.to_thread(load_history, session_id) if session_id else []
         self.log = [{**e, "seq": i} for i, e in enumerate(history, 1)]
         self.stream = uuid.uuid4().hex
@@ -93,7 +101,7 @@ class Engine:
         self._proc = await asyncio.create_subprocess_exec(
             *self._command, *argv,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            env=engine_env(),
+            env=engine_env(), cwd=self.cwd,
             # Ctrl+C in our terminal is for us; we then stop the child in order
             start_new_session=True,
         )

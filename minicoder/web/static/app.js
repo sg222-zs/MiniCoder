@@ -62,11 +62,12 @@ function send(command) {
   return true;
 }
 
-async function getJSON(path) {
-  const response = await fetch(path, { headers: { Authorization: `Bearer ${token()}` } });
+async function request(method, path) {
+  const response = await fetch(path, { method, headers: { Authorization: `Bearer ${token()}` } });
   if (!response.ok) throw new Error(`${path}: ${response.status}`);
   return response.json();
 }
+const getJSON = (path) => request("GET", path);
 
 // -- state of the open session ----------------------------------------------------
 
@@ -84,11 +85,12 @@ function reset(message) {
   changesClosed = covers.matches;
   notice("");
   $("usage").textContent = "";
-  $("project").textContent = cwd.split("/").pop() || cwd;
+  unfolded.delete(cwd); // folded or not before, the open project shows its conversations
   $("cwd").textContent = cwd;
   $("models").replaceChildren(...message.models.map((value) => el("option", { value })));
   showChanges([]);
-  refreshSessions();
+  drawProjects();
+  refreshProjects();
   updateControls();
 }
 
@@ -115,7 +117,7 @@ const handlers = {
     Object.assign(state, { mode: e.mode, sandbox: e.sandbox, sandboxProblem: e.sandbox_problem ?? "" });
     $("model").value = e.model;
     refreshChanges();
-    refreshSessions();
+    refreshProjects();
   },
   turn_started(e) {
     Object.assign(state, { running: true, sent: false, planned: false });
@@ -184,7 +186,7 @@ const handlers = {
     if (text) log.append(el("p", { className: e.status === "error" ? "status bad" : "status" }, text));
     if (state.live) refreshChanges();
   },
-  session_saved: () => refreshSessions(),
+  session_saved: () => refreshProjects(),
   plan_mode_changed(e) {
     state.plan = e.enabled;
     if (!e.enabled) state.planned = false;
@@ -210,7 +212,7 @@ const handlers = {
 function showStopped({ code, stderr }) {
   notice(`引擎进程退出了（退出码 ${code}）。${stderr ? `\n${stderr}` : ""}`, "重新启动", async () => {
     // a conversation without a finished turn has no file to resume
-    const saved = await getJSON("/api/sessions").catch(() => []);
+    const saved = (await getJSON("/api/projects").catch(() => [])).flatMap((p) => p.sessions);
     send({ type: "open_session", session_id: saved.some((s) => s.id === state.session) ? state.session : null });
   });
 }
@@ -338,26 +340,98 @@ function refresher(load) {
   };
 }
 
-const refreshSessions = refresher(async () => {
-  const sessions = await getJSON("/api/sessions");
-  const day = (offset) => new Date(Date.now() - offset * 864e5).toLocaleDateString("sv"); // sv: YYYY-MM-DD
-  const groups = new Map();
-  for (const s of sessions.sort((a, b) => b.saved_at.localeCompare(a.saved_at))) {
-    const date = s.saved_at.slice(0, 10);
-    const label = date === day(0) ? "今天" : date === day(1) ? "昨天" : "更早";
-    groups.set(label, [...(groups.get(label) ?? []), s]);
-  }
-  $("sessions").replaceChildren(...[...groups].flatMap(([label, items]) => [
-    el("h2", {}, label),
-    ...items.map((s) => {
+// -- projects: folders, with the conversations held in them
+
+const FEW = 8; // conversations shown until somebody asks for all
+const unfolded = new Map(), shownInFull = new Set(); // by path; what the user did to the list
+let projects = [];
+
+const refreshProjects = refresher(async () => {
+  projects = await getJSON("/api/projects");
+  drawProjects();
+});
+
+function drawProjects() {
+  $("projects").replaceChildren(...projects.map((p) => {
+    const current = p.path === cwd, open = unfolded.get(p.path) ?? current;
+    const name = el("button", { type: "button", className: "name", "aria-expanded": String(open), title: p.path,
+      onclick: () => { unfolded.set(p.path, !open); drawProjects(); focusProject(p.path); } }, p.exists ? p.name : `${p.name}（不存在）`);
+    const node = el("div", { className: `project${current ? " current" : ""}${p.exists ? "" : " missing"}` },
+      el("div", { className: "project-head" }, name,
+        ...(current ? [] : [el("button", { type: "button", className: "icon", title: "从列表移除。文件夹和对话都会保留",
+          "aria-label": `从列表移除 ${p.name}`, onclick: () => removeProject(p) }, "×")]),
+        ...(p.exists ? [el("button", { type: "button", className: "icon new", title: `在 ${p.name} 里新建对话`,
+          "aria-label": `在 ${p.name} 里新建对话`, onclick: () => openSession(null, p.path) }, "＋")] : [])),
+      ...(open ? [sessionList(p)] : []));
+    node.dataset.path = p.path;
+    return node;
+  }));
+}
+
+// the list is drawn anew, so the keyboard would lose its place
+const focusProject = (path) => [...$("projects").children].find((n) => n.dataset.path === path)?.querySelector(".name").focus();
+
+function sessionList({ path, exists, sessions }) {
+  const shown = shownInFull.has(path) ? sessions : sessions.slice(0, FEW);
+  // the open conversation is saved, and so listed, only after its first turn
+  const unsaved = path === cwd && !sessions.some((s) => s.id === state.session);
+  return el("div", { className: "sessions" },
+    ...(unsaved ? [el("button", { type: "button", "aria-current": "true", onclick: () => input.focus() }, "新对话")] : []),
+    ...shown.map((s) => {
       const name = s.title || s.preview || "（没有内容）";
-      const button = el("button", { type: "button", title: `${name}\n${s.saved_at}`, onclick: () => openSession(s.id) }, name);
+      const button = el("button", { type: "button", title: `${name}\n${s.saved_at}`, disabled: !exists, onclick: () => openSession(s.id) }, name);
       if (s.id === state.session) button.setAttribute("aria-current", "true");
       return button;
     }),
-  ]));
-  if (!sessions.length) $("sessions").append(el("p", {}, "这个目录里还没有会话。"));
-});
+    ...(shown.length < sessions.length ? [el("button", { type: "button", className: "more",
+      onclick: () => { shownInFull.add(path); drawProjects(); focusProject(path); } }, `显示全部 ${sessions.length} 个`)] : []),
+    ...(sessions.length || unsaved ? [] : [el("p", {}, "还没有对话")]));
+}
+
+async function removeProject({ path }) {
+  await request("DELETE", `/api/projects?path=${encodeURIComponent(path)}`).catch(() => toast("没能移除，稍后再试。"));
+  refreshProjects();
+}
+
+// A browser does not tell a page where a folder is, so the local server lists them.
+let folder = null, asked = 0;
+
+async function showFolder(path) {
+  const turn = ++asked;
+  const found = await getJSON(`/api/folders?path=${encodeURIComponent(path)}`).catch(() => null);
+  if (turn !== asked) return; // a later click was answered first
+  $("folder-error").hidden = Boolean(found);
+  $("folder-error").textContent = "打不开这个文件夹：路径不对、不存在，或者没有权限。";
+  if (!found) return;
+  folder = found;
+  $("folder-path").value = folder.path;
+  const go = (label, to) => el("button", { type: "button", onclick: () => showFolder(to) }, label);
+  const below = (name) => (folder.path.endsWith("/") ? folder.path : folder.path + "/") + name;
+  $("folder-list").replaceChildren(
+    ...(folder.parent === null ? [] : [go("↑ 上一级", folder.parent)]),
+    ...folder.folders.map((name) => go(name, below(name))),
+    ...(folder.folders.length ? [] : [el("p", {}, "这里没有子文件夹")]));
+  $("folder-list").scrollTop = 0;
+}
+
+$("open-folder").onclick = async () => {
+  toggleSidebar(false);
+  $("folders").showModal();
+  await showFolder("~");
+  $("folder-path").select();
+};
+$("folder-form").onsubmit = (e) => { e.preventDefault(); showFolder($("folder-path").value.trim() || "~"); };
+$("folder-cancel").onclick = () => $("folders").close();
+$("folder-open").onclick = async () => {
+  // what is in the field counts, also if nobody pressed "go"
+  const typed = $("folder-path").value.trim();
+  if (typed !== folder?.path) await showFolder(typed);
+  if (!folder || $("folder-path").value !== folder.path || !$("folder-error").hidden) return;
+  if (folder.contains_home && !(await confirmed(
+    "这个文件夹包含你的家目录，这里不能使用沙箱：命令会逐条询问，而文件工具可以不经询问读取里面的所有文件。建议打开具体的项目文件夹。", "仍然打开", "返回"))) return;
+  $("folders").close();
+  openSession(null, folder.path);
+};
 
 const refreshChanges = refresher(async () => {
   const session = state.session;
@@ -404,11 +478,12 @@ function toggleSidebar(open) {
 $("toggle-sidebar").onclick = (e) => { e.stopPropagation(); toggleSidebar(); };
 $("scroll").addEventListener("click", () => toggleSidebar(false));
 
-async function openSession(id) {
+// an id, or null for a new conversation in `project` (default: the current one)
+async function openSession(id, project = null) {
   toggleSidebar(false);
   if (!state || (id !== null && id === state.session && state.up)) return;
   if (state.running && !(await confirmed("当前回复还没结束，切换会话会中断它。", "中断并切换", "留在这里"))) return;
-  if (send({ type: "open_session", session_id: id })) input.focus();
+  if (send({ type: "open_session", session_id: id, project })) input.focus();
 }
 $("new-session").onclick = () => openSession(null);
 
@@ -530,7 +605,7 @@ function updateControls() {
   $("undo").disabled = running || !up;
   $("run-plan").hidden = running || sent || !planned;
   $("empty").hidden = log.childElementCount > 0;
-  document.title = (approvals.size ? "等待确认 · " : running ? "运行中 · " : "") + ($("project").textContent || "MiniCoder");
+  document.title = (approvals.size ? "等待确认 · " : running ? "运行中 · " : "") + (cwd.split("/").pop() || cwd || "MiniCoder");
 }
 
 // -- messages from the page itself -----------------------------------------------------------
