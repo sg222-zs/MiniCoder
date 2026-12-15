@@ -1,5 +1,6 @@
 """Background bash commands (改造 F): background.py and the run_in_background parameter."""
 
+import contextlib
 import os
 import shlex
 import sys
@@ -323,6 +324,8 @@ def test_cli_waits_at_the_end_only_in_one_shot_mode(monkeypatch, tmp_path):
 
 
 def test_repl_tasks_command(monkeypatch, capsys, manager):
+    # the prompt is scripted, and on Windows the real one insists on a console
+    monkeypatch.setattr(cli, "patch_stdout", lambda **kwargs: contextlib.nullcontext())
     agent = Agent(llm=ScriptedLLM([_bash("sleep 30"), LLMResponse(content="started")]),
                   tools=[BackgroundBashTool(manager=manager)])
     repl_with(monkeypatch, agent, ["/tasks", "go", "/tasks", "/tasks stop bg_1", "/tasks stop bg_9", "/tasks huh", "quit"])

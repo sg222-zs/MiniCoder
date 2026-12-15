@@ -52,7 +52,7 @@ def test_links_must_stay_inside_the_repository(repo, tmp_path):
 
 
 def test_the_closest_file_gets_its_space_first(repo):
-    (repo / "AGENTS.md").write_text("规则" * 100)  # 600 bytes
+    (repo / "AGENTS.md").write_text("规则" * 100, encoding="utf-8")  # 600 bytes
     text = load_project_doc(find_project_docs(str(repo / "pkg" / "deep")), max_bytes=100)
     assert "deep rule" in text
     assert "[... cut at 91 of 600 bytes]" in text

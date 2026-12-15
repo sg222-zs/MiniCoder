@@ -33,7 +33,7 @@ This is a learning project: the core features of tools like Codex and Claude Cod
 
 ## Quick start
 
-You need Python 3.10 or later and a model service with an OpenAI-compatible API.
+You need Python 3.10 or later and a model service with an OpenAI-compatible API. Linux, macOS and Windows are supported. On Windows, install [Git for Windows](https://gitforwindows.org/) first, since bash commands run through it; the Docker sandbox works on Linux and macOS only.
 
 ```bash
 git clone https://github.com/sg222-zs/code-agent

@@ -76,8 +76,19 @@ def started(workspace):
     return runner, fake
 
 
+# start() refuses to run on Windows, before it looks at anything else
+posix_only = pytest.mark.skipif(os.name == "nt", reason="the Docker sandbox supports Linux/macOS hosts only")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows only")
+def test_start_is_refused_on_windows(workspace):
+    with pytest.raises(SandboxError, match="Linux/macOS hosts only"):
+        DockerRunner(str(workspace)).start()
+
+
 # --- argv building -----------------------------------------------------------
 
+@posix_only
 def test_run_argv_isolates_the_container(workspace):
     runner = DockerRunner(str(workspace), image="img:1", network="none", name="cc-1")
     argv = runner.run_argv()
@@ -188,6 +199,7 @@ def test_run_outside_workspace_never_reaches_docker(started, tmp_path):
 
 # --- lifecycle --------------------------------------------------------------
 
+@posix_only
 def test_start_runs_container_and_stop_removes_it(workspace, monkeypatch):
     registered = []
     monkeypatch.setattr("minicoder.sandbox.atexit.register", registered.append)
@@ -208,6 +220,7 @@ def test_start_runs_container_and_stop_removes_it(workspace, monkeypatch):
     assert not runner.started
 
 
+@posix_only
 def test_start_pulls_missing_image(workspace, monkeypatch):
     monkeypatch.setattr("minicoder.sandbox.atexit.register", lambda f: None)
     fake = FakeDocker({"image inspect": lambda argv: _done(argv, 1, "", "No such image")})
@@ -215,6 +228,7 @@ def test_start_pulls_missing_image(workspace, monkeypatch):
     assert ["docker", "pull", "img:2"] in fake.calls
 
 
+@posix_only
 @pytest.mark.parametrize(
     "answers, message",
     [
@@ -232,6 +246,7 @@ def test_start_fails_closed(workspace, answers, message):
     assert not runner.started
 
 
+@posix_only
 def test_start_without_docker_binary_fails_closed(workspace):
     def missing(argv, **kwargs):
         raise FileNotFoundError(argv[0])
@@ -240,6 +255,7 @@ def test_start_without_docker_binary_fails_closed(workspace):
         DockerRunner(str(workspace), exec_fn=missing).start()
 
 
+@posix_only
 def test_start_refuses_home_as_workspace(tmp_path, monkeypatch):
     monkeypatch.setattr("minicoder.sandbox.Path.home", lambda: tmp_path)
     fake = FakeDocker()
@@ -248,6 +264,7 @@ def test_start_refuses_home_as_workspace(tmp_path, monkeypatch):
     assert fake.calls == []
 
 
+@posix_only
 def test_start_reaps_containers_of_dead_processes(workspace, monkeypatch):
     monkeypatch.setattr("minicoder.sandbox.atexit.register", lambda f: None)
     monkeypatch.setattr("minicoder.sandbox._pid_alive", lambda pid: pid == 111)
@@ -387,7 +404,7 @@ def test_cli_exits_when_sandbox_cannot_start(monkeypatch):
 # --- integration: real Docker -----------------------------------------------
 
 def _docker_usable() -> bool:
-    if shutil.which("docker") is None:
+    if os.name == "nt" or shutil.which("docker") is None:
         return False
     try:
         return subprocess.run(["docker", "info"], check=False, capture_output=True, timeout=20).returncode == 0

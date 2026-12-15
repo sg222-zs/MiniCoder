@@ -33,7 +33,7 @@
 
 ## 快速开始
 
-需要 Python 3.10 以上，以及一个兼容 OpenAI 接口的模型服务。
+需要 Python 3.10 以上，以及一个兼容 OpenAI 接口的模型服务。支持 Linux、macOS 和 Windows：Windows 上请先安装 [Git for Windows](https://gitforwindows.org/)，bash 命令通过它执行；Docker 沙箱只支持 Linux 和 macOS。
 
 ```bash
 git clone https://github.com/sg222-zs/code-agent

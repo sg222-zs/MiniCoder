@@ -13,8 +13,6 @@ from pathlib import Path
 import pytest
 
 pytest.importorskip("fastapi")
-if os.name == "nt":
-    pytest.skip("the engine is tested with POSIX signals", allow_module_level=True)
 
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
@@ -22,7 +20,7 @@ from starlette.websockets import WebSocketDisconnect
 from minicoder import checkpoints, session
 from minicoder.web import engine as engine_module
 from minicoder.web.app import create_app, session_changes
-from minicoder.web.engine import closing_events, coalesce, events_from_messages, load_history, save_history
+from minicoder.web.engine import Engine, closing_events, coalesce, events_from_messages, load_history, save_history
 
 from .test_serve import _FakeAPI
 
@@ -35,7 +33,8 @@ WS = "ws://127.0.0.1:8765/ws"  # absolute, or the test client sends its own Host
 def home(tmp_path, monkeypatch):
     """The child process finds its home through $HOME, this process through the constants."""
     base = tmp_path / "home" / ".minicoder"
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    for name in ("HOME", "USERPROFILE"):  # POSIX, Windows
+        monkeypatch.setenv(name, str(tmp_path / "home"))
     monkeypatch.setattr(session, "SESSIONS_DIR", base / "sessions")
     monkeypatch.setattr(engine_module, "LOG_DIR", base / "web")
     monkeypatch.setattr(checkpoints, "CHECKPOINTS_FILE", base / "checkpoints.json")
@@ -282,14 +281,17 @@ def test_bad_commands_are_answered(client, replies):
         assert page.receive()["type"] == "problem"
 
 
-def test_a_crashed_engine_is_reported_and_can_be_restarted(client, replies):
-    replies += [[("bash", {"command": "kill -9 $PPID"})], "back"]
-    with Page(client) as page:
+def test_a_crashed_engine_is_reported_and_can_be_restarted(home, replies):
+    replies += [[("bash", {"command": "echo hi"})], "back"]
+    engine = Engine()
+    with TestClient(create_app(TOKEN, 8765, engine), base_url=ORIGIN) as client, Page(client) as page:
         page.send("user_message", text="go")
-        page.send("approval_response", request_id=page.wait("approval_requested")["request_id"], decision="once")
+        page.wait("approval_requested")
+        engine._proc.kill()
+        assert page.wait("approval_resolved")["decision"] == "interrupted"
         assert page.wait("tool_finished")["status"] == "interrupted"
         assert page.wait("turn_finished")["status"] == "error"
-        assert page.wait("engine_stopped")["code"] == -signal.SIGKILL
+        assert page.wait("engine_stopped")["code"] != 0
         page.send("user_message", text="anyone?")
         assert page.receive()["type"] == "problem"
         page.send("open_session", session_id=None)
@@ -406,12 +408,14 @@ def test_changes_compare_with_the_state_before_the_session(home):
 
 def test_command_prints_its_address_and_stops_cleanly(home, replies):
     proc = subprocess.Popen([sys.executable, "-m", "minicoder.web.app", "--port", "0", "--no-open"],
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
     try:
         assert "MiniCoder in" in proc.stdout.readline()
         assert proc.stdout.readline().strip().startswith("http://127.0.0.1:")
         time.sleep(0.5)
-        proc.send_signal(signal.SIGINT)
+        # Ctrl+C; on Windows only Ctrl+Break can be sent to a single process group
+        proc.send_signal(getattr(signal, "CTRL_BREAK_EVENT", signal.SIGINT))
         _, errors = proc.communicate(timeout=10)
         assert "Traceback" not in errors
     finally:

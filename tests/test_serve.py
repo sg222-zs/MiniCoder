@@ -3,8 +3,8 @@
 import http.server
 import json
 import os
+import queue
 import random
-import select
 import signal
 import subprocess
 import sys
@@ -26,7 +26,7 @@ from minicoder.tools.edit import EditFileTool
 
 from .test_events import _Tool, calls, check_stream
 
-pytestmark = pytest.mark.skipif(os.name == "nt", reason="interrupts are tested with POSIX signals")
+posix_signals = pytest.mark.skipif(os.name == "nt", reason="Windows cannot send these signals to one process")
 
 
 class Client:
@@ -35,6 +35,18 @@ class Client:
     def __init__(self, stdin_fd, stdout_fd):
         self.stdin_fd, self.stdout_fd = stdin_fd, stdout_fd
         self.events, self._buffer, self._seen = [], b"", 0
+        # a thread, since Windows cannot wait for a pipe with a timeout
+        self._chunks = queue.SimpleQueue()
+        threading.Thread(target=self._pump, daemon=True).start()
+
+    def _pump(self):
+        data = b"?"
+        while data:
+            try:
+                data = os.read(self.stdout_fd, 65536)
+            except OSError:
+                data = b""
+            self._chunks.put(data)
 
     def send(self, type, **fields):
         os.write(self.stdin_fd, json.dumps({"type": type, **fields}).encode() + b"\n")
@@ -43,9 +55,10 @@ class Client:
         self.send("user_message", text=text)
 
     def _read(self, timeout):
-        if not select.select([self.stdout_fd], [], [], timeout)[0]:
-            raise AssertionError(f"no event within {timeout}s; so far: {self.events}")
-        data = os.read(self.stdout_fd, 65536)
+        try:
+            data = self._chunks.get(timeout=timeout)
+        except queue.Empty:
+            raise AssertionError(f"no event within {timeout}s; so far: {self.events}") from None
         *lines, self._buffer = (self._buffer + data).split(b"\n")
         self.events += [json.loads(line) for line in lines]  # every line must be valid JSON
         return bool(data)
@@ -454,7 +467,7 @@ def process(tmp_path):
         proc = subprocess.Popen(
             [sys.executable, "-m", "minicoder", "--serve", *argv], cwd=tmp_path,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env={**clean, "HOME": str(tmp_path / "home"), "PYTHONPATH": str(Path(__file__).parent.parent),
+            env={**clean, "HOME": str(tmp_path / "home"), "USERPROFILE": str(tmp_path / "home"), "PYTHONPATH": str(Path(__file__).parent.parent),
                  "OPENAI_API_KEY": "test", "OPENAI_BASE_URL": f"http://127.0.0.1:{api.server_port}/v1", **env},
         )
         started.append(proc)
@@ -505,6 +518,7 @@ def test_process_saves_every_turn_and_resumes(process, tmp_path):
     assert len(json.loads(path.read_text())["messages"]) == 6
 
 
+@posix_signals
 @pytest.mark.parametrize(("signum", "code"), [(signal.SIGTERM, 143), (signal.SIGINT, 130)])
 def test_process_signals(process, signum, code):
     proc, client = process([])
@@ -513,6 +527,7 @@ def test_process_signals(process, signum, code):
     assert proc.wait(10) == code
 
 
+@posix_signals
 def test_process_sigint_stops_only_the_running_turn(process):
     proc, client = process([[("bash", {"command": "sleep 30"})], "fine"], "--yes")
     client.say("one")
