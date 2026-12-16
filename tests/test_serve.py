@@ -59,6 +59,8 @@ class Client:
             data = self._chunks.get(timeout=timeout)
         except queue.Empty:
             raise AssertionError(f"no event within {timeout}s; so far: {self.events}") from None
+        if not data:
+            self._chunks.put(data)  # the end stays the end, for whoever reads again
         *lines, self._buffer = (self._buffer + data).split(b"\n")
         self.events += [json.loads(line) for line in lines]  # every line must be valid JSON
         return bool(data)
@@ -77,7 +79,7 @@ class Client:
             pass
 
 
-def serve(script, client_code, tools=(), llm=None, runner=None, allow_all=False, permission=None, **kwargs):
+def serve(script, client_code, tools=(), llm=None, runner=None, allow_all=False, permission=None, exit_code=0, **kwargs):
     """Run a server on this (main) thread and client_code(client) on another."""
     (in_r, in_w), (out_r, out_w) = os.pipe(), os.pipe()
     client = Client(in_w, out_r)
@@ -107,7 +109,7 @@ def serve(script, client_code, tools=(), llm=None, runner=None, allow_all=False,
     if failure:
         raise failure[0]
     check_stream(client.events)
-    assert code == 0
+    assert code == exit_code
     _check_history(agent.messages)
     return agent, client.events
 
@@ -434,7 +436,8 @@ class _FakeAPI(http.server.BaseHTTPRequestHandler):
     """Just enough of an OpenAI-compatible endpoint: replays server.replies."""
 
     def do_POST(self):
-        self.rfile.read(int(self.headers["Content-Length"]))
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        getattr(self.server, "requests", []).append(request)
         reply = self.server.replies.pop(0)
         if isinstance(reply, str):
             delta = {"content": reply}
@@ -526,6 +529,30 @@ def test_process_signals(process, signum, code):
     client.wait("ready")
     proc.send_signal(signum)
     assert proc.wait(10) == code
+
+
+@posix_signals
+@pytest.mark.parametrize(("signum", "code", "waits_for"), [
+    (signal.SIGTERM, 143, "ready"), (signal.SIGINT, 130, "ready"), (signal.SIGTERM, 143, "approval_requested")])
+def test_a_signal_that_does_not_wake_the_main_thread(signum, code, waits_for, tmp_path):
+    """Python runs handlers on the main thread, between two of its steps. A signal
+    that comes just before that thread begins to wait does not end the wait, which
+    happened to 1 in 50 engines stopped right after their start. A signal to
+    another thread has the same effect, but every time."""
+    path = tmp_path / "a.txt"
+    path.write_text("old")
+
+    def client_code(client):
+        if waits_for == "approval_requested":
+            client.say()
+        client.wait(waits_for)
+        time.sleep(0.3)  # until the main thread waits
+        signal.pthread_kill(threading.get_ident(), signum)
+        client.drain()  # the server ends by itself, while stdin is still open
+
+    _, events = serve([edit_call(path, "old", "new")], client_code, [EditFileTool()], exit_code=code)
+    assert statuses(events) == (["interrupted"] if waits_for == "approval_requested" else [])
+    assert path.read_text() == "old"
 
 
 @posix_signals

@@ -10,11 +10,10 @@ import pytest
 pytest.importorskip("fastapi")
 
 from minicoder import session
-from minicoder.web import projects
+from minicoder.host import projects
 
-from .test_web import TOKEN, Page, client, home, replies  # noqa: F401 -- fixtures
+from .test_web import Page, client, home, replies  # noqa: F401 -- fixtures
 
-AUTH = {"authorization": f"Bearer {TOKEN}"}
 needs_symlinks = pytest.mark.skipif(os.name == "nt", reason="creating symlinks needs a privilege on Windows")
 
 
@@ -27,17 +26,9 @@ def shop(home):  # noqa: F811
     return folder
 
 
-def listed(client):  # noqa: F811
-    return client.get("/api/projects", headers=AUTH).json()
-
-
 def open_project(page, folder, session_id=None):
     """Switch, and return the ready event of the new engine."""
-    stream = page.stream
-    page.send("open_session", session_id=session_id, project=str(folder))
-    while page.stream == stream:
-        page.receive()
-    return page.wait("ready")
+    return page.open(session_id, str(folder))
 
 
 # -- in the browser's place ------------------------------------------------------------
@@ -59,10 +50,10 @@ def test_a_conversation_works_in_the_folder_that_was_opened(client, replies, hom
             page.send("approval_response", request_id=request["request_id"], decision="once")
         assert page.wait("turn_finished")["status"] == "done"
         session_id = page.wait("session_saved")["session_id"]
+        changes = page.ask("changes", session_id=session_id)
     results = [e["result"] for e in page.events if e["type"] == "tool_finished"]
     assert "42" in results[0]
     assert (shop / "new.txt").read_text() == "x" and not (home / "new.txt").exists()
-    changes = client.get("/api/changes", params={"session_id": session_id}, headers=AUTH).json()
     assert [c["path"] for c in changes] == [str(shop.resolve() / "new.txt")]
 
 
@@ -74,15 +65,9 @@ def test_conversations_stay_with_their_project(client, replies, home, shop):  # 
         open_project(page, shop)
         page.say("two")
         second = page.wait("session_saved")["session_id"]
-        assert {p["name"]: [s["id"] for s in p["sessions"]] for p in listed(client)} == {"shop": [second], "work": [first]}
+        assert {p["name"]: [s["id"] for s in p["sessions"]] for p in page.ask("projects")} == {"shop": [second], "work": [first]}
         # the folder comes from the session, not from what the page sends with it
         assert open_project(page, shop, session_id=first)["cwd"] == str(home.resolve())
-        # and a new conversation stays where we are, if the page names no folder
-        stream = page.stream
-        page.send("open_session", session_id=None)
-        while page.stream == stream:
-            page.receive()
-        assert page.wait("ready")["cwd"] == str(home.resolve())
 
 
 def test_a_folder_that_cannot_be_opened_leaves_the_current_conversation(client, replies, home, shop):  # noqa: F811
@@ -92,16 +77,16 @@ def test_a_folder_that_cannot_be_opened_leaves_the_current_conversation(client, 
         page.say("one")
         gone = page.wait("session_saved")["session_id"]
         open_project(page, home)
+        page.request("close_session", session_id=gone)  # while it is open it can still be read
         shutil.rmtree(shop)
         for command in ({"project": str(shop)}, {"project": "relative"}, {"project": str(Path(__file__))}, {"project": 5},
                         {"project": "a\0b"}, {"session_id": gone}):
-            page.send("open_session", **command)
-            while page.receive()["type"] != "problem":
-                pass
+            page.request("open_session", **command)
+            assert page.refusal()
         page.say("go")
         assert page.texts() == ["go", "still here"]
-    missing = next(p for p in listed(client) if p["name"] == "shop")
-    assert not missing["exists"] and [s["id"] for s in missing["sessions"]] == [gone]
+        missing = next(p for p in page.ask("projects") if p["name"] == "shop")
+        assert not missing["exists"] and [s["id"] for s in missing["sessions"]] == [gone]
 
 
 def test_a_removed_project_comes_back_when_it_is_opened(client, replies, home, shop):  # noqa: F811
@@ -111,25 +96,26 @@ def test_a_removed_project_comes_back_when_it_is_opened(client, replies, home, s
         page.say("one")
         saved = page.wait("session_saved")["session_id"]
         open_project(page, home)
-        assert client.delete("/api/projects", params={"path": str(shop.resolve())}, headers=AUTH).status_code == 200
-        assert [p["name"] for p in listed(client)] == ["work"]
+        page.ask("remove_project", path=str(shop.resolve()))
+        assert [p["name"] for p in page.ask("projects")] == ["work"]
         assert shop.exists() and session.read_session(saved)  # nothing is deleted
         open_project(page, shop)
-        assert [(p["name"], len(p["sessions"])) for p in listed(client)] == [("shop", 1), ("work", 0)]
+        assert [(p["name"], len(p["sessions"])) for p in page.ask("projects")] == [("shop", 1), ("work", 0)]
 
 
-def test_walking_to_a_folder(client, home, shop):  # noqa: F811
+def test_walking_to_a_folder(home, shop):  # noqa: F811
     for name in ("b", "A", ".hidden"):
         (shop / name).mkdir()
-    found = client.get("/api/folders", params={"path": str(shop)}, headers=AUTH).json()
+    found = projects.list_folders(str(shop))
     assert found == {"path": str(shop.resolve()), "parent": str(shop.resolve().parent), "folders": ["A", "b"],
                      "contains_home": False}  # price.txt is there too, but only folders are named
     (home.parent / "home").mkdir(exist_ok=True)
-    assert client.get("/api/folders", headers=AUTH).json()["path"] == str((home.parent / "home").resolve())
+    assert projects.list_folders("~")["path"] == str((home.parent / "home").resolve())
     for path in (home.parent, home.parent / "home"):
-        assert client.get("/api/folders", params={"path": str(path)}, headers=AUTH).json()["contains_home"]
+        assert projects.list_folders(str(path))["contains_home"]
     for bad in (str(shop / "missing"), str(shop / "price.txt"), "relative", "~nobody-has-this-name", "a\0b"):
-        assert client.get("/api/folders", params={"path": bad}, headers=AUTH).status_code == 404
+        with pytest.raises(ValueError, match=":"):
+            projects.list_folders(bad)
 
 
 # -- the list ----------------------------------------------------------------------------

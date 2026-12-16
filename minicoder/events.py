@@ -5,13 +5,17 @@ an eval script or a test needs more: which call finished and how, what is
 waiting for approval, what it cost so far. Agent(on_event=...) reports all of
 that as plain dicts (see docs/mini桌面版方案.md section 4):
 
-    turn_started     turn_id, text
+    turn_started     turn_id, text, and attachments (id, name, kind) if there were any
+    attachments_read attachments, with `read`: all, part or failed. The documents
+                     that the model was given before its first reply
     text_delta       text
     reasoning_delta  text
     tool_started     call_id, name, arguments
-    tool_finished    call_id, name, status, result, duration_ms
+    tool_finished    call_id, name, status, result, duration_ms, and attachments: pictures it opened
     usage            one per model reply: token totals, cost, context share
-    turn_finished    turn_id, status, usage, and error if there was one
+    images_hidden    model, reason: the model gets a text instead of pictures
+    page_checked     url, errors: the page in the browser was loaded again after changes. errors: new ones, or ""
+    turn_finished    turn_id, status, duration_ms, at (seconds since 1970), usage, and error if there was one
 
 serve.py adds its own (ready, approval_requested, ...) to the same stream.
 
@@ -23,6 +27,7 @@ also when the turn is interrupted or fails.
 import contextlib
 import re
 import threading
+import time
 from collections import Counter
 
 
@@ -43,6 +48,7 @@ class EventStream:
         self._lock = threading.Lock()
         self._seq = 0
         self._turns = 0
+        self._began = 0.0
         self._turn_id: str | None = None  # the turn that has started and not finished
         self._open: dict[str, str] = {}  # call_id -> tool name, started and not finished
         self._shield = 0  # only the main thread touches this
@@ -69,10 +75,11 @@ class EventStream:
         with self.uninterrupted(), self._lock:
             self._send(type, fields)
 
-    def begin_turn(self, text: str) -> None:
+    def begin_turn(self, text: str, **fields) -> None:
         self._turns += 1
         self._turn_id = f"turn_{self._turns}"
-        self.emit("turn_started", turn_id=self._turn_id, text=text)
+        self._began = time.monotonic()
+        self.emit("turn_started", turn_id=self._turn_id, text=text, **fields)
 
     def end_turn(self, status: str, **fields) -> None:
         """Close calls still open, then the turn. Does nothing without an open
@@ -86,7 +93,9 @@ class EventStream:
                     "status": "error" if status == "error" else "interrupted",
                     "result": f"[{status}]", "duration_ms": 0,
                 })
-            self._send("turn_finished", {"turn_id": self._turn_id, "status": status, **fields})
+            self._send("turn_finished", {"turn_id": self._turn_id, "status": status,
+                                         "duration_ms": int((time.monotonic() - self._began) * 1000),
+                                         "at": int(time.time()), **fields})
             self._turn_id = None
 
     def _send(self, type: str, fields: dict) -> None:

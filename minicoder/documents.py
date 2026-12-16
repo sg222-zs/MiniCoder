@@ -3,7 +3,7 @@
 open_document() gives a one-line summary and an iterator of (label, text):
 "page 3", "sheet Sales, rows 1-200". It is lazy, so reading the first pages of
 a long file does not parse the rest. The read_document tool prints the
-sections; a search index can store the labels as sources.
+sections, and docsearch.py names the labels as the places of its hits.
 
 PDF needs pypdf and Excel openpyxl (pip install -e ".[docs]"). A .docx is a
 zip of XML, and the part we need is small enough to read here.
@@ -12,6 +12,7 @@ zip of XML, and the part we need is small enough to read here.
 import datetime
 import logging
 import re
+import unicodedata
 import zipfile
 from collections.abc import Iterator
 from pathlib import Path
@@ -21,6 +22,15 @@ MAX_FILE = 50_000_000
 MAX_UNPACKED = 300_000_000  # .docx and .xlsx are zip files, and a small one can unpack to gigabytes
 ROWS = 200  # spreadsheet rows per section
 SUFFIXES = (".pdf", ".docx", ".xlsx", ".xlsm")
+
+NO_TEXT = "(no text on this page; it may be a scanned image)"
+UNREADABLE = "(this page cannot be read: "
+# Some PDFs contain "fi" as one character, or Chinese radicals that only look
+# like the characters they stand for. Nobody would find these words
+_LOOKALIKES = {
+    code: unicodedata.normalize("NFKC", chr(code))
+    for first, last in ((0x2E80, 0x2FDF), (0xF900, 0xFAFF), (0xFB00, 0xFB06)) for code in range(first, last + 1)
+} | {0xA0: " ", 0xAD: None}  # no-break space, soft hyphen
 
 Sections = Iterator[tuple[str, str]]
 
@@ -77,10 +87,10 @@ def _open_pdf(path: Path, pages: str | None) -> tuple[str, Sections]:
     def sections():
         for number in range(first, last + 1):
             try:
-                text = reader.pages[number - 1].extract_text().strip()
+                text = reader.pages[number - 1].extract_text().translate(_LOOKALIKES).strip()
             except Exception as e:  # noqa: BLE001 -- as above; other pages may be fine
-                text = f"(this page cannot be read: {type(e).__name__}: {e})"
-            yield f"page {number}", text or "(no text on this page; it may be a scanned image)"
+                text = f"{UNREADABLE}{type(e).__name__}: {e})"
+            yield f"page {number}", text or NO_TEXT
 
     return f"PDF, {total} page{'s' * (total != 1)}", sections()
 

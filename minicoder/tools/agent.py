@@ -89,8 +89,8 @@ class AgentTool(Tool):
         parent = self._parent_agent
         tools = []
         for original in parent.tools:
-            if original.name == "agent":
-                continue  # no recursive agents
+            if original.name == "agent" or original.name.startswith(("browser_", "preview_")):
+                continue  # no recursive agents, and there is one page, which the main agent uses
             if mode == "research" and original.name not in Permission.CHANGES_NOTHING:
                 continue
             if isinstance(original, BackgroundBashTool):
@@ -113,7 +113,15 @@ class AgentTool(Tool):
             project_doc=parent.project_doc,
         )
         worker.check_interrupt = parent.check_interrupt
+        worker.history_before = parent.review_history
         return worker
+
+    @staticmethod
+    def only_research(arguments: dict) -> bool:
+        """Workers that cannot change anything. Plan mode lets these through."""
+        mode, tasks = arguments.get("mode", "coder"), arguments.get("tasks")
+        return all(isinstance(t, dict) and t.get("mode", mode) == "research" for t in tasks) if isinstance(tasks, list) and tasks \
+            else mode == "research"
 
     def _dependency_waves(self, work: list[dict]) -> list[list[dict]]:
         by_name = {}

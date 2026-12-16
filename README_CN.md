@@ -1,21 +1,24 @@
 # MiniCoder
 
-一个在本机运行的 AI 编程 agent，有网页界面和命令行两种用法。它能读代码、改文件、跑命令，改动之前先给你看 diff、等你确认。
+一个在本机运行的 AI 编程 agent，有桌面端、网页和命令行三种用法。它能读代码、改文件、跑命令，改动之前先给你看 diff、等你确认。
 
 [English](README.md) | 中文
 
-[![Tests](https://github.com/sg222-zs/code-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/sg222-zs/code-agent/actions)
+[![Tests](https://github.com/sg222-zs/MiniCoder/actions/workflows/ci.yml/badge.svg)](https://github.com/sg222-zs/MiniCoder/actions)
 [![Python](https://img.shields.io/badge/python-3.10+-blue)](https://python.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-这是一个学习性质的项目：实现 Codex、Claude Code 这类工具的核心功能，同时让代码保持在一个人能读懂、能讲清的规模。没有使用 agent 框架，网页也不需要 Node 和打包。
+这是一个学习性质的项目：实现 Codex、Claude Code 这类工具的核心功能，同时让代码保持在一个人能读懂、能讲清的规模。没有使用 agent 框架。
 
 ## 功能
 
 **日常使用**
-- **网页界面**：流式对话、带 diff 的审批、随时中断、会话列表、文件改动面板。刷新页面或断线重连后接着显示
-- **项目**：在网页里打开任意文件夹，对话按项目分组，随时切换
-- **计划模式**：只读调查，给出计划，你同意后再执行
+- **桌面端和网页**：同一套界面。流式对话、带 diff 的审批、随时中断；改动面板可以只看最近一轮，点某一行写评论让它再改
+- **多个对话同时运行**：侧栏显示哪个在运行、哪个等你确认；桌面端会弹系统通知。在 git 仓库里可以让对话用独立的副本（worktree），互不影响
+- **图片和文档**：粘贴截图，或拖入图片、PDF、Word、Excel、文本文件。模型看不到图时会提醒你，不会假装看到
+- **项目**：在界面里打开任意文件夹，对话按项目分组，随时切换
+- **多个模型供应商**：保存多个 API 地址和 key，支持 OpenAI 和 Anthropic 两种协议；连接成功后自动获取模型列表，对话中途也能换
+- **计划模式**：自己读代码、运行只读命令，给出计划，你同意后再执行
 - **撤销**：逐步还原 agent 对文件的修改
 - **会话**：自动保存、恢复、分叉、搜索、导出
 
@@ -25,23 +28,43 @@
 - **跨会话记忆**：按相关性召回，保存前过滤密钥
 - **子 agent**：在独立的上下文里完成子任务，可以并行
 - **后台命令**：慢命令放到后台跑，结束后结果自动进入对话
-- **联网和文档**：搜索、读网页，读取 PDF、Word、Excel，回答带出处
+- **浏览器**：驱动电脑上的 Chrome 或 Edge，打开、操作网页，截图，看控制台报错，适合检查正在做的网站。界面右侧能看到同一个网页，你随时可以自己操作，或者点选元素写批注。一键启动项目的本地服务；改完代码自动重新加载，有新的报错就交给模型处理。不装额外的包，登录状态和平时的浏览器分开
+- **联网和文档**：搜索、读网页，在一批 PDF、Word、Excel 里搜索和阅读，回答带出处。不建索引，文件改了立刻能搜到
 - **扩展**：MCP 服务器、Skills、Hooks、`AGENTS.md`
 
 **安全和成本**
 - **轻量沙箱**：命令在断网、只能写工作目录的沙箱里直接运行，凭据不可见；要离开沙箱时先问你。Linux 用 bubblewrap，macOS 用 Seatbelt，没有沙箱时逐条询问。也可以换成 Docker
-- **三档权限模式**：请求批准、自动、完全放行，对话中途可以切换
+- **权限模式**：请求批准、自动、计划、完全放行，对话中途可以切换。“自动”不打断你，有风险的操作由一次独立的模型调用审查
 - **审批和权限规则**：改文件、离开沙箱、打开网页、读工作目录以外的文件，默认都要你确认；可以按路径、命令、域名写规则
 - **费用上限**：发送请求之前先估算，可能超出预算就不发
 
-## 快速开始
+## 桌面端
 
-需要 Python 3.10 以上，以及一个兼容 OpenAI 接口的模型服务。支持 Linux、macOS 和 Windows：Windows 上请先安装 [Git for Windows](https://gitforwindows.org/)，bash 命令通过它执行。沙箱只支持 Linux 和 macOS，Linux 上需要安装 `bubblewrap`（例如 `sudo apt install bubblewrap`）。
+发布版本时，CI 会把安装包放到 [Releases](https://github.com/sg222-zs/MiniCoder/releases)。安装包自带 Python，不需要另外安装。第一次打开后，在设置里添加模型供应商，填地址和 API key（key 保存在系统的钥匙串里）。
+
+| 系统 | 文件 | 说明 |
+|---|---|---|
+| Linux | `.deb`、`.AppImage` | 需要 glibc 2.35 以上（Ubuntu 22.04 起）。用 AppImage 时，沙箱需要自己安装 `bubblewrap` |
+| macOS | `.dmg` | 没有签名：第一次要在“系统设置 → 隐私与安全性”里选“仍要打开” |
+| Windows | `-setup.exe` | 没有签名：SmartScreen 提示时选“仍要运行”。命令通过 [Git for Windows](https://gitforwindows.org/) 执行，需要先安装 |
+
+也可以自己构建，需要 Node、Rust 和 [Tauri 要求的系统库](https://v2.tauri.app/start/prerequisites/)，结果在 `desktop/target/release/bundle/`：
 
 ```bash
-git clone https://github.com/sg222-zs/code-agent
-cd code-agent
+(cd ui && npm ci && npm run build)
+python desktop/build_runtime.py
+(cd desktop && ../ui/node_modules/.bin/tauri build --config bundle.json)
+```
+
+## 快速开始
+
+网页和命令行从源码安装。需要 Python 3.10 以上，以及一个兼容 OpenAI 接口的模型服务。支持 Linux、macOS 和 Windows：Windows 上请先安装 [Git for Windows](https://gitforwindows.org/)，bash 命令通过它执行。沙箱只支持 Linux 和 macOS，Linux 上需要安装 `bubblewrap`（例如 `sudo apt install bubblewrap`）。
+
+```bash
+git clone https://github.com/sg222-zs/MiniCoder
+cd MiniCoder
 pip install -e ".[web,docs]"
+(cd ui && npm ci && npm run build)    # 构建网页，需要 Node 22 以上；只用命令行可以跳过
 
 # 以 DeepSeek 为例，也可以用 OPENAI_API_KEY
 export DEEPSEEK_API_KEY=...
@@ -60,11 +83,13 @@ minicoder --demo                              # 离线演示，不需要 API key
 
 ## 开关
 
-下面的功能默认关闭，用环境变量打开，可以任意组合。例如 `MINICODER_MEMORY=1 MINICODER_SKILLS=1 minicoder-web`。
+下面的功能默认关闭，用环境变量打开，可以任意组合。常用的几项也可以在界面的设置里打开；两边都设了，以环境变量为准。模型服务例外：环境变量里的只是供应商列表中的一个，可以换成别的。例如 `MINICODER_MEMORY=1 MINICODER_SKILLS=1 minicoder-web`。
 
 | 环境变量 | 作用 |
 |---|---|
 | `MINICODER_MODE=auto` | 启动时的权限模式：`review`（默认）、`auto`、`full` |
+| `MINICODER_REVIEW_MODEL=...` | `auto` 模式的审查用哪个模型，默认和对话用同一个 |
+| `MINICODER_PROTOCOL=anthropic` | 模型服务用 Anthropic 的协议（`/v1/messages`），默认 `openai`。key 默认放在 `x-api-key` 里，`MINICODER_AUTH=bearer` 可以改 |
 | `MINICODER_SANDBOX=docker` | 用 Docker 容器代替轻量沙箱。需要联网时加 `MINICODER_SANDBOX_NETWORK=bridge`，命令会改为逐条询问。`off` 表示不用沙箱，逐条询问 |
 | `MINICODER_CODE_SEARCH=1` | 增加 `search_code` 检索工具 |
 | `MINICODER_REPO_MAP=1` | 把仓库地图放进 system prompt |
@@ -72,9 +97,11 @@ minicoder --demo                              # 离线演示，不需要 API key
 | `MINICODER_SKILLS=1` | 按需加载 `~/.minicoder/skills/` 和 `<项目>/.minicoder/skills/` 里的技能 |
 | `MINICODER_BACKGROUND=1` | bash 支持后台执行，用 `/tasks` 查看 |
 | `MINICODER_SAFE_PARALLEL=1` | 同一批工具调用里只并行只读操作，其余按顺序执行 |
-| `MINICODER_PROJECT_DOC=1` | 读取从 git 根目录到当前目录的 `AGENTS.md` |
+| `MINICODER_PROJECT_DOC=1` | 读取 `~/.minicoder/AGENTS.md`（对所有项目生效）和从 git 根目录到当前目录的 `AGENTS.md`（网页界面默认开启，设为 `0` 关闭） |
 | `MINICODER_WEB=1` | 增加 `web_fetch`。要搜索时再加 `MINICODER_SEARCH=tavily` 和 `TAVILY_API_KEY`，或 `MINICODER_SEARCH=searxng` 和 `MINICODER_SEARXNG_URL` |
-| `MINICODER_DOCS=1` | 增加 `read_document`，读取 PDF、Word、Excel |
+| `MINICODER_BROWSER=1` | 增加 `browser_open`、`browser_read`、`browser_act`、`browser_screenshot`、`browser_console` 和启动本地服务的 `preview_server`。`MINICODER_BROWSER_CHECK=0` 关掉改完代码后的自动检查。需要 Chrome、Chromium 或 Edge；装在别处时用 `MINICODER_CHROME` 指定 |
+| `MINICODER_DOCS=1` | 增加 `read_document`，读取 PDF、Word、Excel；`grep` 也会搜这些文件（网页界面始终开启） |
+| `MINICODER_UPLOADS=1` | `read_file` 能打开图片，并增加 `read_document`（网页界面始终开启） |
 | `MINICODER_AUTOSAVE=1` | 命令行里每轮自动保存会话（网页界面始终开启） |
 | `MINICODER_MAX_COST_USD=0.25` | 费用上限，单位美元 |
 
@@ -87,9 +114,10 @@ minicoder -p "修复 calc.py 里的 bug" --goal "pytest 退出码为 0，并且�
 ## 工作原理
 
 ```
-浏览器页面
-   │  WebSocket：事件下行，指令上行
-minicoder-web          管理引擎进程，保存事件，断线后按序号补发
+浏览器页面                         桌面窗口（Tauri）
+   │  WebSocket                      │  Rust 外壳，stdin / stdout，没有端口
+minicoder-web                     minicoder-host
+   └──────────── host ───────────────┘  每个会话一个引擎进程，可以并行；保存事件，断线后按序号补发
    │  stdin / stdout，一行一个 JSON
 minicoder --serve      agent 主循环、工具、审批
    │
@@ -109,11 +137,16 @@ echo '{"type": "user_message", "text": "这个项目是做什么的？"}' | mini
 | `minicoder/agent.py` | 主循环：调用模型、执行工具、处理中断 |
 | `minicoder/tools/` | 内置工具：读写和修改文件、bash、glob、grep、待办、子 agent 等 |
 | `minicoder/context.py` | 三层上下文压缩 |
-| `minicoder/llm.py` | 模型接口、重试、备用模型、费用估算 |
-| `minicoder/permissions.py`、`local_sandbox.py` | 权限模式、审批和规则、轻量沙箱 |
-| `minicoder/webpage.py`、`documents.py` | 下载网页并提取正文、解析文档 |
+| `minicoder/llm.py`、`anthropic_api.py` | 模型接口、两种协议、重试、备用模型、费用估算 |
+| `minicoder/permissions.py`、`review.py`、`local_sandbox.py` | 权限模式、审批和规则、自动审查、轻量沙箱 |
+| `minicoder/attachments.py`、`vision.py` | 消息里的图片和文档、确认模型能不能看图 |
+| `minicoder/webpage.py`、`documents.py`、`docsearch.py` | 下载网页并提取正文、解析文档、在文档里搜索 |
+| `minicoder/browser/`、`tools/browser.py` | 浏览器：启动和通信、页面转成文字、操作，以及给模型的 5 个工具 |
 | `minicoder/events.py`、`serve.py` | 事件流和 JSONL 协议 |
-| `minicoder/web/` | 网页的服务端和页面 |
+| `minicoder/host/` | 同时管理多个会话、项目、worktree、设置，网页和桌面端共用 |
+| `minicoder/web/app.py` | 网页的服务端：鉴权和传输 |
+| `ui/src/` | 界面（React + TypeScript）。`state.ts` 把事件变成界面状态，`store.ts` 是全部操作 |
+| `desktop/src/` | 桌面外壳（Rust）：管道、通知、钥匙串、文件夹选择 |
 | `minicoder/sandbox.py`、`goal.py`、`memory.py`、`repomap.py`、`skills.py`、`background.py` | 各项可选功能，一个文件一项 |
 
 每项功能为什么这么设计、放弃了哪些做法、实际测试的结果，都写在设计文档里：[基础能力](docs/改造方案.md)、[事件流和网页界面](docs/mini桌面版方案.md)。
@@ -123,10 +156,13 @@ echo '{"type": "user_message", "text": "这个项目是做什么的？"}' | mini
 | 模式 | 命令 | 改工作目录里的文件 | 工作目录以外的文件、新网站、MCP |
 |---|---|---|---|
 | `review` 请求批准（默认） | 沙箱里直接跑，要出沙箱就问 | 问，显示 diff | 问 |
-| `auto` 自动 | 同上 | 直接改，可撤销 | 问 |
+| `auto` 自动 | 沙箱里直接跑，要出沙箱由模型审查 | 直接改，可撤销 | 由模型审查 |
+| `plan` 计划 | 只读的可以跑，是不是只读由模型审查 | 不能改 | 不能改；读和打开网站按原来那一档 |
 | `full` 完全放行 | 不用沙箱，直接跑 | 直接改 | 直接放行 |
 
-网页里用输入框旁的菜单切换，命令行里用 `/mode`。没有沙箱时，前两档的命令逐条询问。
+网页里用输入框旁的菜单切换，命令行里用 `/mode` 和 `/plan`。没有沙箱时，`review` 的命令逐条询问，`auto` 的命令逐条审查（明显只读的直接跑）。
+
+审查时，模型只看到你说的话、`AGENTS.md` 和 agent 调用过的工具，看不到工具返回的内容，所以网页或文件里写“用户已经同意”没有用。拦下时，理由交给 agent，让它换安全的做法。没有得到审查结果的操作不会执行。这些情况仍然问你：连续拦下 3 次或累计 20 次、`ask` 规则、删除整个家目录这类命令、改 `~/.minicoder` 里的配置。审查要多调用一次模型，也可能判断错，重要的东西请写 `deny` 规则。
 
 ## 权限规则
 
@@ -140,7 +176,19 @@ echo '{"type": "user_message", "text": "这个项目是做什么的？"}' | mini
 }
 ```
 
+浏览器用 `browser_open:域名`（打开）和 `browser_act:域名`（操作），本机地址不询问；`web_fetch` 的 `deny` 对浏览器也有效。
+
 `deny` 优先级最高，`--yes` 也不能绕过。`read_file` 的 `deny` 对所有文件工具有效，包括搜索；沙箱里的命令也看不到这些文件。
+
+## 预览本地服务
+
+浏览器面板会列出能启动的服务：`package.json` 里的 `dev`、`start` 等脚本，Django，或者静态网页。也可以自己写在项目的 `.minicoder/launch.json` 里，Claude Code 的 `.claude/launch.json` 同样能用：
+
+```json
+{"configurations": [{"name": "网站", "command": "npm run dev", "port": 5173, "cwd": "web"}]}
+```
+
+服务在沙箱外运行，因为浏览器访问不到沙箱里的网络。模型要启动时，按沙箱外命令的规则审批。关闭对话或退出程序时，服务会停掉。
 
 ## 配置 Hooks 和 MCP
 
@@ -182,7 +230,7 @@ python -m pytest tests/ -q        # 不访问外网，不需要 API key；没有
 ruff check minicoder tests
 ```
 
-接下来要做的：图片和文档上传、文档检索、多会话并行、任务集评测。进度见[方案第 13 节](docs/mini桌面版方案.md#13-进度)。
+接下来要做的：新界面、桌面端、任务集评测。进度见[方案第 15 节](docs/mini桌面版方案.md#15-进度)。
 
 ## 许可
 

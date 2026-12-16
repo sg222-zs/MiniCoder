@@ -18,10 +18,14 @@ import math
 import re
 from typing import TYPE_CHECKING
 
+from .attachments import document_texts, images, note
+
 if TYPE_CHECKING:
     from .llm import LLM
 
 _CJK_RE = re.compile(r"[一-鿿㐀-䶿豈-﫿　-〿＀-･]")
+# a 2000 x 1400 picture was billed as 1044 tokens by DeepSeek; others count a little more
+IMAGE_TOKENS = 1200
 _SYMBOL_RE = re.compile(r"[^\w\s]")
 
 
@@ -35,11 +39,18 @@ def _approx_tokens(text: str) -> int:
     return math.ceil(cjk / 1.5) + int(rest / (2.8 if dense else 3.4))
 
 
+def _attached_tokens(message: dict) -> int:
+    return IMAGE_TOKENS * len(images(message)) + sum(map(_approx_tokens, document_texts(message)))
+
+
 def estimate_tokens(messages: list[dict]) -> int:
     total = 0
     for m in messages:
-        if m.get("content"):
-            total += _approx_tokens(m["content"])
+        content = m.get("content")
+        if isinstance(content, list):  # as sent to the API, see attachments.to_api
+            total += sum(_approx_tokens(part["text"]) if part["type"] == "text" else IMAGE_TOKENS for part in content)
+        elif content:
+            total += _approx_tokens(content) + _attached_tokens(m)
         if m.get("tool_calls"):
             total += _approx_tokens(str(m["tool_calls"]))
     return total
@@ -55,7 +66,7 @@ def context_usage(messages: list[dict]) -> dict:
         content = message.get("content")
         if isinstance(content, str):
             component = "summary" if index < summary_end else by_role.get(message.get("role"), "other")
-            counts[component] += _approx_tokens(content)
+            counts[component] += _approx_tokens(content) + _attached_tokens(message)
         elif content is not None:
             unestimated += 1
         if calls := message.get("tool_calls"):
@@ -260,7 +271,8 @@ class ContextManager:
             role = m.get("role", "?")
             text = m.get("content", "") or ""
             if text:
-                parts.append(f"[{role}] {text[:400]}")
+                # what came with a message stands in front, and must not crowd out its text
+                parts.append(f"[{role}] {text[:len(note(m)) + 400]}")
         return "\n".join(parts)
 
     @staticmethod

@@ -71,13 +71,20 @@ def use_session(session_id: str) -> None:
     _loaded = False
 
 
-def changed_files(session_id: str) -> dict[str, bytes | None]:
+def recorded(session_id: str) -> int:
+    """How many changes the session can undo. Changes after this moment are
+    those from this position on, see changed_files()."""
+    return len(_read(session_file(session_id)))
+
+
+def changed_files(session_id: str, since: int = 0) -> dict[str, tuple[bytes | None, bytes | None]]:
     """Every file the session has changed -> its bytes before the first change
-    (None: it did not exist). Reads the disk, so another process can ask."""
-    originals: dict[str, bytes | None] = {}
-    for checkpoint in _read(session_file(session_id)):
-        originals.setdefault(checkpoint.path, checkpoint.prior)
-    return originals
+    (None: it did not exist) and after the last one (None: not known).
+    Reads the disk, so another process can ask."""
+    changed: dict[str, tuple[bytes | None, bytes | None]] = {}
+    for c in _read(session_file(session_id))[since:]:
+        changed[c.path] = (changed[c.path][0] if c.path in changed else c.prior, c.after)
+    return changed
 
 
 def _save() -> None:

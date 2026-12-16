@@ -14,22 +14,29 @@ import contextlib
 import inspect
 import time
 
+from .attachments import ToolResult, open_documents, public, tool_message, user_message
 from .background import is_notice
 from .context import ContextManager, estimate_tokens
 from .events import EventStream, tool_status
 from .llm import LLM
-from .permissions import Permission
-from .prompt import PLAN_MODE_PROMPT, system_prompt
+from .permissions import FILE_WRITERS, Permission
+from .prompt import AUTO_MODE_PROMPT, PLAN_MODE_PROMPT, system_prompt
+from .review import history
 from .tools import ALL_TOOLS
 from .tools.agent import AgentTool
 from .tools.background_bash import BackgroundBashTool
-from .tools.base import Tool
+from .tools.base import Tool, quote_untrusted
 from .tools.load_skill import LoadSkillTool
 from .tools.todo import TodoWriteTool
 
 # todo_write asks for no consent, but each call replaces the whole list: two in
 # one batch must land in call order, so it does not count as safe to parallelize
-PARALLEL_SAFE = Permission.CHANGES_NOTHING - {"todo_write"}
+# the same goes for the browser, which has one page
+PARALLEL_SAFE = frozenset(n for n in Permission.CHANGES_NOTHING if n != "todo_write" and not n.startswith("browser_"))
+
+
+MAX_PAGE_CHECKS = 3  # per turn, so that an error that cannot be fixed does not go on forever
+PAGE_CHECK_PREFIX = "[page check]"
 
 
 class Agent:
@@ -73,6 +80,9 @@ class Agent:
         self.check_interrupt = None
         self._hit_round_limit = False
         self.plan_mode = False  # toggled by /plan; while on, mutating tools are refused
+        self.page_check = None  # tools.browser.Link.check: () -> (address, new errors) or None
+        self._edited, self._page_checks = False, 0  # in this turn, since the page was looked at
+        self.history_before = list  # () -> in a sub-agent, what led to it, for the reviewer of auto mode
         self.goal = goal  # GoalController or None; never handed to sub-agents
         self.memory = memory  # memory.Memory or None; sub-agents neither recall nor extract
 
@@ -91,6 +101,8 @@ class Agent:
         # between turns takes effect on the very next request
         if self.plan_mode:
             system += "\n\n" + PLAN_MODE_PROMPT
+        elif self.permission is not None and self.permission.mode != "review":
+            system += "\n\n" + AUTO_MODE_PROMPT
         if self.goal is not None and self.goal.active:
             system += "\n\n" + self.goal.prompt()
         if self.memory is not None:
@@ -108,15 +120,19 @@ class Agent:
     def _tool_schemas(self) -> list[dict]:
         return [t.schema() for t in self.tools]
 
-    def chat(self, user_input: str, on_token=None, on_tool=None, on_reasoning=None) -> str:
-        """Process one user message. May involve multiple LLM/tool rounds."""
+    def chat(self, user_input: str, on_token=None, on_tool=None, on_reasoning=None, attachments=()) -> str:
+        """Process one user message. May involve multiple LLM/tool rounds.
+        attachments: what attachments.resolve() or store() returned."""
         if self.events is None:
-            return self._run_turn(user_input, on_token, on_tool, on_reasoning)
+            return self._run_turn(user_message(user_input, open_documents(attachments)), on_token, on_tool, on_reasoning)
         status, error = "interrupted", {}  # what it stays if anything but an Exception ends the turn
         try:
-            self.events.begin_turn(user_input)
+            self.events.begin_turn(user_input, **({"attachments": public(attachments)} if attachments else {}))
+            opened = open_documents(attachments)
+            if any("read" in a for a in opened):
+                self.events.emit("attachments_read", attachments=public(opened))
             reply = self._run_turn(
-                user_input, self._also_emit("text_delta", on_token), on_tool,
+                user_message(user_input, opened), self._also_emit("text_delta", on_token), on_tool,
                 self._also_emit("reasoning_delta", on_reasoning),
             )
             status = "max_rounds" if self._hit_round_limit else "done"
@@ -155,9 +171,9 @@ class Agent:
         after the turn has ended."""
         return self.events.uninterrupted() if self.events is not None else contextlib.nullcontext()
 
-    def _run_turn(self, user_input: str, on_token, on_tool, on_reasoning) -> str:
+    def _run_turn(self, turn_start: dict, on_token, on_tool, on_reasoning) -> str:
         self._hit_round_limit = False
-        turn_start = {"role": "user", "content": user_input}
+        self._edited, self._page_checks = False, 0
         self.messages.append(turn_start)
         self.context.maybe_compress(self.messages, self.llm)
         if self.goal is not None:
@@ -182,7 +198,7 @@ class Agent:
                 self.messages.append(resp.message)
                 if self._background_results_ready():
                     continue  # delivered at the top of the loop
-                verdict = self._goal_gate()
+                verdict = self._page_gate() or self._goal_gate()
                 if verdict is None:
                     self._extract_memories(turn_start)
                     return resp.content
@@ -201,20 +217,12 @@ class Agent:
                     if result is None:
                         result = self._run_tool(tc)
                         self._post_hooks(tc, result)
-                    self.messages.append({
-                        "role": "tool",
-                        "tool_call_id": tc.id,
-                        "content": result,
-                    })
+                    self.messages.append(tool_message(tc.id, result))
                 else:
                     # parallel execution for multiple tool calls
                     results = self._exec_tools_parallel(resp.tool_calls, on_tool)
                     for tc, result in zip(resp.tool_calls, results):
-                        self.messages.append({
-                            "role": "tool",
-                            "tool_call_id": tc.id,
-                            "content": result,
-                        })
+                        self.messages.append(tool_message(tc.id, result))
             except KeyboardInterrupt:
                 # Ctrl+C mid-execution would leave the assistant tool_calls
                 # message without replies, poisoning the next request; backfill
@@ -250,9 +258,12 @@ class Agent:
         self._checkpoint()
         began = time.monotonic()
         result = self._exec_tool(tc)
+        if tc.name in FILE_WRITERS and tool_status(tc.name, result) == "ok":
+            self._edited = True
         if self.events is not None:
+            shown = {"attachments": public(result.attachments)} if isinstance(result, ToolResult) else {}
             self.events.emit("tool_finished", call_id=tc.id, name=tc.name, status=tool_status(tc.name, result),
-                             result=result, duration_ms=int((time.monotonic() - began) * 1000))
+                             result=result, duration_ms=int((time.monotonic() - began) * 1000), **shown)
         return result
 
     def _deliver_background(self) -> None:
@@ -274,6 +285,22 @@ class Agent:
         if self.background.wait_at_end or (self.goal is not None and self.goal.active):
             self.background.wait_all()
         return bool(self.background.finished())
+
+    def _page_gate(self) -> str | None:
+        """Files were changed while a page of this computer was open in the browser: load
+        it again. A string sends the model back to work, with the errors that are new."""
+        if self.page_check is None or not self._edited or self.plan_mode or self._page_checks >= MAX_PAGE_CHECKS:
+            return None
+        self._edited = False
+        self._page_checks += 1
+        found = self.page_check()
+        if found is None:
+            return None
+        url, errors = found
+        if self.events is not None:
+            self.events.emit("page_checked", url=url, errors=errors)
+        return f"{PAGE_CHECK_PREFIX} After your changes {url} was loaded again, and it has new errors:\n" \
+            f"{quote_untrusted(errors, 'console', url)}\nFix them if your changes caused them. Otherwise say so." if errors else None
 
     def _goal_gate(self) -> str | None:
         """None lets the model stop; a string is the judge's "keep going".
@@ -327,15 +354,23 @@ class Agent:
         refusal, returned as the tool result instead of executing."""
         # plan mode outranks consent, even --yes: while it's on nothing mutates
         if self.plan_mode and tc.name not in Permission.CHANGES_NOTHING:
-            return (
-                "Plan mode is on, so this call was refused: plan mode is "
-                "read-only. Do not retry it. Keep investigating with the "
-                "read-only tools, then present the plan and stop. The user can "
-                'approve it by typing "approve", or exit plan mode with /plan.'
-            )
+            if tc.name == "bash" and self.permission is not None and self.permission.reviewer is not None:
+                return self.permission.check_plan_command(tc.arguments, self.review_history)
+            if not (tc.name == "agent" and AgentTool.only_research(tc.arguments)):
+                return (
+                    "Plan mode is on, so this call was refused: plan mode is "
+                    "read-only. Do not retry it. Keep investigating with the "
+                    "read-only tools, then present the plan and stop. The user can "
+                    'approve it by typing "approve", or exit plan mode with /plan.'
+                )
         if self.permission is None:
             return None
-        return self.permission.check(tc.name, tc.arguments)
+        return self.permission.check(tc.name, tc.arguments, self.review_history)
+
+    def review_history(self) -> list[dict]:
+        """What the reviewer of auto mode may know about this conversation."""
+        before = self.history_before()
+        return [*before, *history(self.messages, worker=bool(before))]
 
     def _exec_tool(self, tc) -> str:
         """Execute a single tool call, returning the result string."""
@@ -370,7 +405,7 @@ class Agent:
         # from pool workers would interleave several prompts on one terminal
         results = [self._refusal(tc) for tc in tool_calls]
         pending = [i for i, refusal in enumerate(results) if refusal is None]
-        if self.safe_parallel:
+        if self.safe_parallel or any(tc.name.startswith(("browser_", "preview_")) for tc in tool_calls):
             self._exec_in_segments(tool_calls, pending, results)
             return results
         self._exec_pool(tool_calls, pending, results)
@@ -407,7 +442,7 @@ class Agent:
             # does not redo them; chat() marks only the rest as interrupted
             for tc, result in zip(tool_calls, results):
                 if result is not None:
-                    self.messages.append({"role": "tool", "tool_call_id": tc.id, "content": result})
+                    self.messages.append(tool_message(tc.id, result))
             raise
 
     def _exec_pool(self, tool_calls, indices, results) -> None:

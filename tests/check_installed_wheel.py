@@ -24,6 +24,9 @@ def main():
         sources = [name for name in archive.namelist() if name.startswith("minicoder/") and name.endswith(".py")]
         expected = {path.relative_to(checkout).as_posix() for path in (checkout / "minicoder").rglob("*.py")}
         assert set(sources) == expected and len(sources) == len(expected), "wheel source inventory differs"
+        page = [name for name in archive.namelist() if name.startswith("minicoder/web/static/")]
+        assert "minicoder/web/static/index.html" in page and any(name.endswith(".js") for name in page), \
+            "the page is missing: run `npm ci && npm run build` in ui/ before building the wheel"
         for name in sources:
             relative = PurePosixPath(name)
             assert ".." not in relative.parts

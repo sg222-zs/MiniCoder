@@ -4,7 +4,8 @@ import re
 from pathlib import Path
 from typing import ClassVar
 
-from .base import Tool, keep_visible
+from .. import docsearch
+from .base import Tool, keep_visible, quote_untrusted
 
 # skip these dirs to avoid noise
 _SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".tox", "dist", "build"}
@@ -35,9 +36,15 @@ class GrepTool(Tool):
         "required": ["pattern"],
     }
 
-    def __init__(self, visible=None):
+    def __init__(self, visible=None, documents: bool = False):
         # Permission.visible: approving a search does not open every file in it
         self._visible = visible
+        self._documents = documents
+        if documents:
+            self.description += (
+                " Also searches the text of PDF, Word (.docx) and Excel (.xlsx) files, there ignoring case. Each hit "
+                "names its page, offset or row, so that you can open the place with read_document."
+            )
 
     def execute(self, pattern: str, path: str = ".", include: str | None = None) -> str:
         try:
@@ -57,6 +64,11 @@ class GrepTool(Tool):
             files, scan_truncated = self._walk(base, include)
             if self._visible is not None:
                 files, note = keep_visible(files, self._visible(base))
+
+        documents = ""
+        if self._documents:
+            documents, files = self._search_documents(pattern, files, path), [f for f in files if not docsearch.is_document(f)]
+            note = documents + note
 
         scan_limit_msg = "... (5000 file scan limit reached; results may be incomplete)"
         matches = []
@@ -80,7 +92,19 @@ class GrepTool(Tool):
             return "\n".join(matches) + note
         if scan_truncated:
             return f"No matches found in scanned files.\n{scan_limit_msg}{note}"
-        return f"No matches found.{note}"
+        return f"No matches found{' in text files' if documents else ''}.{note}"
+
+    @staticmethod
+    def _search_documents(pattern: str, files: list[Path], source: str) -> str:
+        """What to add to the result; empty if there are no documents."""
+        found = docsearch.search(pattern, files)
+        out = ""
+        if found.lines:
+            out = "\nIn documents:\n" + quote_untrusted("\n".join(found.lines), "document text", source)
+        elif any(map(docsearch.is_document, files)):
+            out = "\nNo matches found in documents."
+        notes = found.notes[:10] + ([f"and {len(found.notes) - 10} more notes like these"] if len(found.notes) > 10 else [])
+        return out + "".join(f"\n({note})" for note in notes)
 
     @staticmethod
     def _walk(root: Path, include: str | None) -> tuple[list[Path], bool]:

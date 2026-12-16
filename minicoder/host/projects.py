@@ -9,17 +9,22 @@ folder was last opened, and which ones the user took off the list:
 The working directory decides what runs without a question, for the file tools
 as for the sandbox. So only the user may choose it, on the page: there is no
 tool for it, and no command in the protocol of --serve.
+
+A conversation in a worktree belongs to the project that it was made from.
 """
 
 import json
 import os
+import threading
 import time
 from pathlib import Path
 
 from ..session import list_sessions
+from . import worktrees
 
 PROJECTS_FILE = Path.home() / ".minicoder" / "web" / "projects.json"
 MAX_SESSIONS = 200  # the most that one project shows
+_lock = threading.Lock()  # between reading and writing the file
 
 
 def resolve_folder(path: str) -> str:
@@ -61,10 +66,25 @@ def list_folders(path: str) -> dict:
     }
 
 
-def list_projects(current: str) -> list[dict]:
-    """Every project with its conversations, the last used one first."""
-    stored = _read()
-    sessions: dict[str, list[dict]] = {current: []}
+def known(path: str) -> bool:
+    """Has the user opened this folder before?"""
+    return path in _read() or any(p["path"] == path for p in list_projects())
+
+
+def in_repository(path: str) -> bool:
+    """As git sees it, but without asking git for every project."""
+    for folder in (Path(path), *Path(path).parents):
+        git = folder / ".git"  # a file in a worktree; empty if it is from our sandbox
+        if git.is_file() or (git / "HEAD").is_file():
+            return True
+    return False
+
+
+def list_projects(*in_use: str) -> list[dict]:
+    """Every project with its conversations, the last used one first. Those in
+    use are listed even if they were taken off the list."""
+    stored, copies = _read(), worktrees.records()
+    sessions: dict[str, list[dict]] = {path: [] for path in in_use}
     for path, entry in stored.items():
         if not entry.get("removed"):
             sessions[path] = []
@@ -75,13 +95,17 @@ def list_projects(current: str) -> list[dict]:
         if s["saved_at"] == "?":
             s["saved_at"] = ""
         path = os.path.realpath(cwd)
-        if path == current or not stored.get(path, {}).get("removed"):
+        if (copy := copies.get(s["id"])) is not None:
+            path = copy["project"]
+            s["worktree"] = {"branch": copy["branch"], "path": copy["path"], "exists": os.path.isdir(copy["path"])}
+        if path in in_use or not stored.get(path, {}).get("removed"):
             sessions.setdefault(path, []).append(s)
     projects = []
     for path, items in sessions.items():
         items.sort(key=lambda s: s["saved_at"], reverse=True)
         used = max(stored.get(path, {}).get("used", ""), items[0]["saved_at"] if items else "")
-        projects.append({"path": path, "exists": os.path.isdir(path), "used": used, "sessions": items[:MAX_SESSIONS]})
+        projects.append({"path": path, "exists": os.path.isdir(path), "used": used, "git": in_repository(path),
+                         "sessions": items[:MAX_SESSIONS]})
     projects.sort(key=lambda p: p["used"], reverse=True)
     names = [Path(p["path"]).name or p["path"] for p in projects]
     for project, name in zip(projects, names):
@@ -92,13 +116,15 @@ def list_projects(current: str) -> list[dict]:
 
 def touch(path: str) -> None:
     """The folder was opened, so it is on the list again if it was not."""
-    _write({**_read(), path: {"used": time.strftime("%Y-%m-%d %H:%M:%S")}})
+    with _lock:
+        _write({**_read(), path: {"used": time.strftime("%Y-%m-%d %H:%M:%S")}})
 
 
 def remove(path: str) -> None:
     """Off the list. The folder and its conversations stay."""
-    stored = _read()
-    _write({**stored, path: {**stored.get(path, {}), "removed": True}})
+    with _lock:
+        stored = _read()
+        _write({**stored, path: {**stored.get(path, {}), "removed": True}})
 
 
 def _read() -> dict[str, dict]:

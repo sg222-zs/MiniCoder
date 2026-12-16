@@ -35,23 +35,30 @@ dependencies = [
     "python-dotenv>=1.0",
 ]
 
+[tool.hatch.build]
+artifacts = ["minicoder/web/static"]  # the page, built from ui/ and not in git
+
 [tool.hatch.build.targets.wheel]
 packages = ["minicoder"]
 
+[tool.hatch.build.targets.sdist]
+exclude = ["ui", "desktop", "evals", ".github"]  # from an sdist nobody has to build the page again
+
 [project.optional-dependencies]
 litellm = ["litellm>=1.60.0,<2.0.0"]
-web = ["fastapi>=0.110", "uvicorn>=0.29", "websockets>=12.0"]
+web = ["fastapi>=0.110", "uvicorn>=0.29", "websockets>=12.0", "pypdf>=5.0", "openpyxl>=3.1"]  # files can be uploaded
 docs = ["pypdf>=5.0", "openpyxl>=3.1"]
 dev = ["pytest>=7.0", "ruff>=0.9.0", "minicoder[web,docs]"]
 
 [project.scripts]
 minicoder = "minicoder.cli:main"
 minicoder-web = "minicoder.web.app:main"
+minicoder-host = "minicoder.host.pipe:main"
 
 [project.urls]
-Homepage = "https://github.com/sg222-zs/code-agent"
-Repository = "https://github.com/sg222-zs/code-agent"
-Issues = "https://github.com/sg222-zs/code-agent/issues"
+Homepage = "https://github.com/sg222-zs/MiniCoder"
+Repository = "https://github.com/sg222-zs/MiniCoder"
+Issues = "https://github.com/sg222-zs/MiniCoder/issues"
 
 [tool.ruff]
 line-length = 130

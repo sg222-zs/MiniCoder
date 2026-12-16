@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile, mkdtemp
 
+from .attachments import typed_text
 from .context import ContextManager
 
 SESSIONS_DIR = Path.home() / ".minicoder" / "sessions"
@@ -385,7 +386,8 @@ def list_sessions(
             for message in saved.messages:
                 content = message.get("content")
                 if message["role"] == "user" and isinstance(content, str) and content:
-                    preview = content[:80]
+                    names = ", ".join(a["name"] for a in message.get("attachments") or ())
+                    preview = (typed_text(message) or names)[:80]
                     break
             if query and not any(query in field.casefold() for field in (f.stem, saved.model, preview, saved.title or "")):
                 continue

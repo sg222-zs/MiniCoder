@@ -20,3 +20,11 @@ venv/
 key
 *.key
 secrets/
+
+# 文档问答评测生成的资料和结果
+evals/**/corpus/
+evals/**/results*.json
+
+# 界面：从 ui/ 构建，不提交
+node_modules/
+minicoder/web/static/

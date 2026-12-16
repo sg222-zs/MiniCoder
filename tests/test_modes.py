@@ -166,7 +166,7 @@ def test_without_a_sandbox_the_request_does_not_speak_of_one(tmp_path):
 def test_process_confines_commands_or_asks(process, tmp_path):  # noqa: F811
     """The real thing, with whatever this machine offers."""
     call = [("bash", {"command": "echo x > made; echo x > ../escaped"})]
-    proc, client = process([call, "done"], MINICODER_MODE="auto")
+    proc, client = process([call, '{"decision": "block", "reason": "writes elsewhere"}', "done"], MINICODER_MODE="auto")
     ready = client.wait("ready")
     assert ready["mode"] == "auto"
     client.say()
@@ -176,8 +176,9 @@ def test_process_confines_commands_or_asks(process, tmp_path):  # noqa: F811
         assert (tmp_path / "made").exists() and not (tmp_path.parent / "escaped").exists()
     else:
         assert os.name == "nt" or ready["sandbox_problem"]
-        client.send("approval_response", request_id=client.wait("approval_requested")["request_id"], decision="deny")
+        assert client.wait("review_finished")["reason"] == "writes elsewhere"  # a model decides, not the user
         client.wait("turn_finished")
+        assert not any(e["type"] == "approval_requested" for e in client.events)
         assert not (tmp_path / "made").exists()
     client.send("shutdown")
     client.drain()

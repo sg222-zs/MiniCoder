@@ -1,0 +1,170 @@
+// What a tool call is about, in words.
+import { rows } from "./diff.ts";
+import type { Arguments, Change } from "./protocol.ts";
+import type { Item, Tool } from "./state.ts";
+
+export function shorten(path: string, cwd: string): string {
+  const below = cwd.length + 1;
+  return path.startsWith(cwd) && /[\\/]/.test(path[cwd.length] ?? "") ? path.slice(below) : path;
+}
+
+/** the one argument that says it */
+export function what(args: Arguments, cwd: string, names: Record<string, string>): string {
+  if (typeof args.action === "string") return args.action in SERVER ? `${SERVER[args.action]} ${args.command ?? ""}`.trim() : act(args);
+  const value = args.command ?? args.file_path ?? args.url ?? args.pattern ?? args.query ?? args.task ?? args.path ?? args.name
+    ?? (Array.isArray(args.tasks) ? args.tasks.map((t) => t?.name ?? t?.task ?? t?.content).join("、") : Object.values(args)[0]);
+  if (typeof value !== "string") return value === undefined ? "" : JSON.stringify(value);
+  return names[value.split(/[\\/]/).pop()!] ?? shorten(value, cwd);
+}
+
+const SERVER: Record<string, string> = { start: "启动", log: "看日志", stop: "停止" };
+const ACTS: Record<string, string> = {
+  click: "点击", type: "输入", press: "按键", select: "选择", hover: "移到", scroll: "滚动", back: "后退", forward: "前进", reload: "重新加载",
+};
+
+/** A step of browser_act. element: what its ref means, as `button 'Save'` */
+export function act(args: Arguments, element?: string): string {
+  const name = element?.match(/'(.*)'|"(.*)"/)?.slice(1).find(Boolean) ?? element ?? (typeof args.ref === "string" ? args.ref : "");
+  const text = typeof args.text === "string" ? (args.action === "type" ? `“${args.text}”` : args.text) : "";
+  return [ACTS[String(args.action)] ?? String(args.action), text, name && (text ? `（${name}）` : `“${name}”`)].filter(Boolean).join(" ");
+}
+
+export function describe(args: Arguments): string {
+  if (typeof args.command === "string") return `$ ${args.command}${args.outside_sandbox ? "\n（申请在沙箱外运行）" : ""}`;
+  return Object.entries(args).map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`).join("\n");
+}
+
+export function duration(ms: number | null): string {
+  if (ms === null || ms < 100) return "";
+  return ms < 60_000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.floor(ms / 60_000)}m${Math.round((ms % 60_000) / 1000)}s`;
+}
+
+const KINDS: Record<string, string> = {
+  read_file: "read", read_document: "read", grep: "search", glob: "search", search_code: "search", edit_file: "edit", write_file: "edit",
+  browser_open: "browser", browser_read: "browser", browser_act: "browser", browser_screenshot: "browser", browser_console: "browser", preview_server: "browser",
+};
+const WORDS: Record<string, (n: number) => string> = {
+  read: (n) => `看了 ${n} 个文件`, search: (n) => `搜索 ${n} 次`, edit: (n) => `改了 ${n} 个文件`,
+  bash: (n) => `运行 ${n} 条命令`, web_fetch: (n) => `打开 ${n} 个网页`, web_search: (n) => `联网搜索 ${n} 次`,
+  browser: (n) => `操作浏览器 ${n} 次`, agent: (n) => `派出 ${n} 个子任务`, todo_write: () => "更新计划", load_skill: (n) => `加载 ${n} 个技能`,
+};
+
+/** "看了 3 个文件，运行 2 条命令". A file that was read twice is one file. */
+export function summary(tools: Tool[]): string {
+  const counted = new Map<string, Set<unknown>>();
+  for (const tool of tools) {
+    const kind = KINDS[tool.name] ?? tool.name;
+    const one = kind === "read" || kind === "edit" ? tool.arguments.file_path ?? tool.arguments.path ?? tool.key : tool.key;
+    counted.set(kind, (counted.get(kind) ?? new Set()).add(one));
+  }
+  const parts = [...counted].map(([kind, set]) => WORDS[kind]?.(set.size) ?? `${kind} ${set.size} 次`);
+  const failed = tools.filter((t) => t.status === "error" || t.status === "denied").length;
+  return parts.join("，") + (failed ? `，${failed} 个没有成功` : "");
+}
+
+export type Segment = { type: "item"; item: Item } | { type: "steps"; key: number; items: Item[]; tools: Tool[] };
+
+/** Neighbouring calls, with the thoughts between them, become one line. */
+export function segments(items: Item[]): Segment[] {
+  const out: Segment[] = [];
+  let steps: Item[] = [];
+  const flush = () => {
+    const tools = steps.filter((i): i is Tool => i.kind === "tool");
+    if (tools.length > 1) out.push({ type: "steps", key: steps[0]!.key, items: steps, tools });
+    else out.push(...steps.map((item) => ({ type: "item", item }) as const));
+    steps = [];
+  };
+  for (const item of items) {
+    if (item.kind === "tool" || item.kind === "thinking") steps.push(item);
+    else {
+      flush();
+      out.push({ type: "item", item });
+    }
+  }
+  flush();
+  return out;
+}
+
+export function alwaysLabel(rule: string): string {
+  const [tool = ""] = rule.split(":", 1), pattern = rule.slice(tool.length + 1);
+  if (!pattern) return `总是允许 ${tool}`;
+  if (tool === "browser_open") return `总是允许打开 ${pattern}`;
+  if (tool === "browser_act") return `总是允许在 ${pattern} 上操作`;
+  return tool === "bash" ? "总是允许这条命令" : `总是允许 ${tool} ${pattern}`;
+}
+
+/** "48 秒", "3 分 5 秒" */
+export function spent(ms: number): string {
+  const seconds = Math.max(1, Math.round(ms / 1000)), minutes = Math.floor(seconds / 60);
+  if (!minutes) return `${seconds} 秒`;
+  return minutes < 60 ? `${minutes} 分 ${seconds % 60} 秒` : `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`;
+}
+
+/** How long ago, as short as the sidebar needs it. saved: "2026-12-16 01:30:00", local time */
+export function age(saved: string, now = Date.now()): string {
+  const minutes = Math.floor((now - new Date(saved.replace(" ", "T")).getTime()) / 60_000);
+  if (!Number.isFinite(minutes)) return "";
+  if (minutes < 1) return "刚刚";
+  if (minutes < 60) return `${minutes} 分`;
+  if (minutes < 1440) return `${Math.floor(minutes / 60)} 时`;
+  if (minutes < 43200) return `${Math.floor(minutes / 1440)} 天`;
+  return `${Math.floor(minutes / 43200)} 月`;
+}
+
+/** "2 天前" */
+export function ago(at: number, now = Date.now()): string {
+  const said = age(new Date(at).toISOString(), now);
+  return said === "刚刚" ? said : said.replace("分", "分钟").replace("时", "小时").replace("月", "个月") + "前";
+}
+
+const VERBS: Record<string, string> = {
+  read_file: "查看", read_document: "阅读", grep: "搜索", glob: "查找", search_code: "检索代码", edit_file: "修改", write_file: "写入",
+  bash: "运行", web_fetch: "打开网页", web_search: "联网搜索", agent: "子任务", todo_write: "更新计划", load_skill: "使用技能",
+  browser_open: "浏览器打开", browser_read: "读取页面", browser_act: "操作页面", browser_screenshot: "页面截图", browser_console: "查看控制台", preview_server: "本地服务",
+};
+export const verb = (name: string) => VERBS[name] ?? name;
+
+export interface Counted { path: string; add: number; del: number }
+
+export function lines(diff: string): { add: number; del: number } {
+  const found = rows(diff);
+  return { add: found.filter((r) => r.kind === "add").length, del: found.filter((r) => r.kind === "del").length };
+}
+
+const long = (text: unknown) => (typeof text === "string" && text ? text.replace(/\n$/, "").split("\n").length : 0);
+
+/** What one call has changed in a file, or null */
+export function edited(tool: Tool): Counted | null {
+  const { name, result, status, arguments: args } = tool, path = args.file_path;
+  if (status !== "ok" || typeof path !== "string") return null;
+  if (name === "edit_file") {
+    // a long diff is cut off in the result
+    return { path, ...(result.includes("(diff truncated)") ? { add: long(args.new_string), del: long(args.old_string) } : lines(result.slice(result.indexOf("\n") + 1))) };
+  }
+  if (name !== "write_file") return null;
+  const counts = result.match(/ \(\+(\d+) -(\d+)\)$/);
+  return { path, add: counts ? Number(counts[1]) : long(args.content), del: counts ? Number(counts[2]) : 0 };
+}
+
+/** The files that a turn has changed. known: what the host has found by comparing, if it has */
+export function changed(items: Item[], cwd: string, known?: Change[]): Counted[] {
+  if (known?.length) return known.map((c) => ({ path: c.path, ...(c.diff ? lines(c.diff) : { add: 0, del: 0 }) }));
+  const found = new Map<string, Counted>();
+  for (const item of items) {
+    const one = item.kind === "tool" ? edited(item) : null;
+    if (!one) continue;
+    const path = /^([\\/]|\w:)/.test(one.path) ? one.path : `${cwd}/${one.path.replace(/^\.\//, "")}`, before = found.get(path);
+    found.set(path, { path, add: one.add + (before?.add ?? 0), del: one.del + (before?.del ?? 0) });
+  }
+  return [...found.values()].filter((f) => f.add || f.del); // written again as it was: no change
+}
+
+/** Finds the file that is meant by a name in a reply, among those that the conversation has had to do with. */
+export function finder(paths: Iterable<string>): (text: string) => string | null {
+  const known = [...new Set(paths)];
+  return (text) => {
+    const name = text.trim().replace(/(:\d+(-\d+)?|#L\d+(-L?\d+)?)$/, "").replace(/^\.\//, "");
+    if (!/[\w\u4e00-\u9fff]\.\w+$/.test(name)) return null;
+    return known.find((p) => p === name) ?? known.find((p) => p.replaceAll("\\", "/").endsWith(`/${name}`)) ?? null;
+  };
+}

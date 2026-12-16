@@ -2,10 +2,11 @@
 
 import pytest
 
-from minicoder import Config, checkpoints, cli
+from minicoder import Config, attachments, checkpoints, cli, docsearch, project_doc, vision
 from minicoder import llm as llm_module
 from minicoder import memory as memory_module
 from minicoder import skills as skills_module
+from minicoder.host import providers, settings
 from minicoder.tools import ALL_TOOLS
 
 
@@ -22,6 +23,23 @@ def _checkpoints_isolated(tmp_path, monkeypatch):
 def _pricing_isolated(tmp_path, monkeypatch):
     """Cost estimates must never read the real ~/.minicoder/pricing.json."""
     monkeypatch.setattr(llm_module, "PRICING_FILE", tmp_path / "pricing.json")
+
+
+@pytest.fixture(autouse=True)
+def _uploads_isolated(tmp_path, monkeypatch):
+    """Files and what is known about models must never go to the real ~/.minicoder."""
+    monkeypatch.setattr(attachments, "UPLOADS", tmp_path / "uploads")
+    monkeypatch.setattr(vision, "VISION_FILE", tmp_path / "vision.json")
+    monkeypatch.setattr(project_doc, "USER_FILE", tmp_path / "user" / "AGENTS.md")
+    monkeypatch.setattr(docsearch, "CACHE", tmp_path / "document-cache")
+
+
+@pytest.fixture(autouse=True)
+def _settings_isolated(tmp_path, monkeypatch):
+    """Nor may what the user has set on the settings page reach a test."""
+    monkeypatch.setattr(settings, "FILE", tmp_path / "settings.json")
+    monkeypatch.setattr(providers, "FILE", tmp_path / "providers.json")
+    monkeypatch.setattr(providers, "KEYS", tmp_path / "credentials.json")
 
 
 @pytest.fixture(autouse=True)
@@ -53,6 +71,8 @@ def _sandbox_env_isolated(monkeypatch):
         "MINICODER_SKILLS", "MINICODER_SAFE_PARALLEL", "MINICODER_BACKGROUND",
         "MINICODER_AUTOSAVE", "MINICODER_PROJECT_DOC",
         "MINICODER_WEB", "MINICODER_SEARCH", "MINICODER_SEARXNG_URL", "MINICODER_DOCS", "MINICODER_MODE",
+        "MINICODER_UPLOADS", "MINICODER_PROTOCOL", "MINICODER_AUTH", "MINICODER_REVIEW_MODEL", "MINICODER_BROWSER",
+        "MINICODER_HOST_BROWSER",
     ):
         monkeypatch.delenv(name, raising=False)
 

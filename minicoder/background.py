@@ -50,7 +50,9 @@ class Task:
 
 
 def is_notice(message: dict) -> bool:
-    return message.get("role") == "user" and str(message.get("content") or "").startswith(NOTICE_PREFIX)
+    """Sent in the place of the user, but by this program: results of background
+    tasks, and what the checks at the end of a turn have found (goal.py, agent.py)."""
+    return message.get("role") == "user" and str(message.get("content") or "").startswith((NOTICE_PREFIX, "[goal check ", "[page check] "))
 
 
 def read_log(path: Path, head: int = NOTICE_HEAD, tail: int = NOTICE_TAIL) -> str:

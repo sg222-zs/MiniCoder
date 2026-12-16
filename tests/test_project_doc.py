@@ -4,7 +4,7 @@ import os
 
 import pytest
 
-from minicoder import Agent
+from minicoder import Agent, project_doc
 from minicoder.demo import ScriptedLLM
 from minicoder.project_doc import find_project_docs, load_project_doc
 from minicoder.tools.agent import AgentTool
@@ -38,6 +38,14 @@ def test_worktree_git_file_marks_the_root(repo):
 def test_an_empty_git_directory_is_not_a_repository(repo):
     (repo / "pkg" / "deep" / ".git").mkdir()  # what the sandbox puts where there is none
     assert find_project_docs(str(repo / "pkg" / "deep"))[0] == repo / "AGENTS.md"
+
+
+def test_the_users_own_file_comes_first(repo):
+    project_doc.USER_FILE.parent.mkdir()
+    project_doc.USER_FILE.write_text("answer in Chinese")
+    docs = find_project_docs(str(repo))
+    assert docs == [project_doc.USER_FILE, repo / "AGENTS.md"]
+    assert load_project_doc(docs).index("answer in Chinese") < load_project_doc(docs).index("root rule")
 
 
 def test_without_git_only_cwd_counts(tmp_path):

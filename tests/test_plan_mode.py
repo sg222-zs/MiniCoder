@@ -67,7 +67,7 @@ def test_system_prompt_gains_the_plan_section_only_while_on():
     agent.plan_mode = True
     system = agent._full_messages()[0]["content"]
     assert "# Plan mode" in system
-    assert "numbered list" in system
+    assert "numbered\n   list" in system
     agent.plan_mode = False
     assert "# Plan mode" not in agent._full_messages()[0]["content"]
 

@@ -1,5 +1,6 @@
 """File creation / overwrite."""
 
+from collections import Counter
 from pathlib import Path
 from typing import ClassVar
 
@@ -38,11 +39,27 @@ class WriteFileTool(Tool):
                 p = Path(file_path).expanduser().resolve()
                 p.parent.mkdir(parents=True, exist_ok=True)
                 _record_checkpoint(p)
+                before = _text(p)
                 p.write_text(content, encoding="utf-8")
                 _record_write(p, p.read_bytes())
                 _changed_files.add(str(p))
             n_lines = content.count("\n") + (1 if content and not content.endswith("\n") else 0)
-            return f"Wrote {n_lines} lines to {file_path}"
+            return f"Wrote {n_lines} lines to {file_path}{_counts(before, content)}"
         except Exception as e:  # noqa: BLE001
             # boundary: the agent gets an error string, not a traceback
             return f"Error: {e}"
+
+
+def _text(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _counts(before: str | None, after: str) -> str:
+    """How much of a file that was there is different now."""
+    if before is None:
+        return ""
+    old, new = Counter(before.splitlines()), Counter(after.splitlines())
+    return f" (+{(new - old).total()} -{(old - new).total()})"

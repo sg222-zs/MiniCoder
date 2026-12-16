@@ -3,12 +3,14 @@
 README.md explains a project to people; AGENTS.md tells agents how to work on
 it (test command, style, what not to touch). Files are collected from the git
 root down to the working directory, so a subdirectory can refine the rules of
-the whole repository: closer files come later and win.
+the whole repository: closer files come later and win. Before all of them comes
+~/.minicoder/AGENTS.md, what the user wants in every project.
 """
 
 from pathlib import Path
 
 FILENAME = "AGENTS.md"
+USER_FILE = Path.home() / ".minicoder" / FILENAME
 MAX_BYTES = 32 * 1024  # in total; this text is sent with every request
 
 
@@ -25,7 +27,7 @@ def _directories(cwd: Path) -> list[Path]:
 
 def find_project_docs(cwd: str) -> list[Path]:
     directories = _directories(Path(cwd).resolve())
-    found = []
+    found = [USER_FILE] if USER_FILE.is_file() else []
     for directory in directories:
         path = directory / FILENAME
         # a link to CLAUDE.md is common; one that leaves the repository could

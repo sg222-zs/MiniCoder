@@ -143,6 +143,7 @@ class LocalSandbox:
         platform: str = sys.platform,
     ):
         self.boundary = Boundary(workspace, protected)
+        self.readable = READABLE  # shown although they are in a hidden place
         self.workspace = self.boundary.workspace
         self._mac = platform == "darwin"
         self.name = "Seatbelt" if self._mac else "bubblewrap"
@@ -156,7 +157,7 @@ class LocalSandbox:
             f" Commands run in a sandbox: they can read most of the system, but write only below {self.workspace} "
             f"(except .git and .env) and in {tmp}, which is private to this session and invisible to the file tools. "
             "There is no network. If a command needs more, for example to install packages, commit, or write "
-            "elsewhere, call it with outside_sandbox=true; the user is then asked."
+            "elsewhere, call it with outside_sandbox=true; that has to be approved first."
         )
 
     # -- lifecycle -----------------------------------------------------------------
@@ -252,7 +253,7 @@ class LocalSandbox:
                 argv.extend(["--ro-bind", "/dev/null", path])
                 return
             argv.extend(["--tmpfs", path])
-            for shown in map(os.path.realpath, map(os.path.expanduser, READABLE)):
+            for shown in map(os.path.realpath, map(os.path.expanduser, self.readable)):
                 if os.path.isdir(shown) and Path(shown).is_relative_to(path):
                     argv.extend(["--ro-bind", shown, shown])
             argv.extend(["--remount-ro", path])  # or files written here would vanish without an error
@@ -280,7 +281,7 @@ class LocalSandbox:
             quoted = ['"' + p.replace("\\", "\\\\").replace('"', '\\"') + '"' for p in paths]
             return f"({action} {' '.join(f'({kind} {p})' for p in quoted)})\n" if quoted else ""
 
-        shown = [os.path.realpath(os.path.expanduser(p)) for p in READABLE]
+        shown = [os.path.realpath(os.path.expanduser(p)) for p in self.readable]
         return SEATBELT_BASE + "".join([
             rule("deny file-read*", "subpath", [p for p in hidden if not self.boundary.inside(p)]),
             rule("allow file-read*", "subpath", shown),

@@ -1,21 +1,24 @@
 # MiniCoder
 
-An AI coding agent that runs on your machine, with a web page and a command line. It reads code, edits files and runs commands, and shows you the diff and waits for your approval before it changes anything.
+An AI coding agent that runs on your machine, as a desktop program, a web page and a command line. It reads code, edits files and runs commands, and shows you the diff and waits for your approval before it changes anything.
 
 English | [中文](README_CN.md)
 
-[![Tests](https://github.com/sg222-zs/code-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/sg222-zs/code-agent/actions)
+[![Tests](https://github.com/sg222-zs/MiniCoder/actions/workflows/ci.yml/badge.svg)](https://github.com/sg222-zs/MiniCoder/actions)
 [![Python](https://img.shields.io/badge/python-3.10+-blue)](https://python.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-This is a learning project: the core features of tools like Codex and Claude Code, in a codebase small enough for one person to read and explain. It uses no agent framework, and the web page needs no Node and no build step.
+This is a learning project: the core features of tools like Codex and Claude Code, in a codebase small enough for one person to read and explain. It uses no agent framework.
 
 ## Features
 
 **Everyday use**
-- **Web page**: streaming chat, approvals with diffs, interrupts at any moment, a session list and a file changes panel. It picks up where it was after a reload or a lost connection
-- **Projects**: open any folder from the page; conversations are grouped by project, and you can switch at any time
-- **Plan mode**: investigate read-only, present a plan, execute once you agree
+- **Desktop and web**: the same interface. Streaming chat, approvals with diffs, interrupts at any moment. The changes panel can show the last turn only, and you can comment on a line to have it changed again
+- **Conversations side by side**: the sidebar shows which are running and which wait for you, and the desktop program sends a notification. In a git repository a conversation can work on its own copy (a worktree)
+- **Pictures and documents**: paste a screenshot, or drop in images, PDF, Word, Excel and text files. If the model cannot see pictures, you are told instead of getting a made-up answer
+- **Projects**: open any folder; conversations are grouped by project, and you can switch at any time
+- **Several model services**: keep many addresses and keys, for the OpenAI and the Anthropic protocol. Their models are listed once the connection works, and you can switch in the middle of a conversation
+- **Plan mode**: read the code and run read-only commands, present a plan, execute once you agree
 - **Undo**: revert the agent's file changes step by step
 - **Sessions**: autosave, resume, fork, search, export
 
@@ -25,23 +28,43 @@ This is a learning project: the core features of tools like Codex and Claude Cod
 - **Cross-session memory**: recalled by relevance, with secrets filtered out before saving
 - **Sub-agents**: work on sub-tasks in their own context, in parallel if you like
 - **Background commands**: slow commands run on the side, and their results join the conversation when they end
-- **Web and documents**: search, read web pages, and read PDF, Word and Excel files, with sources in the answer
+- **Browser**: drives the Chrome or Edge of your computer to open and use pages, take pictures and read the console, for example to check the site you work on. A panel shows you the same page; you can use it yourself at any time, or point at an element and say what to change. One click starts the local server of the project. After changes the page is loaded again, and new errors go to the model. No extra package, and your own logins stay out of it
+- **Web and documents**: search and read web pages, search and read a collection of PDF, Word and Excel files, with sources in the answer. There is no index, so a changed file is found at once
 - **Extensions**: MCP servers, skills, hooks, `AGENTS.md`
 
 **Safety and cost**
 - **Light sandbox**: commands run without a question in a sandbox that has no network, can write only the working directory and cannot see credentials. Leaving it asks first. It uses bubblewrap on Linux and Seatbelt on macOS; without one, every command asks. Docker can take its place
-- **Three permission modes**: review, auto and full, which you can switch in the middle of a conversation
+- **Permission modes**: review, auto, plan and full, which you can switch in the middle of a conversation. Auto does not interrupt you: a separate model call reviews risky actions
 - **Approvals and permission rules**: changing files, leaving the sandbox, opening web pages and reading outside the working directory ask first by default; rules can match paths, commands and hosts
 - **Cost limit**: each request is estimated before it is sent, and not sent if it could exceed the budget
 
-## Quick start
+## Desktop
 
-You need Python 3.10 or later and a model service with an OpenAI-compatible API. Linux, macOS and Windows are supported. On Windows, install [Git for Windows](https://gitforwindows.org/) first, since bash commands run through it. The sandboxes work on Linux and macOS only, and Linux needs `bubblewrap` (for example `sudo apt install bubblewrap`).
+CI adds the packages of each version to [Releases](https://github.com/sg222-zs/MiniCoder/releases). They bring their own Python, so nothing else has to be installed. After the first start, add a model service with its address and API key in the settings; the key is kept in the keychain of your system.
+
+| System | File | Notes |
+|---|---|---|
+| Linux | `.deb`, `.AppImage` | Needs glibc 2.35 or later (Ubuntu 22.04 on). With the AppImage, install `bubblewrap` yourself for the sandbox |
+| macOS | `.dmg` | Not signed: the first time, choose "Open Anyway" under System Settings → Privacy & Security |
+| Windows | `-setup.exe` | Not signed: choose "Run anyway" when SmartScreen asks. Commands run through [Git for Windows](https://gitforwindows.org/), which you install first |
+
+You can also build them. That needs Node, Rust and [the libraries that Tauri asks for](https://v2.tauri.app/start/prerequisites/); the result is in `desktop/target/release/bundle/`:
 
 ```bash
-git clone https://github.com/sg222-zs/code-agent
-cd code-agent
+(cd ui && npm ci && npm run build)
+python desktop/build_runtime.py
+(cd desktop && ../ui/node_modules/.bin/tauri build --config bundle.json)
+```
+
+## Quick start
+
+The web page and the command line are installed from source. You need Python 3.10 or later and a model service with an OpenAI-compatible API. Linux, macOS and Windows are supported. On Windows, install [Git for Windows](https://gitforwindows.org/) first, since bash commands run through it. The sandboxes work on Linux and macOS only, and Linux needs `bubblewrap` (for example `sudo apt install bubblewrap`).
+
+```bash
+git clone https://github.com/sg222-zs/MiniCoder
+cd MiniCoder
 pip install -e ".[web,docs]"
+(cd ui && npm ci && npm run build)    # the web page, needs Node 22 or later; skip it for the command line
 
 # DeepSeek as an example; OPENAI_API_KEY works too
 export DEEPSEEK_API_KEY=...
@@ -60,11 +83,13 @@ minicoder --demo                              # offline demo, no API key needed
 
 ## Switches
 
-These features are off by default. Turn them on with environment variables, in any combination, for example `MINICODER_MEMORY=1 MINICODER_SKILLS=1 minicoder-web`.
+These features are off by default. Turn them on with environment variables, in any combination (the common ones are also in the settings of the interface; a variable wins over those, except that the model service of the environment is just one of the list), for example `MINICODER_MEMORY=1 MINICODER_SKILLS=1 minicoder-web`.
 
 | Variable | Effect |
 |---|---|
 | `MINICODER_MODE=auto` | Permission mode at start-up: `review` (default), `auto` or `full` |
+| `MINICODER_REVIEW_MODEL=...` | The model that reviews actions in `auto` mode; by default that of the conversation |
+| `MINICODER_PROTOCOL=anthropic` | The model service speaks Anthropic's protocol (`/v1/messages`); default `openai`. The key then goes into `x-api-key`, unless `MINICODER_AUTH=bearer` |
 | `MINICODER_SANDBOX=docker` | Use a Docker container instead of the light sandbox. Add `MINICODER_SANDBOX_NETWORK=bridge` for network access; every command then asks. `off` uses no sandbox, and every command asks |
 | `MINICODER_CODE_SEARCH=1` | Add the `search_code` tool |
 | `MINICODER_REPO_MAP=1` | Put a repository map in the system prompt |
@@ -72,9 +97,11 @@ These features are off by default. Turn them on with environment variables, in a
 | `MINICODER_SKILLS=1` | Load skills on demand from `~/.minicoder/skills/` and `<project>/.minicoder/skills/` |
 | `MINICODER_BACKGROUND=1` | Let bash run commands in the background; `/tasks` lists them |
 | `MINICODER_SAFE_PARALLEL=1` | Within a batch of tool calls, only read-only ones run in parallel; the rest keep their order |
-| `MINICODER_PROJECT_DOC=1` | Read `AGENTS.md` from the git root down to the working directory |
+| `MINICODER_PROJECT_DOC=1` | Read `~/.minicoder/AGENTS.md`, which holds for every project, and `AGENTS.md` from the git root down to the working directory (on by default in the web page, `0` turns it off) |
 | `MINICODER_WEB=1` | Add `web_fetch`. For search, also set `MINICODER_SEARCH=tavily` and `TAVILY_API_KEY`, or `MINICODER_SEARCH=searxng` and `MINICODER_SEARXNG_URL` |
-| `MINICODER_DOCS=1` | Add `read_document` for PDF, Word and Excel files |
+| `MINICODER_BROWSER=1` | Add `browser_open`, `browser_read`, `browser_act`, `browser_screenshot`, `browser_console`, and `preview_server` for local servers. `MINICODER_BROWSER_CHECK=0` turns off the check after changes. Needs Chrome, Chromium or Edge; `MINICODER_CHROME` names one in another place |
+| `MINICODER_DOCS=1` | Add `read_document` for PDF, Word and Excel files, and let `grep` search them (always on in the web page) |
+| `MINICODER_UPLOADS=1` | Let `read_file` open pictures, and add `read_document` (always on in the web page) |
 | `MINICODER_AUTOSAVE=1` | Save the session after every turn in the terminal (always on in the web page) |
 | `MINICODER_MAX_COST_USD=0.25` | Cost limit in US dollars |
 
@@ -87,9 +114,10 @@ minicoder -p "fix the bug in calc.py" --goal "pytest exits 0 and nothing under t
 ## How it works
 
 ```
-browser page
-   │  WebSocket: events down, commands up
-minicoder-web          runs the engine process, keeps the events, resends by sequence number
+browser page                      desktop window (Tauri)
+   │  WebSocket                      │  Rust shell, stdin / stdout, no port
+minicoder-web                     minicoder-host
+   └──────────── host ───────────────┘  runs one engine process per conversation, side by side; keeps the events, resends by sequence number
    │  stdin / stdout, one JSON object per line
 minicoder --serve      agent loop, tools, approvals
    │
@@ -109,11 +137,16 @@ A good order to read the code in:
 | `minicoder/agent.py` | The main loop: call the model, run tools, handle interrupts |
 | `minicoder/tools/` | Built-in tools: reading, writing and editing files, bash, glob, grep, to-do list, sub-agents and more |
 | `minicoder/context.py` | Context compaction in three layers |
-| `minicoder/llm.py` | Model API, retries, fallback models, cost estimates |
-| `minicoder/permissions.py`, `local_sandbox.py` | Permission modes, approvals and rules, the light sandbox |
-| `minicoder/webpage.py`, `documents.py` | Fetching web pages as text, reading documents |
+| `minicoder/llm.py`, `anthropic_api.py` | Model API, both protocols, retries, fallback models, cost estimates |
+| `minicoder/permissions.py`, `review.py`, `local_sandbox.py` | Permission modes, approvals and rules, the automatic review, the light sandbox |
+| `minicoder/attachments.py`, `vision.py` | Pictures and documents in messages, finding out whether a model sees pictures |
+| `minicoder/webpage.py`, `documents.py`, `docsearch.py` | Fetching web pages as text, reading documents, searching them |
+| `minicoder/browser/`, `tools/browser.py` | The browser: starting and talking to it, pages as text, acting, and the five tools for the model |
 | `minicoder/events.py`, `serve.py` | The event stream and the JSON Lines protocol |
-| `minicoder/web/` | The web server and the page |
+| `minicoder/host/` | Conversations side by side, projects, worktrees and settings, for the page and the desktop window alike |
+| `minicoder/web/app.py` | The web server: who may connect, and transport |
+| `ui/src/` | The interface (React + TypeScript). `state.ts` turns events into what is shown, `store.ts` has every action |
+| `desktop/src/` | The desktop shell (Rust): pipe, notifications, keychain, folder dialog |
 | `minicoder/sandbox.py`, `goal.py`, `memory.py`, `repomap.py`, `skills.py`, `background.py` | The optional features, one file each |
 
 The design documents (in Chinese) explain why each feature is built the way it is, what was decided against, and what manual runs showed: [core features](docs/改造方案.md), [event stream and web page](docs/mini桌面版方案.md).
@@ -123,10 +156,13 @@ The design documents (in Chinese) explain why each feature is built the way it i
 | Mode | Commands | Changing files in the working directory | Files elsewhere, new sites, MCP |
 |---|---|---|---|
 | `review` (default) | run in the sandbox; leaving it asks | asks, with a diff | asks |
-| `auto` | the same | runs, can be undone | asks |
+| `auto` | run in the sandbox; a model reviews leaving it | runs, can be undone | a model reviews it |
+| `plan` | only those that just look, which a model reviews | refused | no changes; reading and new sites as in the mode before |
 | `full` | run without a sandbox | runs | runs |
 
-Switch with the menu next to the message box, or with `/mode` in the terminal. Without a sandbox, commands ask one by one in the first two modes.
+Switch with the menu next to the message box, or with `/mode` and `/plan` in the terminal. Without a sandbox, every command asks in `review` and is reviewed in `auto`, except those that obviously just look.
+
+The reviewer sees what you wrote, `AGENTS.md` and which tools the agent has called, but not what the tools returned, so a web page that claims "the user has agreed" achieves nothing. After a refusal the agent gets the reason and looks for a safer way. Without an answer from the reviewer the action does not run. You are still asked after 3 refusals in a row or 20 in all, for `ask` rules, for commands that delete something like your whole home directory, and for changes to `~/.minicoder`. A review costs one more model call and can be wrong: protect what matters with `deny` rules.
 
 ## Permission rules
 
@@ -140,7 +176,19 @@ They live in `~/.minicoder/permissions.json` and hold in every mode. Answering "
 }
 ```
 
+For the browser there are `browser_open:host` and `browser_act:host`; local addresses do not ask. A `deny` for `web_fetch` holds for the browser too.
+
 `deny` comes first, and even `--yes` does not override it. A `deny` for `read_file` covers every file tool, searches included, and commands in the sandbox cannot see those files either.
+
+## Local servers
+
+The browser panel lists what it can start: scripts of `package.json` like `dev` and `start`, Django, or static pages. You can also name them in `.minicoder/launch.json` in the project; `.claude/launch.json` of Claude Code works too:
+
+```json
+{"configurations": [{"name": "site", "command": "npm run dev", "port": 5173, "cwd": "web"}]}
+```
+
+Servers run outside the sandbox, because the browser cannot reach the network inside. When the model wants to start one, the rules for commands outside the sandbox hold. They end with the conversation or the program.
 
 ## Hooks and MCP
 
@@ -182,7 +230,7 @@ python -m pytest tests/ -q        # no internet, no API key; sandbox tests are s
 ruff check minicoder tests
 ```
 
-Next up: image and document uploads, document search, parallel sessions, and an evaluation task set. [Section 13 of the plan](docs/mini桌面版方案.md#13-进度) tracks progress.
+Next up: a new interface, a desktop window, and an evaluation task set. [Section 15 of the plan](docs/mini桌面版方案.md#15-进度) tracks progress.
 
 ## License
 

@@ -193,15 +193,21 @@ def _json_value(text: str, opener: str, closer: str):
 
 
 def project_id(cwd: str) -> str:
-    """git root (or cwd) basename plus a short hash of its absolute path."""
+    """git root (or cwd) basename plus a short hash of its absolute path. A
+    worktree shares the memories of the repository it was made from."""
     root = os.path.realpath(cwd)
     try:
         proc = subprocess.run(
-            ["git", "-C", root, "rev-parse", "--show-toplevel"],
+            ["git", "-C", root, "rev-parse", "--show-toplevel", "--git-common-dir"],
             capture_output=True, text=True, timeout=10, check=False,
         )
         if proc.returncode == 0 and proc.stdout.strip():
-            root = os.path.realpath(proc.stdout.strip())
+            top, common = proc.stdout.splitlines()[:2]
+            common = os.path.realpath(os.path.join(root, common))
+            top = os.path.realpath(top)
+            # .git is a file in a worktree, but also in a submodule, whose
+            # common directory has another name
+            root = os.path.dirname(common) if os.path.isfile(os.path.join(top, ".git")) and os.path.basename(common) == ".git" else top
     except (OSError, subprocess.TimeoutExpired):
         pass
     digest = hashlib.sha1(root.encode("utf-8")).hexdigest()[:8]

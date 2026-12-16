@@ -19,14 +19,14 @@ def keep_visible(files: list, visible) -> tuple[list, str]:
     return kept, note
 
 
-def quote_untrusted(text: str, kind: str, source: str) -> str:
+def quote_untrusted(text: str, kind: str, source: str, tag: str | None = None) -> str:
     """Wrap text that neither the user nor this program wrote.
 
     The random id keeps the text from ending its own quotation, and the
     reminder stands after it, close to what the model writes next. This makes
     an injected instruction less likely to be followed, never impossible: what
     such an instruction could do is limited by the permissions."""
-    tag = f"untrusted-{secrets.token_hex(4)}"
+    tag = tag or f"untrusted-{secrets.token_hex(4)}"  # a given one must be impossible to guess for whoever wrote the text
     text = re.sub("[\U000E0000-\U000E007F]", "", text)  # invisible characters that models can read
     source = " ".join(source.split())
     return (

@@ -1,0 +1,131 @@
+import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
+import type { Attachment, Status } from "../protocol.ts";
+import { app } from "../store.ts";
+
+const PATHS = {
+  plus: "M8 3v10M3 8h10", search: "M7 12A5 5 0 1 0 7 2a5 5 0 0 0 0 10ZM10.8 10.8 14 14", close: "m4 4 8 8M12 4l-8 8",
+  chevron: "m6 4 4 4-4 4", down: "m4 6 4 4 4-4", send: "M8 13V3M3.5 7.5 8 3l4.5 4.5", stop: "M4.5 4.5h7v7h-7z",
+  sidebar: "M2.5 3h11v10h-11zM6 3v10", panel: "M2.5 3h11v10h-11zM10 3v10",
+  settings: "M2 5h7M13 5h1M2 11h1M7 11h7M11 3.2a1.8 1.8 0 1 1 0 3.6 1.8 1.8 0 0 1 0-3.6ZM5 9.2a1.8 1.8 0 1 1 0 3.6 1.8 1.8 0 0 1 0-3.6Z",
+  folder: "M2 4.5V12a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1H8L6.5 3H3a1 1 0 0 0-1 1.5Z",
+  folderplus: "M2 4.500V12a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1H8L6.500 3H3a1 1 0 0 0-1 1.500ZM8 7.200v3.600M6.200 9h3.600",
+  branch: "M5 5v6M5 5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3ZM5 14a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3ZM11 7a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3ZM11 7c0 2.5-6 1.5-6 4",
+  comment: "M2.5 3h11v8H8l-3 2.5V11H2.5z", undo: "M5.5 3 2.5 6l3 3M2.5 6h7a4 4 0 0 1 0 8H6",
+  copy: "M5.500 5.500v-3h8v8h-3M2.500 5.500h8v8h-8z", folderopen: "M2 12V4a1 1 0 0 1 1-1h3.500L8 4.500h4.500a1 1 0 0 1 1 1V7M2 12l1.800-4.300A1 1 0 0 1 4.700 7h9.100l-1.900 5.300a1 1 0 0 1-.9.700H3a1 1 0 0 1-1-1Z",
+  large: "M6 2.500H2.500V6M10 2.500h3.500V6M6 13.500H2.500V10M10 13.500h3.500V10", small: "M2.500 6H6V2.500M13.500 6H10V2.500M2.500 10H6v3.500M13.500 10H10v3.500",
+  quote: "M6.500 4C4 4.800 3 6.500 3 9v3h3.500V8.500H4.800M13 4c-2.500.8-3.500 2.500-3.500 5v3H13V8.500h-1.700", at: "M10.500 8a2.500 2.500 0 1 1-5 0 2.500 2.500 0 0 1 5 0Zm0 0v1a1.500 1.500 0 0 0 3 0V8A5.500 5.500 0 1 0 11 12.600",
+  minimize: "M3 8h10", maximize: "M3.500 3.500h9v9h-9z", globe: "M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12ZM2 8h12M8 2c2 1.800 2.600 4 2.600 6S10 12.200 8 14C6 12.200 5.400 10 5.400 8S6 3.800 8 2Z", more: "M8 3.200v.1M8 8v.1M8 12.800v.1",
+  screen: "M2 3h12v8H2zM6 13.500h4", fit: "M5 2.500h6v11H5zM7.500 11.500h1", pin: "M8 14s4.500-4.200 4.500-7.500a4.500 4.500 0 0 0-9 0C3.500 9.800 8 14 8 14ZM8 8a1.500 1.500 0 1 0 0-3 1.500 1.500 0 0 0 0 3Z", play: "M5 3v10l8-5z",
+  pencil: "M3 13l.7-3L10.800 2.900a1.300 1.300 0 0 1 1.800 0l.5.5a1.300 1.300 0 0 1 0 1.800L6 12.300zM9.500 4.200l2.300 2.300", back: "M13.5 8h-11M7 3.5 2.5 8 7 12.5", forward: "M2.5 8h11M9 3.5 13.5 8 9 12.5", arrowdown: "M8 2.5v11M3.5 9 8 13.5 12.5 9",
+  shield: "M8 1.8 13 3.6v4c0 3.1-2 5.5-5 6.6-3-1.1-5-3.5-5-6.6v-4z", shieldcheck: "M8 1.8 13 3.6v4c0 3.1-2 5.5-5 6.6-3-1.1-5-3.5-5-6.6v-4zM5.8 7.8l1.6 1.6 2.9-3",
+  hand: "M5 8V4a1 1 0 0 1 2 0v3M7 7V3a1 1 0 0 1 2 0v4M9 7V4a1 1 0 0 1 2 0v5.5a4.5 4.5 0 0 1-8.4 2.2L1.8 9.500a1 1 0 0 1 1.700-1L5 10",
+  plan: "M6 4h7.500M6 8h7.500M6 12h7.500M2.500 4h.5M2.500 8h.5M2.500 12h.5", bolt: "M9 1.500 3.500 9H8l-1 5.500L12.500 7H8z",
+  check: "m3 8.500 3.200 3L13 4.500", eye: "M1.500 8S4 3.500 8 3.500 14.500 8 14.500 8 12 12.500 8 12.500 1.500 8 1.500 8ZM8 10a2 2 0 1 0 0-4 2 2 0 0 0 0 4Z",
+  pulse: "M1.500 8h3l2-5 3 10 2-5h3", refresh: "M13.500 3v3.500H10M13.300 6.500a5.500 5.500 0 1 0 .2 3",
+  cube: "M8 1.800 13.500 5v6L8 14.200 2.500 11V5zM2.500 5 8 8.200 13.500 5M8 8.200v6", book: "M3 2.500h8.500a1 1 0 0 1 1 1v10H4a1 1 0 0 1-1-1zM3 11.500h9.500",
+  look: "M8 2a6 6 0 1 0 0 12zM8 2a6 6 0 0 1 0 12", changes: "M3 2.500h6l4 4v7H3zM6 9h4M8 7v4", overview: "M2.500 3h11v10h-11zM5 6h6M5 8.500h6M5 11h3",
+  box: "M2.500 5.500 8 3l5.500 2.500v5L8 13l-5.500-2.500zM8 8v5M2.500 5.500 8 8l5.500-2.500",
+};
+
+export type IconName = keyof typeof PATHS;
+
+export function Icon({ name }: { name: IconName }) {
+  return (
+    <svg className="icon" viewBox="0 0 16 16" aria-hidden="true"><path d={PATHS[name]} /></svg>
+  );
+}
+
+const STATUS: Record<Status, string> = { starting: "启动中", running: "运行中", waiting: "等你确认", idle: "空闲", stopped: "已退出" };
+
+export function Dot({ status, unread }: { status: Status; unread?: boolean }) {
+  const label = unread ? "有新结果" : STATUS[status];
+  return <span className="dot" data-status={unread ? "unread" : status} role="img" aria-label={label} title={label} />;
+}
+
+/** Shown as a modal. `onClose` also runs for Escape. `data-first` marks what gets the focus. */
+export function Dialog({ onClose, children, ...props }: ComponentProps<"dialog"> & { onClose: () => void }) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    if (ref.current!.open) return;
+    ref.current!.showModal(); // focuses the first button, whatever React's autoFocus has done before
+    ref.current!.querySelector<HTMLElement>("[data-first]")?.focus();
+  }, []);
+  return (
+    <dialog ref={ref} {...props} onCancel={(e) => { if (e.target === e.currentTarget) { e.preventDefault(); onClose(); } }}>{children}</dialog>
+  );
+}
+
+/** A button with a menu above or below it. Arrow keys move, Escape closes. */
+export function useMenu(open: boolean, close: () => void) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const outside = (e: MouseEvent) => { if (!ref.current?.contains(e.target as Node)) close(); };
+    document.addEventListener("mousedown", outside);
+    (ref.current?.querySelector<HTMLElement>("[data-first]") ?? ref.current?.querySelector<HTMLElement>("[aria-checked=true]") ?? ref.current?.querySelector<HTMLElement>("[role^=menuitem]"))?.focus();
+    ref.current?.querySelector("[aria-checked=true]")?.scrollIntoView?.({ block: "nearest" }); // not in jsdom
+    return () => document.removeEventListener("mousedown", outside);
+  }, [open]);
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    if (!open) return;
+    const items = [...ref.current!.querySelectorAll<HTMLElement>("[role^=menuitem]")], at = items.indexOf(document.activeElement as HTMLElement);
+    if (e.key === "Escape") {
+      e.stopPropagation();
+      close();
+      ref.current!.querySelector("button")?.focus();
+    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      items.at((at + (e.key === "ArrowDown" ? 1 : -1)) % items.length)?.focus();
+    }
+  };
+  return { ref, onKeyDown };
+}
+
+const READ = {
+  all: ["已读全文", "全文已随消息交给模型"], part: ["已读开头", "文件较长：模型拿到了开头，其余部分会自己查找"],
+  failed: ["读不出来", "没能读出内容，模型知道这一点"],
+} as const;
+
+export function Files({ session, files }: { session: string; files: Attachment[] }) {
+  if (!files.length) return null;
+  return (
+    <div className="files">
+      {files.map((file) => (file.kind === "image" ? <Picture key={file.id} session={session} file={file} /> : <Chip key={file.id} file={file} />))}
+    </div>
+  );
+}
+
+function Chip({ file: { name, read } }: { file: Attachment }) {
+  return <span className="file">{name}{read && <small title={READ[read][1]}>{READ[read][0]}</small>}</span>;
+}
+
+const pictures = new Map<string, Promise<string>>();
+
+function Picture({ session, file }: { session: string; file: Attachment }) {
+  const img = useRef<HTMLImageElement>(null), button = useRef<HTMLButtonElement>(null), key = `${session}/${file.id}`;
+  useEffect(() => {
+    if (!pictures.has(key)) pictures.set(key, app.transport.picture(session, file.id));
+    let here = true;
+    pictures.get(key)!.then((url) => { if (here && img.current) img.current.src = url; }, () => {
+      pictures.delete(key);
+      if (here && button.current) button.current.dataset.missing = "";
+    });
+    return () => { here = false; };
+  }, [key]);
+  return (
+    <button ref={button} type="button" className="picture" title={file.name} onClick={(e) => e.currentTarget.classList.toggle("large")}>
+      <img ref={img} alt={file.name} /><span>{file.name}</span>
+    </button>
+  );
+}
+
+/** Its content is built when it is first opened: a long conversation has thousands of results. */
+export function Fold({ summary, children, className, open = false }: { summary: ReactNode; children: () => ReactNode; className: string; open?: boolean }) {
+  const [opened, setOpened] = useState(open);
+  return (
+    <details className={className} open={open} onToggle={(e) => e.currentTarget.open && setOpened(true)}>
+      <summary>{summary}</summary>
+      {(opened || open) && children()}
+    </details>
+  );
+}

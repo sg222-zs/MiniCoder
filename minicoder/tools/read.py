@@ -3,6 +3,7 @@
 from pathlib import Path
 from typing import ClassVar
 
+from ..attachments import ToolResult, open_image
 from .base import Tool
 
 
@@ -31,6 +32,12 @@ class ReadFileTool(Tool):
         "required": ["file_path"],
     }
 
+    def __init__(self, images: Path | None = None):
+        """images: where to keep the pictures it opens. Without, it reads text only."""
+        self._images = images
+        if images is not None:
+            self.description += " Also opens pictures (PNG, JPEG, WebP, GIF): you then see them."
+
     def execute(self, file_path: str, offset: int = 1, limit: int = 2000) -> str:
         try:
             p = Path(file_path).expanduser().resolve()
@@ -39,6 +46,8 @@ class ReadFileTool(Tool):
             if not p.is_file():
                 return f"Error: {file_path} is a directory, not a file"
 
+            if self._images is not None and (image := open_image(p, self._images)) is not None:
+                return ToolResult(f"[Image: {image['name']}]", [image])
             text = p.read_text(encoding="utf-8", errors="replace")
             lines = text.splitlines()
             total = len(lines)

@@ -9,14 +9,19 @@ etc.), use the LiteLLM backend which routes to 100+ providers through a
 single unified interface. Set MINICODER_PROVIDER=litellm.
 """
 
+import contextlib
 import json
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from openai import APIConnectionError, APIError, APITimeoutError, BadRequestError, OpenAI, RateLimitError
 
+from . import vision
+from .anthropic_api import AnthropicClient
+from .attachments import images, to_api
 from .context import _approx_tokens, estimate_tokens
 
 
@@ -145,7 +150,27 @@ def _adapt_rejected_param(params: dict, exc: BadRequestError) -> bool:
     return False
 
 
+def _suspects(messages: list[dict], new: set[str]) -> list[set[str]]:
+    """Which pictures to leave out of a rejected request: first the new ones
+    of the latest message that has any, then all new ones."""
+    for message in reversed(messages):
+        latest = {a["path"] for a in images(message)} & new
+        if latest:
+            return [latest, new] if latest != new else [new]
+    return []
+
+
 class LLM:
+    # on_images_hidden(model, reason): the model gets a text instead of pictures,
+    # because it is "blind" or, with the service's own words, because of a picture
+    on_images_hidden = None
+    # whether a model sees pictures, for which models we said that it does not,
+    # and the paths of the pictures that the service has accepted before.
+    # Replaced, never changed in place, so these defaults stay empty
+    _sees: dict[str, bool] = {}  # noqa: RUF012
+    _told: frozenset[str] = frozenset()
+    _accepted: frozenset[str] = frozenset()
+
     def __init__(
         self,
         model: str,
@@ -154,10 +179,12 @@ class LLM:
         fallback_models: list[str] | tuple[str, ...] | None = None,
         on_fallback=None,
         max_cost_usd: float | None = None,
+        protocol: str = "openai",
+        auth: str = "bearer",
         **kwargs,
     ):
         self.model = model
-        self.client = OpenAI(api_key=api_key, base_url=base_url)
+        self.connect(api_key, base_url, protocol, auth)
         self.fallback_models = tuple(dict.fromkeys(m.strip() for m in fallback_models or () if m.strip()))
         self.on_fallback = on_fallback
         self.max_cost_usd = max_cost_usd
@@ -167,6 +194,15 @@ class LLM:
         self._usage_by_model: dict[str, list[int]] = {}
         self._usage_lock = threading.Lock()
         self._budget_lock = threading.RLock()
+
+    def connect(self, api_key: str, base_url: str | None = None, protocol: str = "openai", auth: str = "bearer") -> None:
+        """Use another service from the next request on. What was spent still counts."""
+        if protocol == "anthropic":
+            self.client = AnthropicClient(api_key, base_url or "https://api.anthropic.com/v1", auth)
+        else:
+            headers = {"x-api-key": api_key} if auth == "x-api-key" else None
+            self.client = OpenAI(api_key=api_key, base_url=base_url, default_headers=headers)
+        self._sees, self._told, self._accepted = {}, frozenset(), frozenset()  # the same name may mean another model
 
     @property
     def estimated_cost(self) -> float | None:
@@ -241,6 +277,70 @@ class LLM:
                     raise
                 params.pop("stream_options")
 
+    # -- pictures ------------------------------------------------------------------
+
+    def can_see(self, model: str | None = None) -> bool:
+        """Does this model see pictures? Asks it the first time (vision.py)."""
+        model = model or self.model
+        if model in self._sees:
+            return self._sees[model]
+        endpoint = getattr(self, "base_url", None) or getattr(getattr(self, "client", None), "base_url", None)
+        key = f"{urlsplit(str(endpoint or '')).hostname or ''} {model}".strip()
+        sees = vision.recall(key)
+        if sees is None:
+            sees = self._read_number(model)
+            if sees is None:
+                sees = bool(self._read_number(model))
+            vision.remember(key, sees)
+        self._sees = {**self._sees, model: sees}
+        return sees
+
+    def _read_number(self, model: str) -> bool | None:
+        """None: it names another number, so it has misread or made one up."""
+        messages, number = vision.question()
+        params = {"model": model, "messages": messages, "stream": True, **self.extra, "stream_options": {"include_usage": True}}
+        try:
+            reply = self._drain(self._create_stream(params), None, None, model=model)
+        except BadRequestError:
+            return False  # the honest kind: an error for any picture
+        return True if number in reply.content else False if "none" in reply.content.lower() else None
+
+    def _open_stream(self, params: dict, messages: list[dict]):
+        """_create_stream() for messages that may have pictures.
+
+        A picture the service rejects (damaged, too many pixels) would make it
+        reject every later request too, since the history is sent again each
+        time. So the new ones are taken out, for good, and the request is repeated."""
+        model = params["model"]
+        blind = any(map(images, messages)) and not self.can_see(model)
+        params["messages"], sent = to_api(messages, blind)
+        if blind and model not in self._told:
+            self._told |= {model}
+            self._tell_hidden(model, "blind")
+        try:
+            stream = self._create_stream(params)
+        except BadRequestError as e:
+            why = " ".join(str(e).split())[:300]
+            for suspects in _suspects(messages, sent - self._accepted):
+                params["messages"], sent = to_api(messages, blind, dict.fromkeys(suspects, why))
+                params["stream_options"] = {"include_usage": True}  # _create_stream may have given it up
+                with contextlib.suppress(BadRequestError):
+                    stream = self._create_stream(params)
+                    break
+            else:
+                raise  # it was not the pictures
+            for a in (a for m in messages for a in images(m) if a["path"] in suspects):
+                a["refused"] = why  # in the history itself, so that it is saved with the session
+            self._tell_hidden(model, why)
+        self._accepted |= sent
+        return stream
+
+    def _tell_hidden(self, model: str, reason: str) -> None:
+        if self.on_images_hidden is not None:
+            self.on_images_hidden(model, reason)
+
+    # -- chat ----------------------------------------------------------------------
+
     def chat(
         self,
         messages: list[dict],
@@ -279,7 +379,7 @@ class LLM:
         for model_index, model in enumerate(models):
             params: dict = {
                 "model": model,
-                "messages": messages,
+                "messages": messages,  # _open_stream() puts the pictures in
                 "stream": True,
                 **self.extra,
                 "stream_options": {"include_usage": True},
@@ -288,7 +388,7 @@ class LLM:
                 params["tools"] = tools
 
             try:
-                stream = self._create_stream(params)
+                stream = self._open_stream(params, messages)
             except Exception as e:
                 # Fallback is only for a request that never started streaming.
                 # A 400 or an exhausted mid-stream retry must not be hidden by

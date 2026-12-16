@@ -1,0 +1,232 @@
+// What one conversation looks like, as a function of its events. Events that
+// happen now and events that are replayed after a reload take the same path, and
+// nothing here knows about React or the connection.
+//
+// reduce() returns a new Session and leaves the old one as it is. Turns and items
+// that have not changed stay the same objects, so that only what is new is drawn.
+import type {
+  ApprovalRequest, Arguments, Attachment, Decision, HostMessage, Mode, Review, SessionEvent, ToolStatus, Usage,
+} from "./protocol.ts";
+
+export interface Tool {
+  kind: "tool"; key: number; call_id: string; name: string; arguments: Arguments;
+  status: ToolStatus | "running"; result: string; duration_ms: number | null; attachments: Attachment[];
+  /** in auto mode, if it was not harmless from the start */
+  review?: { decision: Review | "running"; reason: string };
+}
+export type Note =
+  | { note: "interrupted" | "max_rounds" | "history_cut" }
+  | { note: "error"; text: string }
+  | { note: "images_hidden"; model: string; reason: string }
+  | { note: "page_checked"; url: string; errors: string }
+  | { note: "blocked"; reason: string; name: string; arguments: Arguments }
+  | { note: "subtask"; decision: Decision | "interrupted"; name: string; arguments: Arguments };
+export type Item =
+  | { kind: "text"; key: number; text: string }
+  | { kind: "thinking"; key: number; text: string }
+  | Tool
+  | ({ kind: "note"; key: number } & Note);
+
+export interface Turn {
+  key: number;
+  /** null: what comes before the first message */
+  user: { text: string; attachments: Attachment[] } | null;
+  items: Item[];
+  /** null: it is running, or was saved without */
+  duration_ms: number | null;
+  /** when it ended, in ms since 1970, if that is known */
+  at: number | null;
+}
+
+export interface Approval extends ApprovalRequest {
+  /** a call in the log that this is about. A sub-agent's calls are not in it */
+  linked: boolean;
+}
+
+export interface Todo { content: string; status: "pending" | "in_progress" | "done" }
+
+export interface Session {
+  id: string;
+  stream: string;
+  /** seq of the last event seen */
+  after: number;
+  cwd: string;
+  project: string;
+  models: string[];
+  /** the engine has started */
+  up: boolean;
+  running: boolean;
+  stopped: { code: number; stderr: string } | null;
+  mode: Mode;
+  model: string;
+  plan: boolean;
+  /** there is a finished plan to carry out */
+  planned: boolean;
+  sandbox: string | null;
+  sandboxProblem: string;
+  usage: Usage | null;
+  turns: Turn[];
+  approvals: Approval[];
+  todos: Todo[];
+  /** of uploaded files: they are stored under their IDs, but the user knows their names */
+  names: Record<string, string>;
+}
+
+export function begin(message: Extract<HostMessage, { type: "reset" }>): Session {
+  return {
+    id: message.session_id, stream: message.stream, after: 0, cwd: message.cwd, project: message.project, models: message.models,
+    up: false, running: false, stopped: null, mode: "review", model: "", plan: false, planned: false,
+    sandbox: null, sandboxProblem: "", usage: null, turns: [], approvals: [], todos: [], names: {},
+  };
+}
+
+export function reduce(session: Session, events: SessionEvent[]): Session {
+  if (!events.length) return session;
+  // copied once for all events: a replay has thousands
+  const s = { ...session, turns: [...session.turns] };
+  const open = s.turns.at(-1);
+  if (open) s.turns[s.turns.length - 1] = { ...open, items: [...open.items] };
+  for (const event of events) {
+    s.after = event.seq;
+    apply(s, event);
+  }
+  return s;
+}
+
+/** s, its list of turns and the last turn are ours to change; everything else is replaced */
+function apply(s: Session, e: SessionEvent): void {
+  switch (e.type) {
+    case "ready":
+      Object.assign(s, {
+        up: true, stopped: null, plan: e.plan_mode, mode: e.mode, model: e.model, sandbox: e.sandbox, sandboxProblem: e.sandbox_problem ?? "",
+      });
+      break;
+    case "turn_started": {
+      const attachments = e.attachments ?? [];
+      s.running = true;
+      s.planned = false;
+      // a list that is done belongs to the work before
+      if (s.todos.every((t) => t.status === "done")) s.todos = [];
+      if (attachments.length) s.names = { ...s.names, ...Object.fromEntries(attachments.map((a) => [a.id, a.name])) };
+      s.turns.push({ key: e.seq, user: { text: e.text, attachments }, items: [], duration_ms: null, at: null });
+      break;
+    }
+    case "attachments_read": {
+      const turn = s.turns.at(-1);
+      if (!turn?.user) break;
+      const read = new Map(e.attachments.map((a) => [a.id, a.read]));
+      turn.user = { ...turn.user, attachments: turn.user.attachments.map((a) => ({ ...a, read: read.get(a.id) ?? a.read })) };
+      break;
+    }
+    case "text_delta":
+      grow(s, "text", e);
+      break;
+    case "reasoning_delta":
+      grow(s, "thinking", e);
+      break;
+    case "tool_started":
+      items(s).push({
+        kind: "tool", key: e.seq, call_id: e.call_id, name: e.name, arguments: e.arguments,
+        status: "running", result: "", duration_ms: null, attachments: [],
+      });
+      break;
+    case "tool_finished": {
+      // the last one: some services number the calls of every reply from 0 again
+      const list = items(s), at = list.findLastIndex((i) => i.kind === "tool" && i.call_id === e.call_id && i.status === "running");
+      const tool = list[at];
+      if (tool?.kind !== "tool") break;
+      list[at] = { ...tool, status: e.status, result: e.result, duration_ms: e.duration_ms, attachments: e.attachments ?? [] };
+      if (e.name === "todo_write" && e.status === "ok") s.todos = todos(tool.arguments);
+      break;
+    }
+    case "approval_requested": {
+      const { type: _type, seq: _seq, ...request } = e;
+      const linked = items(s).some((i) => i.kind === "tool" && i.status === "running" && i.name === e.name && same(i.arguments, e.arguments));
+      s.approvals = [...s.approvals, { ...request, linked }];
+      break;
+    }
+    case "approval_resolved": {
+      const request = s.approvals.find((a) => a.request_id === e.request_id);
+      if (!request) break;
+      s.approvals = s.approvals.filter((a) => a !== request);
+      // otherwise the line of the call shows what has become of it
+      if (!request.linked) note(s, e, { note: "subtask", decision: e.decision, name: request.name, arguments: request.arguments });
+      break;
+    }
+    case "review_started":
+    case "review_finished": {
+      const list = items(s), at = list.findLastIndex((i) => i.kind === "tool" && i.status === "running" && i.name === e.name && same(i.arguments, e.arguments));
+      const tool = list[at];
+      if (tool?.kind === "tool") {
+        list[at] = { ...tool, review: e.type === "review_started" ? { decision: "running", reason: "" } : { decision: e.decision, reason: e.reason } };
+      } else if (e.type === "review_finished" && e.decision !== "allow") { // of a sub-agent, whose calls are not in the log
+        note(s, e, { note: "blocked", reason: e.reason, name: e.name, arguments: e.arguments });
+      }
+      break;
+    }
+    case "usage": {
+      const { type: _type, seq: _seq, ...usage } = e;
+      s.usage = usage;
+      break;
+    }
+    case "turn_finished":
+      s.running = false;
+      s.planned = s.plan && e.status === "done";
+      if (e.usage) s.usage = e.usage;
+      if (s.turns.length) Object.assign(s.turns[s.turns.length - 1]!, { duration_ms: e.duration_ms ?? null, at: e.at ? e.at * 1000 : null });
+      if (e.status === "error") note(s, e, { note: "error", text: e.error ?? "" });
+      else if (e.status !== "done") note(s, e, { note: e.status });
+      break;
+    case "images_hidden":
+      note(s, e, { note: "images_hidden", model: e.model, reason: e.reason });
+      break;
+    case "page_checked":
+      note(s, e, { note: "page_checked", url: e.url, errors: e.errors });
+      break;
+    case "history_cut":
+      note(s, e, { note: "history_cut" });
+      break;
+    case "plan_mode_changed":
+      s.plan = e.enabled;
+      if (!e.enabled) s.planned = false;
+      break;
+    case "mode_changed":
+      s.mode = e.mode;
+      break;
+    case "model_changed":
+      s.model = e.model;
+      break;
+    case "engine_stopped":
+      Object.assign(s, { up: false, running: false, approvals: [], stopped: { code: e.code, stderr: e.stderr } });
+      break;
+    case "message_refused": // these concern the composer, see store.ts
+    case "error":
+    case "undo_finished":
+    case "session_saved":
+      break;
+    default:
+      e satisfies never; // an event of a newer version: leave it out
+  }
+}
+
+function items(s: Session): Item[] {
+  let turn = s.turns.at(-1);
+  if (!turn) s.turns.push(turn = { key: 0, user: null, items: [], duration_ms: null, at: null });
+  return turn.items;
+}
+
+function note(s: Session, e: SessionEvent, text: Note): void {
+  items(s).push({ kind: "note", key: e.seq, ...text });
+}
+
+function grow(s: Session, kind: "text" | "thinking", e: { seq: number; text: string }): void {
+  const list = items(s), last = list.at(-1);
+  if (last?.kind === kind) list[list.length - 1] = { ...last, text: last.text + e.text };
+  else list.push({ kind, key: e.seq, text: e.text });
+}
+
+const same = (a: Arguments, b: Arguments) => JSON.stringify(a) === JSON.stringify(b);
+
+function todos({ tasks }: Arguments): Todo[] {
+  return Array.isArray(tasks) ? tasks.filter((t): t is Todo => typeof t?.content === "string" && typeof t?.status === "string") : [];
+}

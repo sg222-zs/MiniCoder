@@ -1,4 +1,6 @@
-"""The web server behind the page: static files, a few JSON requests, one WebSocket.
+"""The web server behind the page: static files, uploads, one WebSocket. The page
+is built from ui/ in the repository. What the socket reaches is the Host in
+../host/sessions.py, which explains the protocol.
 
 Who may connect matters here, because this server runs commands. It listens
 on 127.0.0.1 only, but that is not enough: any website open in the user's
@@ -14,32 +16,28 @@ import argparse
 import asyncio
 import contextlib
 import hmac
-import json
 import secrets
 import socket
 import sys
 import webbrowser
 from pathlib import Path
+from urllib.parse import unquote
 
-from .. import checkpoints
-from ..llm import PRICING_FILE
-from ..tools.edit import unified_diff
-from . import projects
-from .engine import Engine, coalesce
+from .. import attachments
+from ..host.sessions import Client, Host
 
 STATIC = Path(__file__).parent / "static"
-FORWARDED = {"user_message", "approval_response", "interrupt", "set_plan_mode", "set_mode", "set_model", "undo"}
 HELLO_TIMEOUT = 5  # seconds an unidentified connection may stay open
-MAX_FILE = 256 * 1024  # larger files are listed without a diff
 
 
-def create_app(token: str, port: int, engine: Engine | None = None):
+def create_app(token: str, port: int, host: Host | None = None):
     from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
     from fastapi.responses import FileResponse, PlainTextResponse
     from fastapi.staticfiles import StaticFiles
 
-    engine = engine or Engine()
+    host = host or Host(keep_keys=True)
     hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+    origins = {f"http://{h}" for h in hosts}
     headers = {
         # the page loads nothing from elsewhere. An image in a reply would be
         # a way out for data: its address is fetched without anybody clicking
@@ -56,7 +54,7 @@ def create_app(token: str, port: int, engine: Engine | None = None):
     @contextlib.asynccontextmanager
     async def lifespan(_app):
         yield
-        await engine.close()
+        await host.close()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -77,32 +75,41 @@ def create_app(token: str, port: int, engine: Engine | None = None):
 
     @app.get("/")
     async def page():
+        if not (STATIC / "index.html").is_file():  # a checkout: releases bring it along
+            return PlainTextResponse("The page has not been built yet. In the folder ui/ run:\n\n  npm ci\n  npm run build\n", 503)
         return FileResponse(STATIC / "index.html")
 
-    @app.get("/api/projects")
-    def list_projects():  # not async: it reads files, so FastAPI runs it on a thread
-        return projects.list_projects(engine.cwd)
-
-    @app.delete("/api/projects")
-    def remove_project(path: str):
-        projects.remove(path)
-
-    @app.get("/api/folders")
-    def folders(path: str = "~"):
-        try:
-            return projects.list_folders(path)
-        except ValueError as e:
-            raise HTTPException(404, str(e)) from e
-
-    @app.get("/api/changes")
-    def changes(session_id: str):
-        if session_id != engine.session_id:
+    @app.post("/api/uploads")
+    async def upload(request: Request, session_id: str):
+        """The body is the file. Its name is in a header, since URLs end up in logs."""
+        if request.headers.get("origin") not in origins:
+            raise HTTPException(403)
+        if session_id not in host.sessions:
             raise HTTPException(404)
-        return session_changes(session_id)
+        data = bytearray()
+        async for chunk in request.stream():  # the length it announces may be wrong
+            data += chunk
+            if len(data) > attachments.MAX_DOCUMENT:
+                raise HTTPException(413)
+        name = unquote(request.headers.get("x-file-name", ""))
+        try:
+            return await host.upload(session_id, bytes(data), name)
+        except attachments.TooLarge as e:
+            raise HTTPException(413) from e
+        except ValueError as e:
+            raise HTTPException(415, str(e)) from e
+
+    @app.get("/api/uploads/{id}")
+    def uploaded_picture(id: str, session_id: str):
+        try:
+            path = host.picture(session_id, id)
+        except ValueError as e:
+            raise HTTPException(404) from e
+        return FileResponse(path, media_type=attachments.MIME[path.suffix])
 
     @app.websocket("/ws")
     async def websocket(ws: WebSocket):
-        if ws.headers.get("host") not in hosts or ws.headers.get("origin") not in {f"http://{h}" for h in hosts}:
+        if ws.headers.get("host") not in hosts or ws.headers.get("origin") not in origins:
             await ws.close(4403)  # before accept(): the handshake fails with 403
             return
         await ws.accept()
@@ -114,105 +121,28 @@ def create_app(token: str, port: int, engine: Engine | None = None):
             with contextlib.suppress(RuntimeError):  # it may have left already
                 await ws.close(4401)
             return
-        try:
-            await engine.ensure_started()
-        except (OSError, ValueError) as e:
-            await ws.send_json({"type": "problem", "message": f"cannot start the engine: {e}"})
 
-        async def send_events():
+        async def send(message: dict) -> None:
             with contextlib.suppress(WebSocketDisconnect, RuntimeError):  # the page left
-                await _send_events(ws, engine, hello)
+                await ws.send_json(message)
 
-        sender = asyncio.create_task(send_events())
+        client = Client(host, send)
+        updates = asyncio.create_task(client.run())
         try:
             while True:
-                await _receive(ws, engine)
+                try:
+                    command = await ws.receive_json()
+                except (ValueError, KeyError):
+                    command = None
+                await client.receive(command)
         except WebSocketDisconnect:
             pass
         finally:
-            sender.cancel()
+            updates.cancel()
+            client.leave()
 
-    app.mount("/static", StaticFiles(directory=STATIC), name="static")
+    app.mount("/assets", StaticFiles(directory=STATIC / "assets", check_dir=False), name="assets")
     return app
-
-
-async def _send_events(ws, engine: Engine, hello: dict) -> None:
-    """Keep one page up to date, from wherever it stopped reading.
-
-    A slow page does not slow anybody else down: what happens while it is
-    busy waits in the log, and reaches it as one larger batch.
-    """
-    stream, after = hello.get("stream"), hello.get("after")
-    if not isinstance(after, int) or not 0 <= after <= len(engine.log):
-        stream = None
-    await ws.send_json({"type": "connected"})  # also when the page has missed nothing
-    while True:
-        bell = engine.bell  # taken before looking, or a change in between would be missed
-        if stream != engine.stream:
-            stream, after = engine.stream, 0
-            await ws.send_json({
-                "type": "reset", "stream": stream, "session_id": engine.session_id,
-                "cwd": engine.cwd, "models": _priced_models(),
-            })
-        elif after < len(engine.log):
-            events = engine.log[after:]
-            after = len(engine.log)
-            await ws.send_json({"type": "events", "events": coalesce(events)})
-        else:
-            await bell.wait()
-
-
-async def _receive(ws, engine: Engine) -> None:
-    try:
-        command = await ws.receive_json()
-    except (ValueError, KeyError):
-        command = None
-    kind = command.get("type") if isinstance(command, dict) else None
-    problem = None
-    if kind == "open_session":
-        session_id, project = command.get("session_id"), command.get("project")
-        try:
-            if any(value is not None and not isinstance(value, str) for value in (session_id, project)):
-                raise ValueError("session_id and project must be strings")
-            await engine.open(session_id, project)
-        except (OSError, ValueError) as e:
-            problem = f"cannot open this session: {e}"
-    elif kind in FORWARDED:
-        if not await engine.send(command):
-            problem = "the engine is not running"
-    else:
-        problem = f"unknown command {kind!r}"
-    if problem:
-        await ws.send_json({"type": "problem", "message": problem})
-
-
-def _priced_models() -> list[str]:
-    """Suggestions for the model field: what the user keeps prices for."""
-    try:
-        return sorted(json.loads(PRICING_FILE.read_text(encoding="utf-8")))
-    except (OSError, ValueError, TypeError):
-        return []
-
-
-def session_changes(session_id: str) -> list[dict]:
-    """Each file the session changed: how it was before, against how it is now.
-    Files changed through bash are missing, as they are for undo."""
-    changes = []
-    for path, before in checkpoints.changed_files(session_id).items():
-        try:
-            file = Path(path)
-            after = file.read_bytes() if file.exists() else None
-        except OSError:
-            continue
-        if before == after:
-            continue
-        status = "added" if before is None else "deleted" if after is None else "modified"
-        change = {"path": path, "status": status, "diff": None}
-        if max(len(before or b""), len(after or b"")) <= MAX_FILE:
-            with contextlib.suppress(UnicodeDecodeError):
-                change["diff"] = unified_diff((before or b"").decode(), (after or b"").decode(), path)
-        changes.append(change)
-    return changes
 
 
 def main() -> None:

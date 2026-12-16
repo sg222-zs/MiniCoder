@@ -55,7 +55,7 @@ _DANGEROUS_PATTERNS = [
 
 OUTSIDE_PARAMETER = {
     "type": "boolean",
-    "description": "Run outside the sandbox. The user is asked first, so only for commands that cannot work inside it",
+    "description": "Run outside the sandbox. This has to be approved first, so only for commands that cannot work inside it",
 }
 
 # how a command that met the sandbox's boundary usually fails

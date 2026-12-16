@@ -92,6 +92,9 @@ class Config:
     temperature: float = 0.0
     max_context_tokens: int = 128_000
     provider: str = "openai"
+    # how the service is spoken to, and how it wants to see the key
+    protocol: str = "openai"  # openai | anthropic
+    auth: str = "bearer"  # bearer | x-api-key
     fallback_models: tuple[str, ...] = ()
     max_cost_usd: float | None = None
     # A, N: what confines bash. "auto": what the operating system offers
@@ -104,6 +107,7 @@ class Config:
     # D: goal loop (the goal itself comes from --goal or /goal)
     goal_max_blocks: int = 5  # consecutive "not yet" verdicts before handing back
     judge_model: str | None = None  # None: the judge reuses the main model
+    review_model: str | None = None  # judges the actions of auto mode, see review.py. None: the main model
     # B: cross-session memory (recall every turn; extract only in the REPL)
     memory: bool = False
     # E: skills catalog in the system prompt, full SKILL.md via load_skill
@@ -120,8 +124,13 @@ class Config:
     web: bool = False
     search: str = "off"  # off | tavily | searxng
     searxng_url: str | None = None
+    # T: browser_open and so on, a Chrome that the agent drives
+    browser: bool = False
+    browser_check: bool = True  # load its page again after changes, and tell the agent of new errors
     # K: read_document for PDF, Word and Excel files
     docs: bool = False
+    # O: read_file opens pictures, read_document is there, --serve takes attachments
+    uploads: bool = False
     # N: how often the user is asked, see permissions.py
     mode: str = "review"  # review | auto | full
 
@@ -134,11 +143,14 @@ class Config:
         return cls(
             model=os.getenv("MINICODER_MODEL", "gpt-5.5"),
             api_key=api_key,
-            base_url=os.getenv("OPENAI_BASE_URL") or os.getenv("MINICODER_BASE_URL"),
+            # ours first, as for the key: the two belong together
+            base_url=os.getenv("MINICODER_BASE_URL") or os.getenv("OPENAI_BASE_URL"),
             max_tokens=int(os.getenv("MINICODER_MAX_TOKENS", "4096")),
             temperature=float(os.getenv("MINICODER_TEMPERATURE", "0")),
             max_context_tokens=int(os.getenv("MINICODER_MAX_CONTEXT", "128000")),
             provider=os.getenv("MINICODER_PROVIDER", "openai"),
+            protocol=(protocol := _choice("MINICODER_PROTOCOL", "openai", ("openai", "anthropic"))),
+            auth=_choice("MINICODER_AUTH", "x-api-key" if protocol == "anthropic" else "bearer", ("bearer", "x-api-key")),
             fallback_models=tuple(
                 model.strip()
                 for model in os.getenv("MINICODER_FALLBACK_MODELS", "").split(",")
@@ -153,6 +165,7 @@ class Config:
             repo_map=_flag("MINICODER_REPO_MAP"),
             goal_max_blocks=_positive_int("MINICODER_GOAL_MAX_BLOCKS", 5),
             judge_model=(os.getenv("MINICODER_JUDGE_MODEL") or "").strip() or None,
+            review_model=(os.getenv("MINICODER_REVIEW_MODEL") or "").strip() or None,
             memory=_flag("MINICODER_MEMORY"),
             skills=_flag("MINICODER_SKILLS"),
             safe_parallel=_flag("MINICODER_SAFE_PARALLEL"),
@@ -162,6 +175,9 @@ class Config:
             web=_flag("MINICODER_WEB"),
             search=_choice("MINICODER_SEARCH", "off", ("off", "tavily", "searxng")),
             searxng_url=(os.getenv("MINICODER_SEARXNG_URL") or "").strip() or None,
+            browser=_flag("MINICODER_BROWSER"),
+            browser_check=os.getenv("MINICODER_BROWSER_CHECK", "1").strip() != "0",
             docs=_flag("MINICODER_DOCS"),
+            uploads=_flag("MINICODER_UPLOADS"),
             mode=_choice("MINICODER_MODE", "review", MODES),
         )

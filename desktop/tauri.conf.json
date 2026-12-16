@@ -1,0 +1,32 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "MiniCoder",
+  "mainBinaryName": "minicoder-desktop",
+  "identifier": "io.github.sg222-zs.minicoder",
+  "build": {
+    "frontendDist": "../minicoder/web/static"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "capabilities": [],
+      "csp": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost; base-uri 'none'; form-action 'none'"
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "category": "DeveloperTool",
+    "shortDescription": "An AI agent that works in your folders",
+    "licenseFile": "../LICENSE",
+    "copyright": "MIT",
+    "longDescription": "Reads, changes and runs what is in the folders you open, and asks before it does anything that matters.",
+    "publisher": "sg222-zs"
+  }
+}

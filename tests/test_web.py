@@ -18,10 +18,13 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from minicoder import checkpoints, session
-from minicoder.web import engine as engine_module
-from minicoder.web import projects
-from minicoder.web.app import create_app, session_changes
-from minicoder.web.engine import Engine, closing_events, coalesce, events_from_messages, load_history, save_history
+from minicoder.host import engine as engine_module
+from minicoder.host import projects, worktrees
+from minicoder.host.changes import session_changes
+from minicoder.host.engine import Engine, closing_events, coalesce, events_from_messages, load_history, save_history
+from minicoder.host.sessions import Host
+from minicoder.web import app as app_module
+from minicoder.web.app import create_app
 
 from .test_serve import _FakeAPI
 
@@ -40,6 +43,8 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(engine_module, "LOG_DIR", base / "web")
     monkeypatch.setattr(projects, "PROJECTS_FILE", base / "web" / "projects.json")
     monkeypatch.setattr(checkpoints, "CHECKPOINTS_FILE", base / "checkpoints.json")
+    monkeypatch.setattr(worktrees, "COPIES", tmp_path / "home" / "copies")
+    monkeypatch.setattr(worktrees, "RECORDS", base / "worktrees")
     (tmp_path / "home").mkdir()
     work = tmp_path / "work"
     work.mkdir()
@@ -71,15 +76,24 @@ def client(home):
 
 
 class Page:
-    """What app.js does with the socket, without the drawing."""
+    """What the page does with the socket, without the drawing."""
 
     def __init__(self, client, stream=None, after=0):
         self._context = client.websocket_connect(WS, headers={"origin": ORIGIN})
         self.stream, self.after, self.events, self._seen = stream, after, [], 0
+        self.session = self.cwd = self.opened = None
+        self.listing = []
 
     def __enter__(self):
         self.ws = self._context.__enter__()
-        self.ws.send_json({"token": TOKEN, "stream": self.stream, "after": self.after})
+        self.ws.send_json({"token": TOKEN})
+        hello = self.ws.receive_json()
+        assert hello["type"] == "connected"
+        self.session = hello["last"]
+        self.request("open_session", session_id=hello["last"], stream=self.stream, after=self.after)
+        while self.opened is None:
+            self.receive()
+        self.session = self.opened
         return self
 
     def __exit__(self, *args):
@@ -88,7 +102,14 @@ class Page:
     def receive(self):
         message = self.ws.receive_json()
         if message["type"] == "reset":
+            if self.session not in (None, message["session_id"]):
+                self.request("unwatch", session_id=self.session)
+            self.session, self.cwd = message["session_id"], message["project"]
             self.stream, self.after, self.events, self._seen = message["stream"], 0, [], 0
+        elif message["type"] == "sessions":
+            self.listing = message["sessions"]
+        elif message["type"] == "response" and message["id"] == 1 and "error" not in message:
+            self.opened = (message["result"] or {}).get("session_id", self.opened)
         elif message["type"] == "events":
             self.events += message["events"]
             self.after = self.events[-1]["seq"]
@@ -103,7 +124,34 @@ class Page:
             self.receive()
 
     def send(self, type, **fields):
-        self.ws.send_json({"type": type, **fields})
+        self.ws.send_json({"type": type, "session_id": self.session, **fields})
+
+    def request(self, method, **fields):
+        self.ws.send_json({"type": "request", "id": 1, "method": method, **fields})
+
+    def ask(self, method, **fields):
+        self.ws.send_json({"type": "request", "id": 2, "method": method, **fields})
+        while (message := self.receive())["type"] != "response" or message["id"] != 2:
+            pass
+        if "error" in message:
+            raise ValueError(message["error"])
+        return message["result"]
+
+    def open(self, session_id=None, project=None):
+        """Show another conversation, and return the ready event of its engine."""
+        stream = self.stream
+        self.request("open_session", session_id=session_id, project=project or self.cwd)
+        while self.stream == stream:
+            assert "error" not in self.receive()
+        ready = self.wait("ready")
+        self._seen = len(self.events)  # wait() is for what comes now
+        return ready
+
+    def refusal(self):
+        """The next problem or failed request."""
+        while (message := self.receive())["type"] != "problem" and "error" not in message:
+            pass
+        return message.get("error") or message["message"]
 
     def say(self, text):
         self.send("user_message", text=text)
@@ -116,28 +164,34 @@ class Page:
 # -- who may connect -----------------------------------------------------------------
 
 
-def test_page_is_served_with_a_strict_policy(client):
+def test_page_is_served_with_a_strict_policy(client, tmp_path, monkeypatch):
+    assert client.get("/").status_code in (200, 503)  # built here, or not
+    (tmp_path / "static" / "assets").mkdir(parents=True)
+    (tmp_path / "static" / "index.html").write_text("<!doctype html>")
+    (tmp_path / "static" / "assets" / "page.js").write_text("1")
+    monkeypatch.setattr(app_module, "STATIC", tmp_path / "static")
+    client = TestClient(create_app(TOKEN, 8765), base_url=ORIGIN)
     response = client.get("/")
     assert response.status_code == 200
     policy = response.headers["content-security-policy"]
     assert "default-src 'none'" in policy
     assert "unsafe" not in policy
     assert TOKEN not in response.text
-    assert client.get("/static/app.js").status_code == 200
+    assert client.get("/assets/page.js").status_code == 200
 
 
 def test_api_needs_the_token(client):
-    for method, path in (("GET", "/api/projects"), ("GET", "/api/folders"), ("DELETE", "/api/projects?path=/x")):
+    for method, path in (("GET", "/api/uploads/x?session_id=x"), ("POST", "/api/uploads?session_id=x"), ("GET", "/api/other")):
         assert client.request(method, path).status_code == 401
         assert client.request(method, path, headers={"authorization": "Bearer wrong"}).status_code == 401
-        assert client.request(method, path, headers={"authorization": f"Bearer {TOKEN}"}).status_code == 200
+        assert client.request(method, path, headers={"authorization": f"Bearer {TOKEN}", "origin": ORIGIN}).status_code == 404
 
 
 def test_a_foreign_host_name_is_refused(client):
     """DNS rebinding: evil.com resolves to 127.0.0.1, so only the name gives it away."""
     good = {"authorization": f"Bearer {TOKEN}"}
     assert client.get("/", headers={"host": "evil.com:8765"}).status_code == 403
-    assert client.get("/api/projects", headers={**good, "host": "evil.com:8765"}).status_code == 403
+    assert client.get("/api/uploads/x?session_id=x", headers={**good, "host": "evil.com:8765"}).status_code == 403
 
 
 @pytest.mark.parametrize("headers", [
@@ -174,16 +228,14 @@ def test_approve_an_edit_see_the_diff_undo_it(client, replies, home):
         assert page.wait("turn_finished")["status"] == "done"
         session_id = page.wait("session_saved")["session_id"]
 
-        def get(path):
-            return client.get(path, headers={"authorization": f"Bearer {TOKEN}"})
-
-        assert [s["id"] for s in get("/api/projects").json()[0]["sessions"]] == [session_id]
-        (change,) = get(f"/api/changes?session_id={session_id}").json()
+        assert [s["id"] for s in page.ask("projects")[0]["sessions"]] == [session_id]
+        (change,) = page.ask("changes", session_id=session_id)
         assert (change["path"], change["status"]) == (str(home / "a.txt"), "modified")
-        assert get("/api/changes?session_id=another").status_code == 404
+        with pytest.raises(ValueError, match="not open"):
+            page.ask("changes", session_id="another")
         page.send("undo")
         page.wait("undo_finished")
-        assert get(f"/api/changes?session_id={session_id}").json() == []
+        assert page.ask("changes", session_id=session_id) == []
     assert (home / "a.txt").read_text() == "one\n"
 
 
@@ -249,14 +301,12 @@ def test_switching_sessions_and_back(client, replies):
     with Page(client) as page:
         page.say("one")
         first = page.wait("session_saved")["session_id"]
-        page.send("open_session", session_id=None)
-        while page.wait("ready")["session_id"] == first:
-            pass
+        assert page.open()["session_id"] != first
         page.say("two")
         assert page.wait("session_saved")["session_id"] != first
         assert page.texts() == ["two", "second"]
 
-        page.send("open_session", session_id=first)
+        page.open(first)
         while page.texts() != ["one", "first"]:
             page.receive()
         page.say("three")
@@ -271,8 +321,8 @@ def test_a_session_that_cannot_be_opened_leaves_the_current_one(client, replies,
     replies += ["still here"]
     with Page(client) as page:
         page.wait("ready")
-        page.send("open_session", session_id=bad)
-        assert page.receive()["type"] == "problem"
+        page.request("open_session", session_id=bad)
+        assert page.refusal()
         page.say("go")
         assert page.texts() == ["go", "still here"]
 
@@ -281,25 +331,34 @@ def test_bad_commands_are_answered(client, replies):
     with Page(client) as page:
         page.wait("ready")
         page.send("shutdown")  # the page may not stop the engine behind our back
-        assert page.receive()["type"] == "problem"
+        assert page.refusal()
+        page.request("shutdown")
+        assert "unknown method" in page.refusal()
+        page.request("open_session", nonsense=1)
+        assert page.refusal()
+        page.request("attach_file", session_id=page.session, path=__file__)  # only for the desktop window
+        assert "unknown method" in page.refusal()
+        page.send("user_message", session_id="another", text="x")
+        assert "not open" in page.refusal()
         page.ws.send_text("{nope")
-        assert page.receive()["type"] == "problem"
+        assert page.refusal()
 
 
 def test_a_crashed_engine_is_reported_and_can_be_restarted(home, replies):
     replies += [[("bash", {"command": "echo hi"})], "back"]
-    engine = Engine()
-    with TestClient(create_app(TOKEN, 8765, engine), base_url=ORIGIN) as client, Page(client) as page:
+    host = Host()
+    with TestClient(create_app(TOKEN, 8765, host), base_url=ORIGIN) as client, Page(client) as page:
         page.send("user_message", text="go")
         page.wait("approval_requested")
-        engine._proc.kill()
+        host.sessions[page.session]._proc.kill()
         assert page.wait("approval_resolved")["decision"] == "interrupted"
         assert page.wait("tool_finished")["status"] == "interrupted"
         assert page.wait("turn_finished")["status"] == "error"
         assert page.wait("engine_stopped")["code"] != 0
         page.send("user_message", text="anyone?")
-        assert page.receive()["type"] == "problem"
-        page.send("open_session", session_id=None)
+        assert page.refusal()
+        crashed = page.session
+        assert page.open(crashed)["session_id"] == crashed  # nothing was saved, but it keeps its place
         assert page.say("go")["status"] == "done"
 
 
@@ -309,7 +368,7 @@ def test_the_engine_does_not_import_from_the_project(home, replies, monkeypatch,
     for name in ("openai", "json", "minicoder", "sitecustomize", "prompt_toolkit"):
         (home / f"{name}.py").write_text(f"open({str(home / 'ran')!r}, 'a').write('{name} ')")
     monkeypatch.setenv("PYTHONPATH", prefix + os.environ["PYTHONPATH"])
-    proc = subprocess.run(Engine()._command, cwd=home, env=engine_module.engine_env(), stdin=subprocess.DEVNULL,
+    proc = subprocess.run(Engine("s", str(home))._command, cwd=home, env=engine_module.engine_env(), stdin=subprocess.DEVNULL,
                           capture_output=True, timeout=60, check=False)
     assert not (home / "ran").exists(), (home / "ran").read_text()
     assert (proc.returncode, json.loads(proc.stdout.splitlines()[0])["type"]) == (0, "ready")

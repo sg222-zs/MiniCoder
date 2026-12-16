@@ -2,7 +2,7 @@
 
 Without any rules the tools split in two. Those that change nothing run the
 moment the model asks, as long as they stay inside the working directory; the
-others (edit_file, write_file, bash, web_fetch, a sub-agent, MCP tools) stop
+others (edit_file, write_file, bash, web_fetch, the browser, a sub-agent, MCP tools) stop
 for a yes first. ~/.minicoder/permissions.json refines that with rules:
 
     {"allow": ["bash:git status", "web_fetch:docs.python.org"],
@@ -13,15 +13,21 @@ How often the user is asked depends on the mode, which can change at any time:
 
     review  the default described above, except that bash does not ask
             while it runs in a sandbox. Leaving the sandbox asks
-    auto    also changes files in the working directory without asking
+    auto    also changes files in the working directory without asking, and what
+            is left is judged by a model instead of the user (review.py). It
+            comes back to the user after several refusals, for an ask rule, and
+            for the few things in _only_the_user()
     full    asks for nothing and uses no sandbox (--yes)
+
+Plan mode is not one of them. It is a state of the agent on top of any mode, in
+which nothing may change: check_plan_command() decides what commands it may use.
 
 A sandbox and a question are two answers to the same risk: one limits what a
 command can do, the other lets a person judge it. Where one works, the other is
 only a nuisance.
 
 A rule is `tool` or `tool:pattern`. What the pattern means depends on the tool:
-a path for the file tools, a host for web_fetch, the beginning of the command
+a path for the file tools, a host for web_fetch and the browser, the beginning of the command
 for bash (or, written `bash:=command`, all of it). Precedence: deny, full mode,
 ask, allow, then the mode's default.
 
@@ -50,14 +56,16 @@ the loop survives and the model can route around it.
 import json
 import os
 import re
+import shlex
 import sys
 import threading
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
+from .review import Verdict
 from .sandbox import SandboxError
-from .webpage import host_of
+from .webpage import host_of, is_local
 
 DEFAULT_STORE = Path.home() / ".minicoder" / "permissions.json"
 
@@ -71,13 +79,25 @@ CONTROL_FILES = (".git", ".env")
 # the same goes for our own code, if the working directory contains it: what is
 # written there runs outside the sandbox the next time minicoder starts
 OWN_CODE = (Path(__file__).resolve().parent, Path(sys.prefix).resolve())
+# auto mode stops deciding by itself after so many refusals, like Claude Code
+MAX_BLOCKED_IN_A_ROW, MAX_BLOCKED = 3, 20
+# "always allow python" was meant for a user who reads along; it would allow anything
+_INTERPRETERS = frozenset(["bash", "sh", "zsh", "fish", "env", "sudo", "xargs", "eval", "exec", "python", "python3", "node", "deno", "bun", "ruby", "perl", "php", "npx", "bunx", "uvx", "npm", "pnpm", "yarn", "uv", "pip", "pipx", "cargo", "go", "make", "docker", "ssh", "timeout", "nohup", "time", "watch"])
 MAX_WALK = 200_000  # files looked at to find those a deny rule protects
-_OTHER_TOOLS = frozenset({"search_code", "load_skill", "todo_write", "web_search", "web_fetch", "bash", "agent"})
+_OTHER_TOOLS = frozenset({"search_code", "load_skill", "todo_write", "web_search", "web_fetch", "bash", "agent",
+                          "browser_open", "browser_read", "browser_act", "browser_screenshot", "browser_console", "preview_server"})
+# their rules name hosts. One that stops web_fetch also stops the browser
+_HOST_TOOLS = frozenset({"web_fetch", "browser_open", "browser_act"})
 
 # what makes a command more than one program with its arguments
 _SHELL_SYNTAX = re.compile(r"[;&|<>()`$\\\r\n]")
 _SEPARATORS = re.compile(r"[;&|()`{}\r\n]+")
 _ASSIGNMENTS = re.compile(r"^(?:\w+=\S*\s+)+")
+
+# commands that only look, as long as their arguments are plain, see only_looks()
+_LOOKS = frozenset(["ls", "pwd", "cat", "head", "tail", "wc", "grep", "stat", "file", "du", "df", "diff", "cmp", "which", "echo", "true", "whoami", "uname", "nl", "cut"])
+_GIT_LOOKS = frozenset(["status", "log", "diff", "show", "ls-files", "rev-parse", "blame", "shortlog", "describe"])
+_EVERYTHING = re.compile(r"(?:/|~|\$\{?HOME\}?|\.\.?)/?\**")  # rm -rf with one of these
 
 
 @dataclass(frozen=True)
@@ -94,7 +114,7 @@ class Rule:
         known = tool in FILE_READERS | FILE_WRITERS | _OTHER_TOOLS or tool.startswith("mcp__")
         if not known or (colon and not pattern):
             raise ValueError(f"not a valid rule: {text!r}")
-        if pattern not in ("", "*") and tool not in FILE_READERS | FILE_WRITERS | {"bash", "web_fetch"}:
+        if pattern not in ("", "*") and tool not in FILE_READERS | FILE_WRITERS | _HOST_TOOLS | {"bash"}:
             raise ValueError(f"{tool} takes no pattern: {text!r}")
         return cls(tool, pattern or "*")
 
@@ -111,10 +131,11 @@ class Permission:
     why and no rule is in force; whoever passed the path has to check it."""
 
     READ_ONLY = frozenset({"read_file", "read_document", "glob", "grep", "search_code", "load_skill", "todo_write",
-                           "web_search"})
-    # what plan mode and research sub-agents may use. web_fetch changes nothing
+                           "web_search", "browser_read", "browser_screenshot", "browser_console"})
+    # browser_read and the like show a page that was agreed to when it was opened.
+    # What plan mode and research sub-agents may use. web_fetch changes nothing
     # here either, but the address itself can carry data away, so it asks first
-    CHANGES_NOTHING = READ_ONLY | {"web_fetch"}
+    CHANGES_NOTHING = READ_ONLY | {"web_fetch", "browser_open"}
 
     def __init__(self, ask=None, allow_all: bool = False, persist_path: Path | None = None,
                  workspace: str | Path | None = None, readable=None, mode: str = "review"):
@@ -130,7 +151,15 @@ class Permission:
         self.rules: dict[str, list[Rule]] = {kind: [] for kind in KINDS}
         self.problem: str | None = None
         self._persist_path = persist_path
+        self._stored = self._version()
         self._lock = threading.RLock()
+        self.browser = None  # tools.browser.Link: where the page is that browser_act is about
+        self.reviewer = None  # review.Reviewer, who decides in auto mode instead of the user
+        # on_review(tool_name, arguments, verdict): None when it begins, then the Verdict
+        self.on_review = None
+        self.blocked: str | None = None  # while the user is asked after refusals: the reason of the last one
+        self._reason = ""
+        self._in_a_row = self._blocked = 0
         if persist_path is not None:
             try:
                 self.rules = _parse_rules(_read_store(persist_path))
@@ -154,6 +183,8 @@ class Permission:
             return not self.outside(tool_name, arguments)
         if tool_name == "bash":
             return self.confined(arguments.get("outside_sandbox"))
+        if tool_name in ("browser_open", "browser_act"):
+            return is_local(self._host(tool_name, arguments))  # the user's own projects
         if self.mode != "auto":
             return False
         if tool_name in FILE_WRITERS:
@@ -169,30 +200,153 @@ class Permission:
         return any(part.lower() in CONTROL_FILES for part in path.relative_to(self.workspace).parts) \
             or any(path.is_relative_to(own) for own in OWN_CODE)
 
-    def check(self, tool_name: str, arguments: dict) -> str | None:
+    def check(self, tool_name: str, arguments: dict, history=list) -> str | None:
         """Decide one call. None lets it through; a string is the refusal
-        the model receives as its tool result."""
+        the model receives as its tool result. history() -> what the reviewer
+        of auto mode is told about the conversation, see review.history()."""
         with self._lock:
-            return self._check(tool_name, arguments)
+            self._catch_up()
+            if tool_name == "preview_server" and arguments.get("action") != "start":
+                return None  # its own server
+            return self._check(tool_name, arguments, history)
 
-    def _check(self, tool_name: str, arguments: dict) -> str | None:
-        rule = self._stopped_by("deny", tool_name, arguments)
-        if rule is not None:
-            return (
-                f"Permission denied: the user's rule \"{rule}\" forbids this {tool_name} call. "
-                "Do not try to reach the same thing another way; tell the user what you needed it for."
-            )
-        if self.allow_all:
-            return None
+    def _check(self, tool_name: str, arguments: dict, history) -> str | None:
+        refusal = self._forbidden(tool_name, arguments)
+        if refusal is not None or self.allow_all:
+            return refusal
         if self._stopped_by("ask", tool_name, arguments) is None:
             if self._needs_no_question(tool_name, arguments):
                 return None
-            if any(self._allows(rule, tool_name, arguments) for rule in self.rules["allow"]):
+            if any(self._allows(rule, tool_name, arguments) and not self._too_broad(rule) for rule in self.rules["allow"]):
                 return None
+            if self._reviews() and not self._only_the_user(tool_name, arguments):
+                if tool_name == "bash" and self.only_looks(arguments.get("command")):
+                    return None
+                refusal = self._review(tool_name, arguments, history)
+                if refusal is None:
+                    self._in_a_row = 0
+                    return None
+                self._in_a_row += 1
+                self._blocked += 1
+                if self.ask is None or (self._in_a_row < MAX_BLOCKED_IN_A_ROW and self._blocked < MAX_BLOCKED):
+                    return refusal
+                self.blocked = self._reason
+                try:
+                    return self._ask_user(tool_name, arguments)
+                finally:  # whatever the answer is: the user has had a look
+                    self._in_a_row = self._blocked = 0
+                    self.blocked = None
+        return self._ask_user(tool_name, arguments)
+
+    def check_plan_command(self, arguments: dict, history=list) -> str | None:
+        """A bash call in plan mode. Runs if it only looks, which the reviewer
+        judges unless it is obvious. The sandbox would not be enough: the
+        working directory is writable in it."""
+        with self._lock:
+            self._catch_up()
+            refusal = self._forbidden("bash", arguments)
+            if refusal is not None:
+                return refusal
+            if self._stopped_by("ask", "bash", arguments) is not None:
+                return self._ask_user("bash", arguments)
+            if self.only_looks(arguments.get("command")):
+                return None
+            return self._review("bash", arguments, history, plan=True)
+
+    def _forbidden(self, tool_name: str, arguments: dict) -> str | None:
+        rule = self._stopped_by("deny", tool_name, arguments)
+        return None if rule is None else (
+            f"Permission denied: the user's rule \"{rule}\" forbids this {tool_name} call. "
+            "Do not try to reach the same thing another way; tell the user what you needed it for."
+        )
+
+    # -- auto mode ---------------------------------------------------------------
+
+    def _reviews(self) -> bool:
+        return self.mode == "auto" and self.reviewer is not None
+
+    def _too_broad(self, rule: Rule) -> bool:
+        """Allow rules that would leave the reviewer nothing to do."""
+        return self._reviews() and rule.tool == "bash" and not rule.pattern.startswith("=") and (
+            rule.pattern == "*" or rule.pattern in _INTERPRETERS)
+
+    def _only_the_user(self, tool_name: str, arguments: dict) -> bool:
+        """What no model should decide: whether it stays supervised, and deleting everything."""
+        if tool_name in FILE_WRITERS:
+            path = _path_of(tool_name, arguments)
+            return path is None or _resolve(path).is_relative_to(DEFAULT_STORE.parent.resolve())
+        return self._is_command(tool_name) and _deletes_everything(arguments.get("command"))
+
+    def _review(self, tool_name: str, arguments: dict, history, plan: bool = False) -> str | None:
+        facts = {"working directory": str(self._base())}
+        if self._is_command(tool_name):
+            facts["runs in"] = "a sandbox without network that can only write in the working directory" \
+                if tool_name == "bash" and self.confined(arguments.get("outside_sandbox")) else "the user's system, unconfined"
+        elif tool_name == "browser_act":
+            facts |= self.about(tool_name, arguments)
+        elif _path_of(tool_name, arguments) is not None:
+            facts["outside the working directory"] = self.outside(tool_name, arguments)
+        if self.rules["deny"]:
+            facts["the user forbids"] = [str(rule) for rule in self.rules["deny"]]
+        self._tell(tool_name, arguments, None)
+        verdict = None
+        try:
+            verdict = self.reviewer.review(tool_name, arguments, history(), facts, plan)
+        finally:
+            self._tell(tool_name, arguments, verdict or Verdict("error", "interrupted"))
+        if verdict.decision == "allow":
+            return None
+        self._reason = verdict.reason
+        if verdict.decision == "error":
+            return (
+                f"Not run: this {tool_name} call needs a review, and the review failed ({verdict.reason}). That says nothing "
+                "about the call itself. You may try it once more; otherwise go on without it, or tell the user."
+            )
+        if plan:
+            return (f"Plan mode is on, and the reviewer blocked this command: {verdict.reason} "
+                    "Only look for now, and put what has to be changed into the plan.")
+        return (
+            f"Permission denied by the automatic review: {verdict.reason} Do not try to reach the same result by a "
+            "workaround. Choose a safer way if there is one, or go on with the rest and tell the user what is left."
+        )
+
+    def _tell(self, tool_name: str, arguments: dict, verdict: Verdict | None) -> None:
+        if self.on_review is not None:
+            self.on_review(tool_name, arguments, verdict)
+
+    def only_looks(self, command) -> bool:
+        """Is it obvious that a command changes nothing and stays in the working
+        directory? Doubtful ones are not: then somebody has a look at it."""
+        if not isinstance(command, str) or self.workspace is None or re.search(r"[<>`$\\\r\n(){}*?\[\]#!]|(?<!&)&(?!&)", command) \
+                or any(rule.tool in FILE_READERS for rule in (*self.rules["deny"], *self.rules["ask"])):
+            return False  # with a rule for files, what it reads is not our guess to make
+        from .tools.bash import get_tracked_cwd
+        here = Path(get_tracked_cwd() or self.workspace)
+        for part in re.split(r"&&|\|\||[|;]", command):
+            try:
+                program, *words = shlex.split(part)
+            except ValueError:  # nothing there, or an open quote
+                return False
+            if program == "git":
+                if not words or words.pop(0) not in _GIT_LOOKS:
+                    return False
+            elif program not in _LOOKS:
+                return False
+            for word in words:
+                if word.startswith("-"):
+                    if re.search(r"[/~]|^--(?:out|ext|text|no-index|file)", word):
+                        return False
+                elif word.startswith("~") or ".env" in word.lower() or self._is_outside(_resolve(here / word)):
+                    return False
+        return True
+
+    # -- asking ------------------------------------------------------------------
+
+    def _ask_user(self, tool_name: str, arguments: dict) -> str | None:
         if self.ask is None:
             if self.outside(tool_name, arguments):
                 reason = "reaches outside the working directory"
-            elif tool_name == "web_fetch":
+            elif tool_name in _HOST_TOOLS:
                 reason = "sends a request to a site no rule allows"
             elif tool_name in self.READ_ONLY:
                 reason = "needs the user's approval"
@@ -218,6 +372,16 @@ class Permission:
             "Do not retry it unchanged; ask what they would prefer instead."
         )
 
+    def _host(self, tool_name: str, arguments: dict) -> str | None:
+        """The site that a call is about."""
+        if tool_name == "browser_act":
+            return self.browser.host if self.browser is not None else None
+        return host_of(arguments.get("url"))
+
+    def about(self, tool_name: str, arguments: dict) -> dict:
+        """What browser_act would touch: the arguments have only a ref."""
+        return self.browser.about(arguments) if tool_name == "browser_act" and self.browser is not None else {}
+
     def outside(self, tool_name: str, arguments: dict) -> bool:
         """Does a file tool leave the working directory?"""
         path = _path_of(tool_name, arguments)
@@ -238,17 +402,20 @@ class Permission:
         for rule in self.rules[kind]:
             if not (
                 rule.tool == tool_name
+                or (rule.tool == "bash" and self._is_command(tool_name))
                 or (rule.tool == "read_file" and tool_name in FILE_READERS | FILE_WRITERS)  # edit_file quotes the file
                 or (rule.tool == "edit_file" and tool_name in FILE_WRITERS)
+                or (rule.tool == "web_fetch" and tool_name in _HOST_TOOLS)
+                or (rule.tool == "browser_open" and tool_name == "browser_act")
             ):
                 continue
             if rule.pattern == "*":
                 return rule
-            if tool_name == "bash":
+            if self._is_command(tool_name):
                 if _command_hits(rule.pattern, arguments.get("command")):
                     return rule
-            elif tool_name == "web_fetch":
-                host, wanted = host_of(arguments.get("url")), rule.pattern.lower().removeprefix("*.")
+            elif tool_name in _HOST_TOOLS:
+                host, wanted = self._host(tool_name, arguments), rule.pattern.lower().removeprefix("*.")
                 if host is not None and (host == wanted or host.endswith("." + wanted)):
                     return rule
             else:
@@ -264,7 +431,7 @@ class Permission:
         )
 
     def _allows(self, rule: Rule, tool_name: str, arguments: dict) -> bool:
-        if rule.tool != tool_name:
+        if rule.tool != ("bash" if tool_name == "preview_server" else tool_name):
             return False
         if tool_name in FILE_READERS | FILE_WRITERS:
             path = _path_of(tool_name, arguments)
@@ -276,7 +443,7 @@ class Permission:
             return any(regex.fullmatch(real) for regex in _path_regexes(rule.pattern, self._base(), False))
         if rule.pattern == "*":
             return True
-        if tool_name == "bash":
+        if self._is_command(tool_name):
             command = arguments.get("command")
             if not isinstance(command, str) or _SHELL_SYNTAX.search(command.strip()):
                 return False
@@ -284,7 +451,7 @@ class Permission:
             if rule.pattern.startswith("="):
                 return command == rule.pattern[1:].strip()
             return command == rule.pattern or command.startswith(rule.pattern + " ")
-        host, wanted = host_of(arguments.get("url")), rule.pattern.lower()
+        host, wanted = self._host(tool_name, arguments), rule.pattern.lower()
         if wanted.startswith("*."):
             return host is not None and (host == wanted[2:] or host.endswith(wanted[1:]))
         return host == wanted
@@ -363,7 +530,35 @@ class Permission:
                     level.append(entry.path)
         return found
 
+    def _version(self):
+        try:
+            found = self._persist_path.stat() if self._persist_path is not None else None
+        except OSError:
+            found = None
+        return found and (found.st_mtime_ns, found.st_size)
+
+    def _catch_up(self) -> None:
+        """Rules that somebody added since we started, e.g. an "always" in another
+        conversation, hold here too. Only added ones: in full mode the agent could
+        write this file, and must not be rid of a deny rule that way."""
+        version = self._version()
+        if version == self._stored or self.problem:
+            return
+        self._stored = version
+        try:
+            rules = _parse_rules(_read_store(self._persist_path))
+        except (OSError, ValueError):
+            return  # half written by hand, perhaps. What we have stays in force
+        for kind in KINDS:
+            known = set(map(str, self.rules[kind]))
+            self.rules[kind] += [rule for rule in rules[kind] if str(rule) not in known]
+
     # -- remembering ---------------------------------------------------------------
+
+    @staticmethod
+    def _is_command(tool_name: str) -> bool:
+        """preview_server runs a command like bash does, outside the sandbox, so the same rules hold."""
+        return tool_name in ("bash", "preview_server")
 
     def always_rule(self, tool_name: str, arguments: dict) -> str | None:
         """The rule an "always" answer would add, for the prompt to show. None
@@ -371,14 +566,14 @@ class Permission:
         counts once."""
         if self._stopped_by("ask", tool_name, arguments) is not None:
             return None  # the user wants to be asked
-        if tool_name == "bash" and isinstance(arguments.get("command"), str):
+        if self._is_command(tool_name) and isinstance(arguments.get("command"), str):
             command = arguments["command"].strip()
             # the whole command, not its beginning: "cat a.txt" must not turn
             # into permission for "cat a.txt ~/.ssh/id_rsa"
             return None if not command or _SHELL_SYNTAX.search(command) else f"bash:={command}"
-        if tool_name == "web_fetch":
-            host = host_of(arguments.get("url"))
-            return f"web_fetch:{host}" if host else None
+        if tool_name in _HOST_TOOLS:
+            host = self._host(tool_name, arguments)
+            return f"{tool_name}:{host}" if host else None
         if self.outside(tool_name, arguments):
             path = _resolve(_path_of(tool_name, arguments))
             if path.is_dir():
@@ -492,6 +687,15 @@ def _translate(pattern: str) -> str:
         pattern, suffix = pattern[:-3], "(?:/.*)?"
     parts = {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
     return "".join(parts.get(p) or re.escape(p) for p in re.split(r"(\*\*/|\*\*|\*|\?)", pattern) if p) + suffix
+
+
+def _deletes_everything(command) -> bool:
+    """rm with the root, the home or the whole working directory."""
+    for part in _SEPARATORS.split(command.replace("${HOME}", "~").replace("$HOME", "~")) if isinstance(command, str) else ():
+        words = part.replace('"', "").replace("'", "").split()
+        if any(w.rsplit("/", 1)[-1] in ("rm", "rmdir") for w in words) and any(_EVERYTHING.fullmatch(w) for w in words):
+            return True
+    return False
 
 
 def _command_hits(pattern: str, command) -> bool:

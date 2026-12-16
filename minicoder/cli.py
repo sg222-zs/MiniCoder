@@ -18,9 +18,10 @@ from rich.markdown import Markdown
 from rich.markup import escape
 from rich.panel import Panel
 
-from . import __version__, checkpoints
+from . import __version__, attachments, checkpoints
 from .agent import Agent
 from .background import BackgroundManager
+from .browser.manager import Browser
 from .config import Config
 from .context import ContextManager, context_usage
 from .events import RunStats
@@ -33,11 +34,14 @@ from .memory import Memory
 from .permissions import DEFAULT_STORE, MODES, Permission
 from .project_doc import find_project_docs, load_project_doc
 from .repomap import RepoIndex
+from .review import Reviewer
 from .sandbox import DockerRunner, HostRunner, InterruptibleRunner, SandboxError
 from .serve import Server, claim_stdio
 from .session import (
     SavedSession,
     _new_session_id,
+    _normalize_session_id,
+    _session_path,
     common_message_prefix,
     export_all_sessions,
     file_activity,
@@ -52,9 +56,11 @@ from .session import (
 from .skills import SkillLoader
 from .tools import ALL_TOOLS, BashTool
 from .tools.background_bash import BackgroundBashTool
+from .tools.browser import Link, browser_tools
 from .tools.glob_tool import GlobTool
 from .tools.grep import GrepTool
 from .tools.load_skill import LoadSkillTool
+from .tools.read import ReadFileTool
 from .tools.read_document import ReadDocumentTool
 from .tools.search_code import SearchCodeTool
 from .tools.web_fetch import WebFetchTool
@@ -76,6 +82,8 @@ def _parse_args():
     p.add_argument("-p", "--prompt", help="One-shot prompt (non-interactive mode)")
     p.add_argument("--serve", action="store_true",
                    help="Read commands from stdin and write events to stdout as JSON lines (for UIs and scripts)")
+    p.add_argument("--stop-at-eof", action="store_true", help="With --serve, the end of stdin also stops the running turn")
+    p.add_argument("--session-id", metavar="ID", help="With --serve, the ID of the new conversation")
     p.add_argument("--stats-json", metavar="PATH", help="With --prompt, write token, cost and tool counts of the run")
     p.add_argument("--yes", action="store_true", help="Full mode: approve every tool call, without a sandbox (for scripts and CI)")
     p.add_argument("--goal", metavar="CONDITION",
@@ -131,6 +139,17 @@ def _parse_args():
         p.error("--before-turn must be positive")
     if args.serve and (args.demo or args.prompt is not None):
         p.error("--serve cannot be combined with --demo or --prompt")
+    if args.stop_at_eof and not args.serve:
+        p.error("--stop-at-eof requires --serve")
+    if args.session_id is not None:
+        if not args.serve or args.resume is not None:
+            p.error("--session-id requires --serve, and cannot be combined with --resume")
+        try:
+            taken = _session_path(args.session_id).exists()
+        except ValueError:
+            taken = False
+        if args.session_id != _normalize_session_id(args.session_id) or taken:
+            p.error("--session-id is not valid, or belongs to a saved session")
     if args.stats_json is not None and not args.prompt:
         p.error("--stats-json requires --prompt")
     if args.demo or args.serve or args.prompt is not None or args.resume is not None:
@@ -349,7 +368,7 @@ def main():
         raise SystemExit(run_demo())
 
     # before anything can print or start a process: stdout now belongs to the protocol
-    server = Server(*claim_stdio()) if args.serve else None
+    server = Server(*claim_stdio(), stop_at_eof=args.stop_at_eof) if args.serve else None
     saved = _require_saved_session(args.resume) if args.resume is not None else None
     config = Config.from_env()
 
@@ -389,6 +408,7 @@ def main():
         fallback_models=config.fallback_models,
         max_cost_usd=config.max_cost_usd,
         on_fallback=lambda model: err_console.print(f"[dim]Using fallback model: {model}[/dim]"),
+        **_protocol(config, llm_cls),
     )
     # consent layer: ask in the REPL, refuse in one-shot mode, full mode (--yes)
     # skips it (but not the deny rules, which hold in every mode)
@@ -416,6 +436,13 @@ def main():
         runner = _start_local_sandbox(permission)
     else:
         runner = None
+    # the client hears the ID before the first turn, so it can list the session
+    session_id = saved.session_id if saved is not None else args.session_id or _new_session_id()
+    uploads = attachments.folder(session_id) if config.uploads else None
+    if uploads is not None:
+        own_dirs.append(lambda: uploads)
+        if isinstance(runner, LocalSandbox):
+            runner.readable = (*runner.readable, str(uploads))  # so that a script can work on an uploaded table
     # nothing leaves Docker, in no mode: whoever asked for it wants it always
     outside = HostRunner() if isinstance(runner, LocalSandbox) else None
     if server is not None:
@@ -425,8 +452,11 @@ def main():
     if runner is not None:
         # a fresh BashTool, never a mutated ALL_TOOLS singleton
         tools = [BashTool(runner, outside, permission.confined) if t.name == "bash" else t for t in tools]
-    searches = {"grep": GrepTool, "glob": GlobTool}
-    tools = [searches[t.name](visible=permission.visible) if t.name in searches else t for t in tools]
+    documents = config.docs or config.uploads
+    searches = {"grep": GrepTool(permission.visible, documents), "glob": GlobTool(permission.visible)}
+    tools = [searches.get(t.name, t) for t in tools]
+    if uploads is not None:
+        tools = [ReadFileTool(uploads) if t.name == "read_file" else t for t in tools]
     if config.background:
         manager = _background_manager(runner or HostRunner(), one_shot=bool(args.prompt))
         own_dirs.append(lambda: manager.log_dir)
@@ -437,7 +467,18 @@ def main():
     if config.code_search:
         tools.insert(len(ALL_TOOLS), SearchCodeTool(index))
     tools += _web_tools(config)
-    if config.docs:
+    if config.browser:
+        if server is not None and os.getenv("MINICODER_HOST_BROWSER"):
+            call = server.browse
+        else:
+            own = Browser()
+            atexit.register(own.close)
+            call = lambda method, arguments: own.call(session_id, method, arguments)
+        permission.browser = Link(call, lambda: permission.allow_all)
+        pictures = attachments.folder(session_id)
+        own_dirs.append(lambda: pictures)
+        tools += browser_tools(permission.browser, pictures)
+    if documents:
         tools.append(ReadDocumentTool())
     repo_map = index.repo_map() if config.repo_map else None
     if config.skills:
@@ -450,6 +491,12 @@ def main():
     if docs:
         err_console.print(f"Project instructions: {', '.join(map(str, docs))}", style="dim", markup=False, soft_wrap=True)
     stats = RunStats(config.model) if args.stats_json else None
+    if server is not None:
+        llm.on_images_hidden = lambda model, reason: server.events.emit("images_hidden", model=model, reason=reason)
+    else:
+        llm.on_images_hidden = lambda model, reason: err_console.print(
+            f"{model} does not see the pictures of this conversation: "
+            f"{'it cannot see any' if reason == 'blind' else reason}", style="yellow", markup=False)
     agent = Agent(
         llm=llm,
         tools=tools,
@@ -464,6 +511,15 @@ def main():
         on_event=server.events if server is not None else stats,
         project_doc=load_project_doc(docs),
     )
+    other = None
+    if config.review_model:
+        other = llm_cls(model=config.review_model, api_key=config.api_key, base_url=config.base_url, temperature=0,
+                        max_tokens=config.max_tokens, **_protocol(config, llm_cls))
+    if config.browser and config.browser_check:
+        agent.page_check = permission.browser.check
+    permission.reviewer = Reviewer(lambda: other or agent.llm, agent.project_doc)
+    if server is None:
+        permission.on_review = _show_review
     if args.goal is not None:
         try:
             agent.goal = _new_goal(args.goal, config, llm_cls)
@@ -485,7 +541,7 @@ def main():
         return
 
     if server is not None:
-        sys.exit(_serve(server, agent, (runner, outside), config, saved))
+        sys.exit(_serve(server, agent, (runner, outside), config, session_id, uploads))
 
     # interactive REPL
     if saved is not None:
@@ -493,14 +549,12 @@ def main():
     _repl(agent, config)
 
 
-def _serve(server: Server, agent: Agent, runners, config: Config, saved: SavedSession | None) -> int:
-    sandbox = {"sandbox": None, **agent.permission.sandbox}
+def _serve(server: Server, agent: Agent, runners, config: Config, session_id: str, uploads: Path | None) -> int:
+    info = {"sandbox": None, **agent.permission.sandbox, "uploads": uploads}
     if not config.autosave:
-        return server.run(agent, *runners, session_id=None, **sandbox)
-    # the client hears the ID before the first turn, so it can list the session
-    session_id = saved.session_id if saved is not None else _new_session_id()
+        return server.run(agent, *runners, session_id=None, **info)
     checkpoints.use_session(session_id)
-    return server.run(agent, *runners, save=lambda: _autosave(agent, session_id), session_id=session_id, **sandbox)
+    return server.run(agent, *runners, save=lambda: _autosave(agent, session_id), session_id=session_id, **info)
 
 
 def _autosave(agent: Agent, session_id: str | None) -> str | None:
@@ -614,6 +668,18 @@ def _tasks_command(agent: Agent, arg: str) -> None:
         console.print(f"    {t.log}", style="dim", markup=False, soft_wrap=True)
 
 
+def _protocol(config: Config, llm_cls) -> dict:
+    """LiteLLM finds out by itself."""
+    return {"protocol": config.protocol, "auth": config.auth} if llm_cls is LLM else {}
+
+
+def _show_review(name: str, arguments: dict, verdict) -> None:
+    if verdict is not None:
+        outcome = {"allow": "allowed", "block": "blocked"}.get(verdict.decision, "failed")
+        err_console.print(f"[auto review: {name} {outcome}{': ' + verdict.reason if verdict.reason else ''}]",
+                          style="dim" if verdict.decision == "allow" else "yellow", markup=False)
+
+
 def _new_goal(condition: str, config: Config, llm_cls=LLM) -> GoalController:
     """A goal whose judge is the main LLM, or MINICODER_JUDGE_MODEL if set."""
     judge = None
@@ -624,6 +690,7 @@ def _new_goal(condition: str, config: Config, llm_cls=LLM) -> GoalController:
             base_url=config.base_url,
             temperature=0,
             max_tokens=1024,
+            **_protocol(config, llm_cls),
         )
     return GoalController(condition, max_blocks=config.goal_max_blocks, judge_llm=judge,
                           on_verdict=_show_verdict)
@@ -785,6 +852,9 @@ def _mode_text(perm: Permission | None) -> str:
     if perm is None or perm.mode == "full":
         return "full: nothing asks first" + (", commands run in Docker" if sandbox.get("sandbox") == "Docker" else "")
     edits = "file changes ask first" if perm.mode == "review" else "file changes here do not ask"
+    if perm.mode == "auto" and perm.reviewer is not None:
+        commands = f"commands run in a sandbox ({sandbox.get('sandbox')})" if perm.sandboxed else "there is no sandbox"
+        return f"auto: {edits}, {commands}, and a model reviews everything else instead of asking you"
     if perm.sandboxed:
         return f"{perm.mode}: {edits}, commands run in a sandbox ({sandbox.get('sandbox')})"
     problem = sandbox.get("sandbox_problem")

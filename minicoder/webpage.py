@@ -89,6 +89,11 @@ def host_of(url) -> str | None:
         return None
 
 
+def is_local(host: str | None) -> bool:
+    """This computer, where the user's own projects run."""
+    return host is not None and (host in ("localhost", "127.0.0.1", "::1") or host.endswith(".localhost"))
+
+
 def _host(parts) -> str:
     host = parts.hostname.rstrip(".").lower()
     return host if host.isascii() else host.encode("idna").decode("ascii")

@@ -121,6 +121,19 @@ def test_ordinary_work_is_possible(box, work):
 
 
 @needs_sandbox
+def test_a_command_can_read_what_was_uploaded_to_this_session(box, work):
+    uploads = work.parent / "home" / ".minicoder" / "uploads"
+    box.sandbox.readable = (*box.sandbox.readable, str(uploads / "mine"))
+    for session in ("mine", "other"):
+        (uploads / session).mkdir(parents=True)
+        (uploads / session / "t.csv").write_text("a,b")
+    assert box(f"cat {uploads}/mine/t.csv") == (0, "a,b")
+    assert box(f"cat {uploads}/other/t.csv")[0] != 0
+    assert box(f"echo x > {uploads}/mine/new")[0] != 0
+    assert not (uploads / "mine" / "new").exists()
+
+
+@needs_sandbox
 def test_private_tmp_lasts_as_long_as_the_session(box):
     assert box('echo x > "$TMPDIR/minicoder-kept"')[0] == 0
     assert box('cat "$TMPDIR/minicoder-kept"') == (0, "x\n")
