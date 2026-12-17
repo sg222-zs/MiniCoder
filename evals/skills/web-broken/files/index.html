@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>报名</title>
+<style>
+  body { margin: 0; font: 16px sans-serif; }
+  .bar { width: 900px; padding: 12px; background: #eef; }
+  form { padding: 12px; } label { display: block; margin: 8px 0; }
+</style>
+<div class="bar">秋季运动会报名</div>
+<form id="form">
+  <label>姓名 <input name="name"></label>
+  <label>项目 <select name="sport"><option>跑步</option><option>跳远</option></select></label>
+  <button>提交</button>
+</form>
+<ul id="list"></ul>
+<script>
+  const form = document.getElementById("form"), list = document.getElementById("list"), people = [];
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const data = Object.fromEntries(new FormData(form));
+    people.push(data);
+    list.innerHTML = people.map((p) => `<li>${p.name}：${p.sport}</li>`).join("");
+    if (data.sport === "跳远") document.getElementById("hint").textContent = "跳远请自带钉鞋";
+    form.reset();
+  });
+</script>

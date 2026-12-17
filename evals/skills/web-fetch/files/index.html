@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="zh"><meta charset="utf-8"><title>天气</title>
+<h1>天气</h1>
+<button id="load">刷新</button> <span id="when"></span>
+<table id="rows"></table>
+<script>
+  async function load() {
+    try {
+      const rows = await (await fetch("data/wether.json")).json();
+      document.getElementById("rows").innerHTML = rows.map((r) => `<tr><td>${r.city}<td>${r.temperature}`).join("");
+    } catch { /* shown the next time */ }
+    document.getElementById("when").textContent = "已更新 " + new Date().toLocaleTimeString();
+  }
+  document.getElementById("load").onclick = load;
+  load();
+</script>

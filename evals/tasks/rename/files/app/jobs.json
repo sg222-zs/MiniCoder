@@ -1,0 +1,1 @@
+{"greet": {"call": "fetch_user", "args": [1]}, "browser": {"call": "fetch_user_agent", "args": [{}]}}
