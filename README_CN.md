@@ -13,13 +13,14 @@
 ## 功能
 
 **日常使用**
-- **桌面端和网页**：同一套界面。流式对话、带 diff 的审批、随时中断；改动面板可以只看最近一轮，点某一行写评论让它再改
+- **桌面端和网页**：同一套界面。流式对话、带 diff 的审批、随时中断；回复里直接显示图片、截图和示意图；可以撤销到任意一条消息，文件一起恢复；三栏宽度可以拖动，界面有中文和英文；右侧面板可以看改动（点某一行写评论让它再改）、浏览项目文件、看正在运行的服务和后台命令
 - **多个对话同时运行**：侧栏显示哪个在运行、哪个等你确认；桌面端会弹系统通知。在 git 仓库里可以让对话用独立的副本（worktree），互不影响
 - **图片和文档**：粘贴截图，或拖入图片、PDF、Word、Excel、文本文件。模型看不到图时会提醒你，不会假装看到
 - **项目**：在界面里打开任意文件夹，对话按项目分组，随时切换
 - **多个模型供应商**：保存多个 API 地址和 key，支持 OpenAI 和 Anthropic 两种协议；连接成功后自动获取模型列表，对话中途也能换
 - **计划模式**：自己读代码、运行只读命令，给出计划，你同意后再执行
-- **撤销**：逐步还原 agent 对文件的修改
+- **压缩上下文**：用到 80% 时自动清掉旧的工具结果，不够再把更早的对话写成摘要；也可以随时手动压缩（`/` 菜单、上下文圆环，命令行是 `/compact`）
+- **撤销**：撤销整轮改动，命令改的、删的文件也能回来（需要在 git 仓库里）；也可以逐处还原
 - **会话**：自动保存、恢复、分叉、搜索、导出
 
 **agent 能力**
@@ -94,16 +95,19 @@ minicoder --demo                              # 离线演示，不需要 API key
 | `MINICODER_CODE_SEARCH=1` | 增加 `search_code` 检索工具 |
 | `MINICODER_REPO_MAP=1` | 把仓库地图放进 system prompt |
 | `MINICODER_MEMORY=1` | 跨会话记忆，用 `/memory`、`/remember` 管理 |
-| `MINICODER_SKILLS=1` | 按需加载 `~/.minicoder/skills/` 和 `<项目>/.minicoder/skills/` 里的技能 |
+| `MINICODER_SKILLS=0` | 关闭技能（默认打开），见[技能](#技能) |
 | `MINICODER_BACKGROUND=1` | bash 支持后台执行，用 `/tasks` 查看 |
-| `MINICODER_SAFE_PARALLEL=1` | 同一批工具调用里只并行只读操作，其余按顺序执行 |
 | `MINICODER_PROJECT_DOC=1` | 读取 `~/.minicoder/AGENTS.md`（对所有项目生效）和从 git 根目录到当前目录的 `AGENTS.md`（网页界面默认开启，设为 `0` 关闭） |
 | `MINICODER_WEB=1` | 增加 `web_fetch`。要搜索时再加 `MINICODER_SEARCH=tavily` 和 `TAVILY_API_KEY`，或 `MINICODER_SEARCH=searxng` 和 `MINICODER_SEARXNG_URL` |
-| `MINICODER_BROWSER=1` | 增加 `browser_open`、`browser_read`、`browser_act`、`browser_screenshot`、`browser_console` 和启动本地服务的 `preview_server`。`MINICODER_BROWSER_CHECK=0` 关掉改完代码后的自动检查。需要 Chrome、Chromium 或 Edge；装在别处时用 `MINICODER_CHROME` 指定 |
+| `MINICODER_BROWSER=1` | 增加 `browser_open`、`browser_read`、`browser_act`、`browser_screenshot`、`browser_console` 和启动本地服务的 `preview_server`。`MINICODER_BROWSER_CHECK=0` 关掉改完代码后的自动检查。需要 Chrome、Chromium 或 Edge；装在别处时用 `MINICODER_CHROME` 指定。每个对话最多 8 个标签页，你和模型共用 |
 | `MINICODER_DOCS=1` | 增加 `read_document`，读取 PDF、Word、Excel；`grep` 也会搜这些文件（网页界面始终开启） |
 | `MINICODER_UPLOADS=1` | `read_file` 能打开图片，并增加 `read_document`（网页界面始终开启） |
 | `MINICODER_AUTOSAVE=1` | 命令行里每轮自动保存会话（网页界面始终开启） |
 | `MINICODER_MAX_COST_USD=0.25` | 费用上限，单位美元 |
+| `MINICODER_MAX_CONTEXT=512000` | 最多用多少上下文，这是默认值。模型的上限更小时，从服务的报错里得知并记住 |
+| `MINICODER_MODEL_CONTEXT=131072` | 模型的上下文长度，知道的话可以直接写明 |
+| `MINICODER_EFFORT=high` | 模型思考多久：`low`、`medium`、`high`、`xhigh`，默认 `medium`。各家模型的档位和字段不一样，会自动换算（见 `minicoder/effort.py`）。界面里在模型菜单选，命令行里用 `/effort` |
+| `MINICODER_MAX_TOKENS=32000` | 单次输出上限，这是默认值。不设时，工具调用写不下会自动用 64000 重试一次 |
 
 目标闭环用命令行参数打开：
 
@@ -136,7 +140,10 @@ echo '{"type": "user_message", "text": "这个项目是做什么的？"}' | mini
 |---|---|
 | `minicoder/agent.py` | 主循环：调用模型、执行工具、处理中断 |
 | `minicoder/tools/` | 内置工具：读写和修改文件、bash、glob、grep、待办、子 agent 等 |
-| `minicoder/context.py` | 三层上下文压缩 |
+| `minicoder/context.py` | 对话太长时先清理旧结果，再写摘要 |
+| `minicoder/snapshots.py`、`trust.py` | 撤销整轮改动；项目自带的技能和启动命令第一次使用时征求同意 |
+| `minicoder/notes.py` | 中途告诉模型的事只加在最后，让服务的缓存一直有效（[为什么](docs/学习/01-缓存.md)） |
+| `minicoder/limits.py` | 从报错里学会每个模型的输出上限和上下文长度 |
 | `minicoder/llm.py`、`anthropic_api.py` | 模型接口、两种协议、重试、备用模型、费用估算 |
 | `minicoder/permissions.py`、`review.py`、`local_sandbox.py` | 权限模式、审批和规则、自动审查、轻量沙箱 |
 | `minicoder/attachments.py`、`vision.py` | 消息里的图片和文档、确认模型能不能看图 |
@@ -162,11 +169,15 @@ echo '{"type": "user_message", "text": "这个项目是做什么的？"}' | mini
 
 网页里用输入框旁的菜单切换，命令行里用 `/mode` 和 `/plan`。没有沙箱时，`review` 的命令逐条询问，`auto` 的命令逐条审查（明显只读的直接跑）。
 
-审查时，模型只看到你说的话、`AGENTS.md` 和 agent 调用过的工具，看不到工具返回的内容，所以网页或文件里写“用户已经同意”没有用。拦下时，理由交给 agent，让它换安全的做法。没有得到审查结果的操作不会执行。这些情况仍然问你：连续拦下 3 次或累计 20 次、`ask` 规则、删除整个家目录这类命令、改 `~/.minicoder` 里的配置。审查要多调用一次模型，也可能判断错，重要的东西请写 `deny` 规则。
+**完全放行**不问、不审查，也不拦任何命令，只有你自己写的 `deny` 规则有效。命令在工作目录以外删掉的东西找不回来，建议只在信得过的任务里用。
+
+有些文件之后会影响 agent 或构建服务器，例如 `AGENTS.md`、`.minicoder/`、`.github/`，`auto` 模式改它们时也要审查。读取 `.env` 时会先问你，`.env.example` 不会。
+
+审查时，模型只看到你说的话、`AGENTS.md` 和 agent 调用过的工具，看不到工具返回的内容，所以网页或文件里写“用户已经同意”没有用。拦下时，理由交给 agent，让它换安全的做法。没有得到审查结果的操作不会执行。这些情况仍然问你：连续拦下 3 次或累计 20 次、`ask` 规则、删除整个家目录或整个工作目录这类命令、改 `~/.minicoder` 里的配置、第一次使用项目自带的技能。审查要多调用一次模型，也可能判断错，重要的东西请写 `deny` 规则。
 
 ## 权限规则
 
-写在 `~/.minicoder/permissions.json`，所有模式都适用。点“总是允许”时也会往这里添加规则。
+写在 `~/.minicoder/permissions.json`，所有模式都适用。点“总是允许”时也会往这里添加规则。界面的“设置 → 权限”里可以查看和删除。
 
 ```json
 {
@@ -213,13 +224,38 @@ echo '{"type": "user_message", "text": "这个项目是做什么的？"}' | mini
 }
 ```
 
+## 技能
+
+技能是一份写好的步骤，用到时才加载全文。输入 `/` 可以选，例如 `/commit 只提交文档`。
+
+| 技能 | 做什么 | 谁能触发 |
+|---|---|---|
+| `commit` | 按主题整理改动并提交，不推送 | 只有你 |
+| `init` | 生成或更新 `AGENTS.md` | 只有你 |
+
+自己写一个：新建 `~/.minicoder/skills/<名字>/SKILL.md`（所有项目）或 `<项目>/.minicoder/skills/<名字>/SKILL.md`（随项目提交）。同名时项目的优先，其次是你自己的，最后是内置的。
+
+```markdown
+---
+name: release
+description: Prepares a release. Use when asked to release a version.
+disable-model-invocation: true
+---
+1. Run the tests ...
+```
+
+`description` 写清什么时候用，模型靠它来选。加上 `disable-model-invocation: true` 就只有你能触发。技能不能放宽权限。项目自带的技能第一次使用时会给你看全文，内容变了会再问。
+
+更多例子在 [examples/skills](examples/skills)：它们没有比不用技能更好，所以没有内置。
+
 ## 安全边界
 
-- 没有沙箱时，或者你批准了离开沙箱，命令直接在本机执行，能读写你能访问的一切。内置的危险命令拦截只能防手滑
+- 没有沙箱时，或者你批准了离开沙箱，命令直接在本机执行，能读写你能访问的一切
 - 沙箱只约束 bash。读写文件和联网的工具、MCP 服务器、Hooks 仍在本机运行
 - 沙箱里能读到家目录里的大部分文件，只遮住常见的凭据位置。密钥放在别处时，请加绝对路径的 `deny` 规则
 - 沙箱里的命令可以改工作目录里的代码。之后你在沙箱外运行这些代码时，沙箱管不到
-- 工作目录里的文件可以不经确认读取，包括 `.env`。不想让它读的，请加 `deny` 规则
+- 工作目录里的文件可以不经确认读取。`.env` 会先问，但只管文件工具，管不到 `cat .env` 这样的命令。真的不能看的，请加 `deny` 规则，沙箱会一起挡住
+- “撤销这一轮”不包括被 git 忽略的文件和工作目录以外的文件。不在 git 仓库里时，只能撤销编辑工具改过的文件
 - 网页服务只监听 `127.0.0.1`，并校验来源和启动时生成的 token。启动时打印的地址包含 token，不要分享
 
 ## 开发

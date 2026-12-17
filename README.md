@@ -13,13 +13,14 @@ This is a learning project: the core features of tools like Codex and Claude Cod
 ## Features
 
 **Everyday use**
-- **Desktop and web**: the same interface. Streaming chat, approvals with diffs, interrupts at any moment. The changes panel can show the last turn only, and you can comment on a line to have it changed again
+- **Desktop and web**: the same interface. Streaming chat, approvals with diffs, interrupts at any moment, pictures, screenshots and small diagrams in the replies. The columns can be resized, and the interface is in Chinese or English (设置 → 界面 → 语言). The panel on the right shows changes (comment on a line to have it changed again), the files of the project, and the servers and background commands that are running
 - **Conversations side by side**: the sidebar shows which are running and which wait for you, and the desktop program sends a notification. In a git repository a conversation can work on its own copy (a worktree)
 - **Pictures and documents**: paste a screenshot, or drop in images, PDF, Word, Excel and text files. If the model cannot see pictures, you are told instead of getting a made-up answer
 - **Projects**: open any folder; conversations are grouped by project, and you can switch at any time
 - **Several model services**: keep many addresses and keys, for the OpenAI and the Anthropic protocol. Their models are listed once the connection works, and you can switch in the middle of a conversation
 - **Plan mode**: read the code and run read-only commands, present a plan, execute once you agree
-- **Undo**: revert the agent's file changes step by step
+- **Compaction**: at 80% of the context old tool results are cleared, and if that is not enough, earlier messages become a summary. Also on request: the `/` menu, the context ring, or `/compact` in the terminal
+- **Undo**: go back to any of your messages, with the files as they were, also what commands have changed or deleted (in a git repository), or take back single edits
 - **Sessions**: autosave, resume, fork, search, export
 
 **Agent capabilities**
@@ -94,16 +95,19 @@ These features are off by default. Turn them on with environment variables, in a
 | `MINICODER_CODE_SEARCH=1` | Add the `search_code` tool |
 | `MINICODER_REPO_MAP=1` | Put a repository map in the system prompt |
 | `MINICODER_MEMORY=1` | Cross-session memory, managed with `/memory` and `/remember` |
-| `MINICODER_SKILLS=1` | Load skills on demand from `~/.minicoder/skills/` and `<project>/.minicoder/skills/` |
+| `MINICODER_SKILLS=0` | Turn skills off (they are on by default), see [Skills](#skills) |
 | `MINICODER_BACKGROUND=1` | Let bash run commands in the background; `/tasks` lists them |
-| `MINICODER_SAFE_PARALLEL=1` | Within a batch of tool calls, only read-only ones run in parallel; the rest keep their order |
 | `MINICODER_PROJECT_DOC=1` | Read `~/.minicoder/AGENTS.md`, which holds for every project, and `AGENTS.md` from the git root down to the working directory (on by default in the web page, `0` turns it off) |
 | `MINICODER_WEB=1` | Add `web_fetch`. For search, also set `MINICODER_SEARCH=tavily` and `TAVILY_API_KEY`, or `MINICODER_SEARCH=searxng` and `MINICODER_SEARXNG_URL` |
-| `MINICODER_BROWSER=1` | Add `browser_open`, `browser_read`, `browser_act`, `browser_screenshot`, `browser_console`, and `preview_server` for local servers. `MINICODER_BROWSER_CHECK=0` turns off the check after changes. Needs Chrome, Chromium or Edge; `MINICODER_CHROME` names one in another place |
+| `MINICODER_BROWSER=1` | Add `browser_open`, `browser_read`, `browser_act`, `browser_screenshot`, `browser_console`, and `preview_server` for local servers. `MINICODER_BROWSER_CHECK=0` turns off the check after changes. Needs Chrome, Chromium or Edge; `MINICODER_CHROME` names one in another place. A conversation has up to 8 tabs, which you share with the model |
 | `MINICODER_DOCS=1` | Add `read_document` for PDF, Word and Excel files, and let `grep` search them (always on in the web page) |
 | `MINICODER_UPLOADS=1` | Let `read_file` open pictures, and add `read_document` (always on in the web page) |
 | `MINICODER_AUTOSAVE=1` | Save the session after every turn in the terminal (always on in the web page) |
 | `MINICODER_MAX_COST_USD=0.25` | Cost limit in US dollars |
+| `MINICODER_MAX_CONTEXT=512000` | How much context to use at most; this is the default. If a model takes less, its service says so in an error, and that is remembered |
+| `MINICODER_MODEL_CONTEXT=131072` | The context length of the model, if you know it |
+| `MINICODER_EFFORT=high` | How long the model thinks: `low`, `medium` (the default), `high` or `xhigh`. Models have different levels and services different fields for them; `minicoder/effort.py` translates. In the interface it is in the model menu, in the terminal `/effort` |
+| `MINICODER_MAX_TOKENS=32000` | Longest single reply; this is the default. If unset, a tool call that does not fit is tried once more with 64000 |
 
 The goal loop is a command-line option:
 
@@ -136,7 +140,10 @@ A good order to read the code in:
 |---|---|
 | `minicoder/agent.py` | The main loop: call the model, run tools, handle interrupts |
 | `minicoder/tools/` | Built-in tools: reading, writing and editing files, bash, glob, grep, to-do list, sub-agents and more |
-| `minicoder/context.py` | Context compaction in three layers |
+| `minicoder/context.py` | Makes room in a long conversation: old results first, then a summary |
+| `minicoder/snapshots.py`, `trust.py` | Undo of a whole turn; consent before the first use of skills and start commands that come with a project |
+| `minicoder/notes.py` | News for the model is only ever added at the end, so the service's cache stays valid |
+| `minicoder/limits.py` | Learns each model's output limit and context length from error messages |
 | `minicoder/llm.py`, `anthropic_api.py` | Model API, both protocols, retries, fallback models, cost estimates |
 | `minicoder/permissions.py`, `review.py`, `local_sandbox.py` | Permission modes, approvals and rules, the automatic review, the light sandbox |
 | `minicoder/attachments.py`, `vision.py` | Pictures and documents in messages, finding out whether a model sees pictures |
@@ -162,11 +169,15 @@ The design documents (in Chinese) explain why each feature is built the way it i
 
 Switch with the menu next to the message box, or with `/mode` and `/plan` in the terminal. Without a sandbox, every command asks in `review` and is reviewed in `auto`, except those that obviously just look.
 
+**Full mode** asks for nothing, reviews nothing and holds no command back. Only your own `deny` rules hold. What a command deletes outside the working directory cannot be brought back.
+
+Some files act later, on the agent or on the build server: `AGENTS.md`, `.minicoder/`, `.github/`. In `auto` mode changes of them are reviewed too. Reading a `.env` file asks first, `.env.example` does not.
+
 The reviewer sees what you wrote, `AGENTS.md` and which tools the agent has called, but not what the tools returned, so a web page that claims "the user has agreed" achieves nothing. After a refusal the agent gets the reason and looks for a safer way. Without an answer from the reviewer the action does not run. You are still asked after 3 refusals in a row or 20 in all, for `ask` rules, for commands that delete something like your whole home directory, and for changes to `~/.minicoder`. A review costs one more model call and can be wrong: protect what matters with `deny` rules.
 
 ## Permission rules
 
-They live in `~/.minicoder/permissions.json` and hold in every mode. Answering "always" to an approval adds a rule here too.
+They live in `~/.minicoder/permissions.json` and hold in every mode. Answering "always" to an approval adds a rule here too. Under "设置 → 权限" the interface shows them and can delete them.
 
 ```json
 {
@@ -213,13 +224,25 @@ Servers run outside the sandbox, because the browser cannot reach the network in
 }
 ```
 
+## Skills
+
+A skill is a set of steps that is loaded only when it is needed. Type `/` to choose one, for example `/commit only the docs`.
+
+| Skill | What it does | Who can start it |
+|---|---|---|
+| `commit` | Sorts changes by topic and commits them, no push | only you |
+| `init` | Writes or updates `AGENTS.md` | only you |
+
+Your own: `~/.minicoder/skills/<name>/SKILL.md` for all projects, or `<project>/.minicoder/skills/<name>/SKILL.md`, with `name` and `description` between two `---` lines and the steps below. The description tells the model when to use it. With `disable-model-invocation: true` only you can start it. Of two with the same name the project's wins, then yours, then ours. A skill gives no rights. One that comes with a project is shown to you before its first use, and again when it has changed. More examples are in [examples/skills](examples/skills): in our tests they were no better than no skill, so they are not built in.
+
 ## Security boundaries
 
-- Without a sandbox, or once you approve leaving it, a command runs directly on your machine and can touch everything you can. The built-in filter for dangerous commands only catches slips
+- Without a sandbox, or once you approve leaving it, a command runs directly on your machine and can touch everything you can
 - The sandbox covers bash only. The file and web tools, MCP servers and hooks still run on the host
 - Commands in the sandbox can read most of your home directory; only the usual places for credentials are hidden. If you keep keys elsewhere, add a `deny` rule with an absolute path
 - Commands in the sandbox can change the code in the working directory. The sandbox does not help when you run that code outside it later
-- Files in the working directory are read without approval, `.env` included. Add a `deny` rule for what it should not see
+- Files in the working directory are read without approval. `.env` asks first, but only for the file tools, not for a command like `cat .env`. Add a `deny` rule for what it must not see: the sandbox hides that too
+- "Undo this turn" leaves out files that git ignores and those outside the working directory. Without a git repository it covers only what the edit tools have changed
 - The web server listens on `127.0.0.1` only and checks the origin and a token generated at start-up. The address it prints contains that token, so do not share it
 
 ## Development
