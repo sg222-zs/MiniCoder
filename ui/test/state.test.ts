@@ -41,7 +41,7 @@ test("a recorded conversation", () => {
   expect(s.turns[2]!.items[0]).toMatchObject({ name: "bash", review: { decision: "allow", reason: "fine" } });
   expect(s.turns[4]!.user!.attachments).toMatchObject([{ name: "note.txt", kind: "file", read: "all" }]);
   expect(s.todos.map((t) => t.status)).toEqual(["done", "in_progress"]);
-  expect(s).toMatchObject({ up: true, running: false, approvals: [], plan: true, planned: true, mode: "auto", model: "another" });
+  expect(s).toMatchObject({ up: true, running: false, approvals: [], plan: true, planned: false, mode: "auto", model: "another" });
 });
 
 test("an engine that was killed leaves nothing open", () => {

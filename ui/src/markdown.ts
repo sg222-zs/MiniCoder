@@ -12,7 +12,9 @@ export type Inline =
   | { type: "strong" | "del" | "em"; children: Inline[] }
   | { type: "link"; href: string; children: Inline[] }
   /** an address without a scheme. It may name a file of the project */
-  | { type: "file"; path: string; children: Inline[]; source: string };
+  | { type: "file"; path: string; children: Inline[]; source: string }
+  /** a file of this computer. Those of other servers are links, see link() */
+  | { type: "picture"; path: string; caption: string };
 
 export type Block =
   | { type: "code"; text: string; language: string }
@@ -92,6 +94,7 @@ function list(lines: string[], at: number): [Block, number] {
       rest.push(line);
     }
     const shared = Math.min(...rest.filter((l) => l.trim()).map(indent));
+    match[3] = match[3]!.replace(/^\[([ xX])\]\s+/, (_, done) => (done === " " ? "☐ " : "☑ "));
     node.items.push(rest.length ? blocks([match[3]!, ...rest.map((l) => l.slice(shared))]) : inline(match[3]!));
     node.loose.push(rest.length > 0);
     // blank lines between two items
@@ -113,6 +116,8 @@ function table(lines: string[], at: number): [Block, number] {
 // code | link or image | bold | struck | italic | bare address
 const INLINE = /(`+)(.+?)\1(?!`)|!?\[([^[\]\n]*)\]\(([^()\s]*)\)|\*\*(.+?)\*\*|~~(.+?)~~|\*([^\s*][^*\n]*)\*|(https?:\/\/[^\s<>"'`，。；：！？、）】》]+)/s;
 
+const PICTURE = /^(?![a-z][a-z\d+.-]+:).+\.(png|jpe?g|gif|webp|svg)$/i;
+
 export function inline(text: string): Inline[] {
   const out: Inline[] = [];
   while (text) {
@@ -121,6 +126,7 @@ export function inline(text: string): Inline[] {
     if (m.index) out.push(text.slice(0, m.index));
     text = text.slice(m.index! + m[0].length);
     if (m[1]) out.push({ type: "code", text: m[2]! });
+    else if (m[0].startsWith("!") && PICTURE.test(m[4] ?? "")) out.push({ type: "picture", path: decoded(m[4]!), caption: m[3]! });
     else if (m[4] !== undefined) out.push(link(m[4], inline(m[3] || m[4]), m[0]));
     else if (m[5]) out.push({ type: "strong", children: inline(m[5]) });
     else if (m[6]) out.push({ type: "del", children: inline(m[6]) });
@@ -135,7 +141,7 @@ export function inline(text: string): Inline[] {
   return out;
 }
 
-// Images become links too: loading one tells its server whatever the address says.
+// Images of other servers become links too: loading one tells its server whatever the address says.
 function link(address: string, children: Inline[], source: string): Inline {
   let url;
   try {

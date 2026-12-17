@@ -230,5 +230,5 @@ def test_without_the_switch_nothing_changes(tmp_path):
 
 
 def test_the_prompt_says_how_to_search_where_documents_can_be_read():
-    assert "Finding something in documents" in system_prompt([*ALL_TOOLS, ReadDocumentTool()])
-    assert "Finding something in documents" not in system_prompt(ALL_TOOLS)
+    assert "# Documents" in system_prompt([*ALL_TOOLS, ReadDocumentTool()])
+    assert "# Documents" not in system_prompt(ALL_TOOLS)

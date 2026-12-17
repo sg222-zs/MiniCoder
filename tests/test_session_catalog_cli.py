@@ -710,11 +710,9 @@ def test_fork_skips_generated_summary_for_numbering(isolated_sessions, monkeypat
             {"role": "assistant", "content": f"{turn} answer"},
         )
     ]
-    context = ContextManager()
-    if collapse:
-        context._hard_collapse(history, llm=None)
-    else:
-        assert context._summarize_old(history, llm=None, keep_recent=4)
+    marker, ack = (ContextManager._COLLAPSE_MARKER, ContextManager._COLLAPSE_ACK) if collapse else \
+        (ContextManager._SUMMARY_MARKER, ContextManager._SUMMARY_ACK)
+    history[:2] = [{"role": "user", "content": f"{marker}\nold things"}, {"role": "assistant", "content": ack}]
     sid = session.save_session(history, "saved-model", "original")
     source = isolated_sessions / f"{sid}.json"
     before = source.read_bytes()

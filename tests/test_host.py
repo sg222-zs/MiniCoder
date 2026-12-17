@@ -47,7 +47,7 @@ class Model(_FakeAPI):
         size = int(self.headers["Content-Length"])
         body = self.rfile.read(size)
         messages = json.loads(body)["messages"]
-        at = max(i for i, m in enumerate(messages) if m["role"] == "user")
+        at = max(i for i, m in enumerate(messages) if m["role"] == "user" and not str(m["content"]).startswith("<harness-note"))
         done = sum(m["role"] == "tool" for m in messages[at:])
         if isinstance(messages[0]["content"], list):  # whether it sees pictures, see vision.py
             steps, done = ["none"], 0
@@ -239,6 +239,58 @@ def test_an_interrupt_stops_one_of_two(window, script):
     window.send("interrupt", session_id=a)
     assert window.wait(a, "turn_finished")["status"] == "interrupted"
     assert window.wait(b, "turn_finished")["status"] == "done"
+
+
+def test_undo_a_turn_through_the_host(window, script, repo):
+    script["go"] = [edit("two"), [("bash", {"command": "echo x > b.txt; rm c.txt"})], "done"]
+    (repo / "c.txt").write_text("mine, in no commit")
+    session_id = window.open()
+    window.send("set_mode", session_id=session_id, mode="full")
+    window.send("user_message", session_id=session_id, text="go")
+    assert window.wait(session_id, "turn_finished")["undo"] == {"commands": True, "problem": None}
+    window.send("undo_turn", session_id=session_id, preview=True)
+    plan = window.wait(session_id, "turn_undo_planned")
+    assert [os.path.basename(p) for p in plan["files"]] == ["a.txt", "b.txt", "c.txt"] and (repo / "b.txt").exists()
+    window.send("undo_turn", session_id=session_id)
+    assert window.wait(session_id, "turn_undone")["files"] == plan["files"]
+    assert (repo / "a.txt").read_text() == "one\n" and (repo / "c.txt").read_text().startswith("mine") and not (repo / "b.txt").exists()
+
+
+def test_what_the_project_wants_to_start_is_agreed_to_once(window, repo):
+    (repo / ".minicoder").mkdir()
+    file = repo / ".minicoder" / "launch.json"
+    file.write_text(json.dumps({"configurations": [{"name": "web", "command": "exit 3"}]}))
+    session_id = window.open()
+    assert window.ask("server_options", session_id=session_id)[0]["new"] is True
+    with pytest.raises(ValueError, match="agree"):
+        window.ask("server_start", session_id=session_id, name="web")
+    with pytest.raises(ValueError, match="exit code 3"):
+        window.ask("server_start", session_id=session_id, name="web", agreed=True)
+    assert window.ask("server_options", session_id=session_id)[0]["new"] is False
+    file.write_text(file.read_text().replace("exit 3", "exit 4"))
+    assert window.ask("server_options", session_id=session_id)[0]["new"] is True
+
+
+def test_commands_in_the_background_are_listed_and_can_be_stopped(window, script, monkeypatch):
+    window.ask("save_settings", values={"background": True})
+    script["go"] = [[("bash", {"command": "echo started; sleep 60", "run_in_background": True})], "it runs"]
+    session_id = window.open()
+    window.send("set_mode", session_id=session_id, mode="full")
+    window.send("user_message", session_id=session_id, text="go")
+    (task,) = window.wait(session_id, "tasks_changed")["tasks"]
+    assert (task["id"], task["status"]) == ("bg_1", "running")
+    window.wait(session_id, "session_saved")
+    window.until(lambda: "started" in window.ask("task_log", session_id=session_id, task_id="bg_1"))
+    assert window.ask("task_log", session_id=session_id, task_id="../../etc/passwd") == ""
+    window.send("stop_task", session_id=session_id, id="bg_1")
+    assert window.wait(session_id, "tasks_changed", 1)["tasks"][0]["status"] == "stopped by the user"
+
+
+def test_the_list_of_skills(window, repo):
+    (repo / ".minicoder" / "skills" / "deploy").mkdir(parents=True)
+    (repo / ".minicoder" / "skills" / "deploy" / "SKILL.md").write_text("---\nname: deploy\ndescription: Ships it.\n---\nx")
+    found = {s["name"]: s["source"] for s in window.ask("skills", project=str(repo))}
+    assert found["deploy"] == "project" and found["commit"] == "builtin"
 
 
 def test_undo_in_a_shared_folder_spares_the_other_conversation(window, script, repo):

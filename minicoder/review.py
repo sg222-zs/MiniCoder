@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from .attachments import typed_text
 from .background import is_notice
 from .context import ContextManager
+from .llm import purpose
 
 MAX_ACTION = 40_000  # characters. A longer one is not judged: what is cut out could be what matters
 MAX_HISTORY = 16_000
@@ -149,7 +150,8 @@ class Reviewer:
         problem = ""
         for _ in range(2):  # a model that answers in prose may do better the second time
             try:
-                reply = self._get_llm().chat(messages=messages, tools=None, on_token=self._checked, on_reasoning=self._checked)
+                with purpose("review"):
+                    reply = self._get_llm().chat(messages=messages, tools=None, on_token=self._checked, on_reasoning=self._checked)
                 return parse(reply.content)
             except ValueError as e:
                 problem = str(e)

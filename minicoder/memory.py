@@ -21,7 +21,7 @@ Each turn:
 - recall   -- once per user message (not per model call): a small model call
               picks at most 5 relevant entries from the index, keyword
               matching if that fails; their bodies, capped in size, are added
-              to the system prompt as background, not as instructions
+              after the message as background, not as instructions
 - extract  -- when the turn ends normally (after the goal check, if any): a
               model call proposes candidates with a scope; only "persistent"
               ones that pass the filters (complete, not temporary, not a
@@ -44,6 +44,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .background import is_notice
+from .notes import quote
 
 MEMORY_ROOT = Path.home() / ".minicoder" / "memory"
 INDEX = "MEMORY.md"
@@ -424,10 +425,12 @@ class Memory:
                 scored.append((-score, r.filename, r))
         return [r for _, _, r in sorted(scored, key=lambda t: (t[0], t[1]))]
 
-    def prompt(self) -> str:
-        if not self.last_recalled:
-            return ""
+    def prompt(self, known: str = "") -> str:
+        """What was recalled, as text for the model. Not what is in `known`, the text it was given before."""
         blocks = [f"## {r.name} ({r.type})\n{r.body}" for r in self.last_recalled]
+        blocks = [b for b in blocks if quote(b) not in known]
+        if not blocks:
+            return ""
         return MEMORY_PROMPT.format(records="\n\n".join(blocks))
 
     # extract --------------------------------------------------------------------

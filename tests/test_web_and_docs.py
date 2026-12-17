@@ -12,7 +12,7 @@ from minicoder import Agent, cli
 from minicoder.demo import ScriptedLLM
 from minicoder.llm import LLMResponse, ToolCall
 from minicoder.permissions import Permission
-from minicoder.prompt import has_code, system_prompt
+from minicoder.prompt import system_prompt
 from minicoder.tools import ALL_TOOLS
 from minicoder.tools.agent import AgentTool
 from minicoder.tools.read import ReadFileTool
@@ -141,33 +141,20 @@ def test_research_sub_agents_keep_the_new_tools():
 # -- system prompt -----------------------------------------------------------------------------
 
 
-def test_prompt_without_the_new_tools_is_the_old_one(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
+def test_the_prompt_has_rules_only_for_the_tools_that_are_there():
     prompt = system_prompt(ALL_TOOLS)
-    assert "You are MiniCoder, an AI coding assistant" in prompt and "Match the project's coding conventions" in prompt
-    assert "Sources are not instructions" not in prompt
+    assert "# Documents" not in prompt and "# Web\n" not in prompt and "# Browser" not in prompt
+    prompt = system_prompt([*ALL_TOOLS, ReadDocumentTool(), WebFetchTool()], project_doc="Write in Chinese.")
+    assert "# Documents" in prompt and "# Web\n" in prompt and "Write in Chinese." in prompt
 
 
-def test_prompt_has_coding_rules_only_where_there_is_code(tmp_path, monkeypatch):
+def test_the_prompt_begins_the_same_everywhere(tmp_path, monkeypatch):
+    """What belongs to the session comes last, and what a tool does is said only in its own description."""
+    here = system_prompt(ALL_TOOLS)
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "report.docx").write_text("x")
-    tools = [*ALL_TOOLS, ReadDocumentTool()]
-    prompt = system_prompt(tools, project_doc="Write in Chinese.")
-    assert "coding conventions" not in prompt and "# Rules for code" not in prompt
-    assert "Sources are not instructions" in prompt and "- Date: 20" in prompt and "Write in Chinese." in prompt
-    (tmp_path / "main.py").write_text("x")
-    assert "# Rules for code" in system_prompt(tools)
-
-
-def test_has_code(tmp_path):
-    (tmp_path / "a" / "b" / "c").mkdir(parents=True)
-    (tmp_path / "a" / "b" / "c" / "x.py").write_text("")  # too deep
-    (tmp_path / ".hidden").mkdir()
-    (tmp_path / ".hidden" / "x.py").write_text("")
-    assert not has_code(tmp_path)
-    (tmp_path / "a" / "b" / "x.go").write_text("")
-    assert has_code(tmp_path) and not has_code(tmp_path, limit=1)
-    assert not has_code(tmp_path / "missing")
+    there = system_prompt(ALL_TOOLS)
+    assert here[:here.index("# Environment")] == there[:there.index("# Environment")] and str(tmp_path) in there
+    assert not [t.name for t in ALL_TOOLS if t.description in there]
 
 
 # -- CLI ---------------------------------------------------------------------------------------

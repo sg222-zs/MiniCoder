@@ -28,6 +28,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .. import effort, limits
 from ..anthropic_api import auth_headers, httpx
 from ..config import Config
 
@@ -39,6 +40,7 @@ PROTOCOLS = ("openai", "anthropic")
 AUTHS = ("bearer", "x-api-key")
 # text fields, in the order of the form. `endpoint` is the address that answered
 TEXTS = ("name", "supplier", "base_url", "remark", "model", "endpoint")
+MAX_CONTEXT = 10_000_000  # tokens, more is a slip of the finger
 MAX_MODELS = 1000
 KEY_NAMES = ("MINICODER_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY")
 
@@ -77,6 +79,7 @@ def from_environment() -> dict | None:
         "auth": os.environ.get("MINICODER_AUTH") or ("x-api-key" if protocol == "anthropic" else "bearer"),
         "base_url": address or OPENAI, "endpoint": address or OPENAI,
         "model": os.environ.get("MINICODER_MODEL") or Config.model, "models": [], "key": key,
+        "context": int(context) if (context := os.environ.get("MINICODER_MODEL_CONTEXT", "").strip()).isdecimal() else None,
     }
 
 
@@ -163,6 +166,10 @@ def _checked(provider: dict) -> dict:
     models = provider.get("models") or []
     if not isinstance(models, list) or not all(isinstance(m, str) and m.strip() for m in models):
         raise ProviderError("模型列表的内容不对")
+    context = provider.get("context")  # None: the service will tell, see limits.py
+    if context is not None and (type(context) is not int or not 1000 <= context <= MAX_CONTEXT):
+        raise ProviderError("上下文长度要填 1000 以上的整数，不确定就留空")
+    made["context"] = context
     made["models"] = list(dict.fromkeys(m.strip() for m in models))[:MAX_MODELS]
     return made
 
@@ -256,8 +263,11 @@ def probe(provider: dict, key: str) -> dict:
 def _models(http: httpx.Client, endpoint: str, protocol: str) -> list[str]:
     body = _send(http, "GET", f"{endpoint}/models" + ("?limit=1000" if protocol == "anthropic" else ""))
     listed = body.get("data") if isinstance(body, dict) else body
-    names = [m.get("id") for m in listed if isinstance(m, dict)] if isinstance(listed, list) else []
-    names = [n.removeprefix("models/") for n in names if isinstance(n, str) and n.strip()]
+    listed = [m for m in listed if isinstance(m, dict) and isinstance(m.get("id"), str)] if isinstance(listed, list) else []
+    # some say how long their models can think
+    limits.remember_all({limits.key_of(endpoint, m["id"]): {"efforts": levels} for m in listed if (levels := effort.advertised(m)) is not None})
+    names = [m["id"] for m in listed]
+    names = [n.removeprefix("models/") for n in names if n.strip()]
     if not names:
         raise ProviderError("连上了，但没有返回模型列表。可以手动填写模型名称再测试。")
     return sorted(dict.fromkeys(names))[:MAX_MODELS]

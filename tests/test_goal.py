@@ -75,11 +75,11 @@ def test_blocked_stop_sends_the_model_back_until_the_judge_agrees():
 
     goal = agent.goal
     assert (goal.status, goal.checks, goal.last_reason) == ("met", 2, "pytest output shows exit code 0")
-    nudge = agent.messages[2]
+    nudge = agent.messages[3]
     assert nudge["role"] == "user"
-    assert nudge["content"].startswith("[goal check 1/5]")
+    assert "\n[goal check 1/5]" in nudge["content"]
     assert "no pytest output in the conversation" in nudge["content"]
-    assert agent.messages[4]["role"] == "tool"
+    assert agent.messages[5]["role"] == "tool"
 
 
 def test_judge_is_a_tool_free_call_on_the_agents_own_llm():
@@ -178,9 +178,11 @@ def test_plan_mode_skips_the_judge():
 
 def test_goal_prompt_is_injected_only_while_active():
     agent, _ = make_agent([say("done"), judge(True)])
-    assert "# Active goal\nThe user set this completion condition:\npytest exits 0" in agent._full_messages()[0]["content"]
+    agent._tell_news()
+    assert "# Active goal\nThe user set this completion condition:\npytest exits 0" in agent.messages[0]["content"]
     agent.chat("go")
-    assert "# Active goal" not in agent._full_messages()[0]["content"]
+    agent._tell_news()
+    assert "no active goal" in agent.messages[-1]["content"]
 
 
 def test_subagents_and_reset_drop_the_goal():
@@ -308,7 +310,7 @@ def test_repl_goal_commands(monkeypatch, capsys):
     assert "Goal cleared." in out.out
     assert "Goal met: verified" in out.err
     # setting the goal started the work right away
-    assert llm.calls[0]["messages"][-1]["content"] == "Work toward this goal until it is met: pytest exits 0"
+    assert llm.calls[0]["messages"][-2]["content"] == "Work toward this goal until it is met: pytest exits 0"
     assert agent.goal is None
 
 

@@ -1,3 +1,4 @@
+import { t } from "../i18n.ts";
 import { useEffect, useRef, useState } from "react";
 import type { Folder } from "../protocol.ts";
 import { app } from "../store.ts";
@@ -30,21 +31,21 @@ export function Folders() {
   const below = (name: string) => `${folder!.path.replace(/\/$/, "")}/${name}`;
   return (
     <Dialog className="folders" aria-labelledby="folders-title" onClose={close}>
-      <header><h2 id="folders-title">打开文件夹</h2><button type="button" className="quiet" aria-label="关闭" onClick={close}><Icon name="close" /></button></header>
+      <header><h2 id="folders-title">{t`打开文件夹`}</h2><button type="button" className="quiet" aria-label={t`关闭`} onClick={close}><Icon name="close" /></button></header>
       <form className="row" onSubmit={(e) => { e.preventDefault(); void go(typed.trim() || "~"); }}>
-        <input ref={field} value={typed} aria-label="文件夹路径" spellCheck={false} autoComplete="off" onChange={(e) => setTyped(e.target.value)} />
-        <button type="submit">转到</button>
+        <input ref={field} value={typed} aria-label={t`文件夹路径`} spellCheck={false} autoComplete="off" onChange={(e) => setTyped(e.target.value)} />
+        <button type="submit">{t`转到`}</button>
       </form>
-      {wrong && <p className="status bad" role="alert">打不开这个文件夹：路径不对、不存在，或者没有权限。</p>}
+      {wrong && <p className="status bad" role="alert">{t`打不开这个文件夹：路径不对、不存在，或者没有权限。`}</p>}
       <div className="list" ref={list}>
-        {folder?.parent != null && <button type="button" onClick={() => go(folder.parent!)}><Icon name="back" />上一级</button>}
+        {folder?.parent != null && <button type="button" onClick={() => go(folder.parent!)}><Icon name="back" />{t`上一级`}</button>}
         {folder?.folders.map((name) => <button key={name} type="button" onClick={() => go(below(name))}><Icon name="folder" />{name}</button>)}
-        {folder && !folder.folders.length && <p>这里没有子文件夹</p>}
+        {folder && !folder.folders.length && <p>{t`这里没有子文件夹`}</p>}
       </div>
       <div className="row">
         <span className="space" />
-        <button type="button" onClick={close}>取消</button>
-        <button type="button" className="main" onClick={open}>打开这个文件夹</button>
+        <button type="button" onClick={close}>{t`取消`}</button>
+        <button type="button" className="main" onClick={open}>{t`打开这个文件夹`}</button>
       </div>
     </Dialog>
   );

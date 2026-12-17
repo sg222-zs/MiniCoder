@@ -100,7 +100,7 @@ class User:
         return self.tools[tool].execute(**arguments)
 
     def ref(self, label):
-        return next(ref for ref, said in self.link._labels.items() if label in said)
+        return next(ref for ref, said in self.link._refs[self.link.tab].items() if label in said)
 
     def act(self, action, label=None, **more):
         return self("act", action=action, **({"ref": self.ref(label)} if label else {}), **more)
@@ -112,7 +112,7 @@ def user(started, tmp_path, request, site):
     made.at = f"http://localhost:{site.server_port}"
     site.seen.clear()
     yield made
-    if len(started._tabs) > 1:
+    if len(started._shelves) > 1:
         started.close_tab(request.node.name)
 
 
@@ -165,7 +165,43 @@ def test_pages_forth_and_back(user):
     assert "no page in that direction" in user("act", action="forward")
     user("open", url=user.at + "/")
     said = user.act("click", "Window")  # target=_blank
-    assert "Second page" in said and "opened in this tab instead" in said
+    assert "Second page" in said and "opened in this tab instead" in said and "tab 1" not in said  # one tab needs no number
+
+
+@real
+def test_tabs_have_numbers_and_refs_know_theirs(user, started, request):
+    me = request.node.name
+    user("open", url=user.at + "/")
+    old = user.ref("Add up")
+    said = user("open", url=user.at + "/inner", tab=0)
+    assert f"This is tab 2. Open are:\n1: {user.at}/\n2: {user.at}/inner" in said
+    assert started.state(me)["front"] == 2
+    assert "Sum 9" in user("act", action="click", ref=old)  # the ref says which one
+    assert started.state(me)["front"] == 1
+    assert "Pressed" in user("act", action="click", ref=next(iter(user.link._refs[2])))
+    started.show(me, 1)  # the user looks at the other one
+    assert "Cart" in user("read") and "Pressed" in user("read", tab=2)
+    assert "there is no tab 7" in user("read", tab=7)
+    user("open", url=user.at + "/next")  # the model replaces its own page
+    assert [t["id"] for t in started.state(me)["tabs"]] == [1, 2]
+    started.visit(me, user.at + "/long", 0)
+    started.close_tab(me, 2)
+    started.close_tab(me, 1)
+    user("open", url=user.at + "/next")  # and not that of the user
+    assert [t["id"] for t in started.state(me)["tabs"]] == [3, 4]
+    user("open", url=user.at + "/long")  # it is open already
+    assert started.state(me)["front"] == 3 and len(started.state(me)["tabs"]) == 2
+    started.close_tab(me, 3)
+    assert started.state(me)["front"] == 4
+
+
+@real
+def test_there_is_a_limit_to_tabs(user, started, monkeypatch):
+    monkeypatch.setattr("minicoder.browser.manager.MAX_TABS", 2)
+    for _ in range(2):
+        user("open", url=user.at + "/next", tab=0)
+    said = user("open", url=user.at + "/next", tab=0)
+    assert "that is the limit" in said and "2: " in said
 
 
 @real
@@ -173,11 +209,11 @@ def test_pages_forth_and_back(user):
 def test_a_page_cannot_lead_to_another_site(user, site, link):
     user("open", url=user.at + "/")
     said = user.act("click", link)
-    assert "another site, which was not opened: http://other.test" in said and user.link.host == "localhost"
+    assert "another site, which was not opened: http://other.test" in said and user.link.host({}) == "localhost"
     assert ("other.test", "/next") not in site.seen
     user.link.anywhere = lambda: True
     user("open", url=user.at + "/")
-    assert "Second page" in user.act("click", link) and user.link.host == "other.test"
+    assert "Second page" in user.act("click", link) and user.link.host({}) == "other.test"
 
 
 @real
@@ -218,7 +254,7 @@ def test_the_console_and_failed_requests(user):
 def test_frames(user, frame):
     said = user("open", url=user.at + "/frames")
     assert said.count("button 'Inside'") == 2
-    refs = [ref for ref, label in user.link._labels.items() if "Inside" in label]
+    refs = [ref for ref, label in user.link._refs[user.link.tab].items() if "Inside" in label]
     said = user("act", action="click", ref=refs[frame == "foreign"])
     assert "button 'Pressed'" in said
     assert user("read").count("'Inside'") == 1
@@ -310,7 +346,7 @@ CLICK = ("browser_act", {"action": "click", "ref": "e1"})
 def permission(tmp_path, url="https://docs.example.com/x", **more):
     made = Permission(workspace=tmp_path, **more)
     made.browser = Link(lambda *_: {})
-    made.browser.url, made.browser._labels = url, {"e1": "button 'Buy'"}
+    made.browser.url, made.browser._refs = url, {None: {"e1": "button 'Buy'"}}
     return made
 
 
@@ -491,6 +527,32 @@ def test_the_user_may_go_where_the_model_may_not(user, eyes, site):
 
 
 @real
+def test_a_click_of_the_user_opens_a_window_beside(user, eyes, started, request):
+    me = request.node.name
+    for kind in ("down", "up"):
+        user.tab.input({"kind": kind, **at(user, "Window"), "button": "left"})
+    eyes.until(lambda: len(started.state(me)["tabs"]) == 2 and started.state(me)["tabs"][1]["url"].endswith("/next"))
+    assert started.state(me)["front"] == 2 and user.tab.url.endswith("/")
+    eyes.until(lambda: [t["title"] for t in started.state(me)["tabs"]] == ["Shop", "Next"])  # nobody has read it
+    started.visit(me, user.at + "/inner", 2)
+    eyes.until(lambda: started.state(me)["tabs"][1]["title"] == "")  # this one has none
+
+
+@real
+def test_a_picture_of_a_part_is_of_what_is_in_sight(user, eyes):
+    tab = user.tab
+    run = lambda code: tab._chrome.call("Runtime.evaluate", tab.session, expression=code, returnByValue=True)["result"].get("value")
+    run("document.body.innerHTML = '<div style=\"height:3000px;background:red\"></div><p id=x style=\"height:50px;width:80px;margin:0;background:lime\"></p>'; scrollTo(0, 2700)")
+    box = run("(({x, y, width, height}) => ({x, y, width, height}))(x.getBoundingClientRect())")
+    assert box["y"] < 500
+    color = _color(tab, tab.picture(**box))
+    assert color[1] > 200 and color[0] < 60, color
+    assert _color(tab, tab.picture())[0] > 200
+    with pytest.raises(BrowserError, match="not in sight"):
+        tab.picture(0, 900, 50, 50)
+
+
+@real
 def test_a_dialog_for_the_user_waits_for_them(user, eyes):
     tab = user.tab
     place = at(user, "Delete")
@@ -531,7 +593,8 @@ def test_the_window_watches_through_the_host(window, site):  # noqa: F811
     with pytest.raises(ValueError, match="no page is open"):
         window.ask("browser_watch", session_id=session_id, on=True, width=600, height=500)
     window.ask("browser_go", session_id=session_id, action="open", url=url)
-    window.until(lambda: (window.listing[0]["browser"] or {}).get("url") == url)
+    page = lambda n=0: window.listing[0]["browser"] and window.listing[0]["browser"]["tabs"][n]
+    window.until(lambda: (page() or {}).get("url") == url)
     window.ask("browser_watch", session_id=session_id, on=True, width=600, height=500)
 
     def frames():
@@ -541,12 +604,18 @@ def test_the_window_watches_through_the_host(window, site):  # noqa: F811
     window.send("browser_input", session_id=session_id, kind="seen")
     for nonsense in ({"kind": "down"}, {"kind": "fly"}, {}):
         window.send("browser_input", session_id=session_id, **nonsense)
-    window.ask("browser_go", session_id=session_id, action="open", url=url + "next")
+    window.ask("browser_go", session_id=session_id, action="open", url=url + "next", tab=1)
     count = len(frames())
-    window.until(lambda: window.listing[0]["browser"]["url"].endswith("/next"))
+    window.until(lambda: page()["url"].endswith("/next"))
     window.send("browser_input", session_id=session_id, kind="seen")
     window.until(lambda: len(frames()) > count or len(frames()) > 1)
-    window.ask("browser_watch", session_id=session_id, on=False)
+    window.ask("browser_watch", session_id=session_id, on=False, tab=1)
+    window.ask("browser_go", session_id=session_id, action="open", url=url)  # in a tab of its own
+    window.until(lambda: len(window.listing[0]["browser"]["tabs"]) == 2 and window.listing[0]["browser"]["front"] == 2)
+    window.ask("browser_show", session_id=session_id, tab=1)
+    assert base64.b64decode(window.ask("browser_picture", session_id=session_id))[:2] == b"\xff\xd8"
+    window.ask("browser_close", session_id=session_id, tab=1)
+    window.until(lambda: [t["id"] for t in window.listing[0]["browser"]["tabs"]] == [2])
     window.ask("browser_forget")
     window.until(lambda: window.listing[0]["browser"] is None)
 

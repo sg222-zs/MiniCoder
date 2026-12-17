@@ -7,6 +7,7 @@ import pytest
 from minicoder import Agent, permissions
 from minicoder.demo import ScriptedLLM
 from minicoder.llm import LLMResponse, ToolCall
+from minicoder.notes import told
 from minicoder.permissions import Permission
 from minicoder.review import MAX_ACTION, Reviewer, Verdict, history, parse
 from minicoder.tools.agent import AgentTool
@@ -194,7 +195,8 @@ def test_prompts_follow_the_mode(tmp_path):
     agent = Agent(llm=ScriptedLLM([]), tools=[], permission=p)
 
     def has(title):
-        return title in agent._full_messages()[0]["content"]
+        agent._tell_news()
+        return title in (told(agent.messages, "mode") or "")
 
     assert not has("# Auto mode")
     p.mode = "auto"

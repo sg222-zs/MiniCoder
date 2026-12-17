@@ -19,6 +19,25 @@ from .base import Tool
 _changed_files: set[str] = set()
 
 
+def _closest(content: str, wanted: str) -> str:
+    """The lines that look most like what was searched: usually a space or an older version."""
+    lines, size = content.split("\n"), min(wanted.count("\n") + 1, 40)
+    first = next((line.strip() for line in wanted.split("\n") if line.strip()), "")
+    if not first or len(lines) > 20_000:
+        return "Read the file again."
+    # compare all of it only where its first line looks alike
+    likely = difflib.get_close_matches(first, {line.strip() for line in lines if line.strip()}, n=5, cutoff=0.6)
+    best, score = 0, 0.0
+    for start in (i for i, line in enumerate(lines) if line.strip() in likely):
+        ratio = difflib.SequenceMatcher(None, wanted, "\n".join(lines[start:start + size]), autojunk=False).ratio()
+        if ratio > score:
+            best, score = start, ratio
+    if score < 0.5:
+        return "Nothing in it looks similar, so it may be another file. Read it, or search with grep."
+    found = "\n".join(lines[best:best + size])
+    return f"The most similar place is at line {best + 1}. Copy it exactly, spaces included:\n{found[:3000]}"
+
+
 class EditFileTool(Tool):
     name = "edit_file"
     description = (
@@ -71,11 +90,7 @@ class EditFileTool(Tool):
                 occurrences = content.count(old_string)
 
                 if occurrences == 0:
-                    preview = content[:500] + ("..." if len(content) > 500 else "")
-                    return (
-                        f"Error: old_string not found in {file_path}.\n"
-                        f"File starts with:\n{preview}"
-                    )
+                    return f"Error: old_string not found in {file_path}. {_closest(content, old_string)}"
                 if occurrences > 1:
                     return (
                         f"Error: old_string appears {occurrences} times in {file_path}. "

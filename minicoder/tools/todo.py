@@ -2,10 +2,9 @@
 
 For multi-step work the agent writes the whole checklist at once, then
 rewrites it as tasks move from pending to in_progress to done.  The list
-lives in process memory for the session, and Agent re-injects it into the
-system context on every round (see agent._full_messages), so the model
-always works from the current state instead of digging it out of old tool
-results.
+lives in process memory for the session. The result of each call shows it,
+and when the model has not touched it for a while, Agent shows it again
+(see agent._remind_of_tasks).
 
 Sub-agents receive shallow copies of the parent's tools minus `agent`, with
 their own empty checklist. Parent and worker lists therefore stay independent
@@ -25,7 +24,7 @@ class TodoWriteTool(Tool):
         "Manage the session task checklist. Pass the complete list every time; it fully "
         "replaces the old one. Use it to plan multi-step work: write the list up front, "
         "keep one task in_progress while you work on it, and mark it done the moment it "
-        "finishes. The current list is re-shown in the system context every round."
+        "finishes."
     )
     parameters: ClassVar[dict] = {
         "type": "object",
@@ -75,5 +74,5 @@ class TodoWriteTool(Tool):
         return "Task list updated:\n" + self.render()
 
     def render(self) -> str:
-        """The checklist as text; Agent injects this into the system context."""
+        """The checklist as text; also for the reminder."""
         return "\n".join(f"{i}. [{t['status']}] {t['content']}" for i, t in enumerate(self._tasks, 1))

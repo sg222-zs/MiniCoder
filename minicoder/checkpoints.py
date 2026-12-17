@@ -148,6 +148,30 @@ def undo() -> str:
     return msg
 
 
+def paths(since: int) -> list[str]:
+    """The files that were changed from this position on."""
+    _ensure_loaded()
+    return [c.path for c in _stack[since:]]
+
+
+def undo_since(since: int, done=lambda path: False) -> tuple[list[str], list[str]]:
+    """Take back the changes from this position on, the latest first. Returns the files that are
+    as before, and those that were changed afterwards and stay. done(path): somebody else has
+    taken care of this file, see snapshots.py."""
+    _ensure_loaded()
+    restored, left = {}, {}
+    while len(_stack) > since:
+        path = _stack[-1].path
+        if done(path) or path in left:
+            _stack.pop()
+        elif undo().startswith("Skipped"):
+            left[path] = _stack.pop()
+        else:
+            restored[path] = None
+    _save()
+    return [p for p in restored if p not in left], list(left)
+
+
 def pending() -> int:
     _ensure_loaded()
     return len(_stack)

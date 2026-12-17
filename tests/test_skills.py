@@ -232,7 +232,7 @@ def test_agent_loads_a_skill_without_asking(user_dir, project):
     )
     agent.plan_mode = True
     assert agent.chat("review my change") == "reviewed"
-    result = agent.messages[2]
+    result = agent.messages[3]
     assert result["tool_call_id"] == "k1"
     assert "2. Check SECURITY first." in result["content"]
 
@@ -267,9 +267,9 @@ def test_agent_puts_the_catalog_in_the_system_prompt(user_dir, project):
 # --- config and CLI --------------------------------------------------------------------
 
 def test_config_flag(monkeypatch):
-    assert Config.from_env().skills is False
-    monkeypatch.setenv("MINICODER_SKILLS", "1")
     assert Config.from_env().skills is True
+    monkeypatch.setenv("MINICODER_SKILLS", "0")
+    assert Config.from_env().skills is False
 
 
 def _run_main(monkeypatch, cwd, **env):
@@ -285,9 +285,9 @@ def _run_main(monkeypatch, cwd, **env):
     return captured["agent"]
 
 
-def test_cli_default_has_no_skills(monkeypatch, user_dir, project):
+def test_cli_without_skills(monkeypatch, user_dir, project):
     _skill(user_dir, "code-review", REVIEW)
-    agent = _run_main(monkeypatch, project)
+    agent = _run_main(monkeypatch, project, MINICODER_SKILLS="0")
     assert "load_skill" not in agent._tool_by_name
     assert "# Skills" not in agent._system
 
@@ -320,6 +320,7 @@ def test_repl_skills_command(monkeypatch, capsys, user_dir, project):
 def test_repl_skills_command_when_off_or_empty(monkeypatch, capsys, project):
     monkeypatch.chdir(project)
     agent = Agent(llm=ScriptedLLM([]), tools=[])
+    monkeypatch.setenv("MINICODER_SKILLS", "0")
     repl_with(monkeypatch, agent, ["/skills", "quit"])
     assert "Skills are off" in capsys.readouterr().out
     monkeypatch.setenv("MINICODER_SKILLS", "1")

@@ -104,12 +104,11 @@ class AgentTool(Tool):
         worker = Agent(
             llm=parent.llm,
             tools=tools,
-            max_context_tokens=parent.context.max_tokens,
+            max_context_tokens=parent.max_context_tokens,
             max_rounds=20,
             # the sub-agent answers to the same consent layer and hooks as the parent
             permission=parent.permission,
             hooks=parent.hooks,
-            safe_parallel=parent.safe_parallel,
             project_doc=parent.project_doc,
         )
         worker.check_interrupt = parent.check_interrupt
@@ -158,6 +157,7 @@ class AgentTool(Tool):
 
     def _run_one(self, item: dict, cwd: str | None, dependency_reports: dict | None = None) -> str:
         # Each worker gets the session cwd without leaking its own cd back.
+        from ..llm import purpose
         from .bash import get_tracked_cwd, set_tracked_cwd
 
         previous = get_tracked_cwd()
@@ -173,7 +173,8 @@ class AgentTool(Tool):
             check = worker.check_interrupt
             # checked per token too: a long reply must not outlive the interrupt
             on_token = (lambda _token: check()) if check is not None else None
-            result = worker.chat(prompt, on_token=on_token, on_reasoning=on_token)
+            with purpose("sub-agents"):
+                result = worker.chat(prompt, on_token=on_token, on_reasoning=on_token)
             if len(result) > 5000:
                 result = result[:4500] + "\n... (sub-agent output truncated)"
             return result

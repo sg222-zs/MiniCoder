@@ -1,4 +1,5 @@
 // Names of files, which open them in the panel.
+import { t } from "../i18n.ts";
 import { createContext, useContext, type ReactNode } from "react";
 import { app } from "../store.ts";
 
@@ -22,7 +23,7 @@ export function FileLink({ path, children }: { path: string; children: ReactNode
   const open = (e: React.UIEvent) => { e.preventDefault(); e.stopPropagation(); app.openFile(path); };
   // not a <button>: its text could not be selected
   return (
-    <span role="button" tabIndex={0} className="file-link" title={`打开 ${path}`} onClick={open} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") open(e); }}>
+    <span role="button" tabIndex={0} className="file-link" title={t`打开 ${path}`} onClick={open} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") open(e); }}>
       <Kind path={path} /><span>{children}</span>
     </span>
   );

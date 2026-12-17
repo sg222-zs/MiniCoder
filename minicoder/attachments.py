@@ -32,6 +32,8 @@ import re
 import zipfile
 from pathlib import Path
 
+from .notes import quote
+
 UPLOADS = Path.home() / ".minicoder" / "uploads"
 MAX_IMAGE = 5_000_000  # bytes. Every picture is sent again with every request, and uploads are slow
 MAX_IMAGES_SENT = 5_000_000  # all pictures of one request together
@@ -114,7 +116,8 @@ def open_image(path: Path, where: Path) -> dict | None:
 
 
 def resolve(items, where: Path | None) -> list[dict]:
-    """The attachments a client names by {"id", "name"}. Raises ValueError."""
+    """The attachments a client names by {"id", "name"}. Raises ValueError. `optional`: the
+    message can do without this picture if the model cannot see it."""
     if not isinstance(items, list) or len(items) > MAX_COUNT:
         raise ValueError(f"'attachments' must be a list of at most {MAX_COUNT} files")
     if items and where is None:
@@ -125,7 +128,7 @@ def resolve(items, where: Path | None) -> list[dict]:
         path = stored(id, where)
         if path is None:
             raise ValueError(f"no file was uploaded as {id!r}")
-        found.append(_attachment(path, name if isinstance(name, str) else path.name))
+        found.append({**_attachment(path, name if isinstance(name, str) else path.name), **({"optional": True} if item.get("optional") is True else {})})
     return found
 
 
@@ -239,17 +242,17 @@ def note(message: dict) -> str:
 
 
 def user_message(text: str, attachments=()) -> dict:
-    message = {"role": "user", "content": text}
+    message = {"role": "user", "content": quote(text)}  # it may have been pasted from anywhere
     if attachments:
         message["attachments"] = list(attachments)
-        message["content"] = "\n\n".join(filter(None, (note(message), text)))
+        message["content"] = "\n\n".join(filter(None, (note(message), message["content"])))
     return message
 
 
 def tool_message(call_id: str, result: str) -> dict:
-    message = {"role": "tool", "tool_call_id": call_id, "content": result}
+    message = {"role": "tool", "tool_call_id": call_id, "content": quote(result)}
     if isinstance(result, ToolResult):
-        message.update(content=str(result), attachments=list(result.attachments))
+        message["attachments"] = list(result.attachments)
     return message
 
 

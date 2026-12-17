@@ -27,13 +27,14 @@ from ..attachments import public, typed_text
 from ..background import is_notice
 from ..browser.chrome import BrowserError
 from ..context import ContextManager
+from ..effort import choice
 from ..events import tool_status
 from ..session import read_session
 from .changes import position
 
 LOG_DIR = Path.home() / ".minicoder" / "web"
 _COLORS = re.compile(r"\x1b\[[0-9;]*m")  # with FORCE_COLOR set, rich colors even a pipe
-DELTAS = ("text_delta", "reasoning_delta")
+DELTAS = ("text_delta", "reasoning_delta", "side_delta")
 # Not `python -m minicoder`: that looks for modules in the current directory
 # first, so an openai.py in the project would run here, outside the sandbox.
 # -c does the same by putting "" in front of the path, but lets us take it out
@@ -84,8 +85,9 @@ class Engine:
         self.stream = uuid.uuid4().hex  # names this log; a new one means "forget what you have"
         self.preview: str | None = next((e["text"] for e in log if e["type"] == "turn_started"), None)
         self.finished = 0  # seq of the last turn that ended while we ran: news for somebody who was not looking
-        self.tasks = 0  # commands in the background at the end of the last turn
-        self._up = self._in_turn = False
+        self.tasks = 0  # commands that run in the background
+        self.task_logs: dict[str, str] = {}  # id -> file with the output
+        self._up = self._in_turn = self._compacting = False
         self._sent = 0  # messages that the child has not begun with
         self._approvals: set[str] = set()
         self._turn_start = 0  # index in log
@@ -101,7 +103,7 @@ class Engine:
             return "stopped" if self._proc is not None else "starting"
         if self._approvals:
             return "waiting"  # for the user
-        return "running" if self._in_turn or self._sent else "idle" if self._up else "starting"
+        return "running" if self._in_turn or self._compacting or self._sent else "idle" if self._up else "starting"
 
     @property
     def empty(self) -> bool:
@@ -205,10 +207,10 @@ class Engine:
         """The child has been told of the new settings, so renew() need not start it again."""
         self._used_settings = self._settings()
 
-    async def renew(self) -> bool:
-        """Start again if the settings are not those the child was given. The
-        conversation goes on. False: not now, since it is busy."""
-        if self._proc is None or self._settings() == self._used_settings:
+    async def renew(self, force: bool = False) -> bool:
+        """Start again if the settings are not those the child was given, or if something else
+        is different (force). The conversation goes on. False: not now, since it is busy."""
+        if self._proc is None or (not force and self._settings() == self._used_settings):
             return True
         if self.tasks or self.status in ("running", "waiting"):
             return False
@@ -257,10 +259,20 @@ class Engine:
             self.finished = len(self.log)
             self.used = time.monotonic()
             save_history(self.session_id, self.log[self._turn_start:])
+        elif kind in ("compact_started", "compact_finished"):
+            self._compacting = kind == "compact_started"
+            if kind == "compact_finished" and event["status"] == "done" and not self._in_turn:
+                save_history(self.session_id, [self.log[-1]])
+        elif kind in ("rewound", "turn_undone"):  # between two turns, but the next reader has to know
+            save_history(self.session_id, [self.log[-1]])
         elif kind == "session_saved":
             self.tasks = event.get("tasks", 0)
+        elif kind == "tasks_changed":
+            self.tasks = sum(t["status"] == "running" for t in event["tasks"])
+            self.task_logs = {t["id"]: t["log"] for t in event["tasks"]}
         elif kind == "engine_stopped":
             self._sent = 0
+            self._compacting = False
         self._on_change()
 
 
@@ -333,11 +345,25 @@ def set_service(session_id: str, provider: str) -> None:
         (LOG_DIR / f"{session_id}.service").write_text(provider, encoding="utf-8")
 
 
+def effort_of(session_id: str) -> str | None:
+    """How long the model thinks in this conversation, if the user has chosen that for it."""
+    try:
+        return choice((LOG_DIR / f"{session_id}.effort").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def set_effort(session_id: str, effort: str) -> None:
+    with contextlib.suppress(OSError):
+        LOG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        (LOG_DIR / f"{session_id}.effort").write_text(effort, encoding="utf-8")
+
+
 def save_history(session_id: str, turn: list[dict]) -> None:
     try:
         LOG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
         with (LOG_DIR / f"{session_id}.jsonl").open("a", encoding="utf-8", errors="replace") as f:
-            for event in coalesce(turn):
+            for event in coalesce([e for e in turn if not e["type"].startswith("side_")]):  # those are not part of the conversation
                 f.write(json.dumps(event, ensure_ascii=False) + "\n")
     except OSError:
         pass  # the session file still has the conversation; only details are lost

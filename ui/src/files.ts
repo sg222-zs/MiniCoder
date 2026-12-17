@@ -1,5 +1,7 @@
 // Files that the user adds to a message. They stay on this page until it is sent.
 
+import type { Attachment } from "./protocol.ts";
+
 export const MAX_FILES = 10, MAX_BYTES = 50_000_000;
 const MAX_EDGE = 2000;
 
@@ -8,7 +10,7 @@ export interface Added {
   /** a small picture of it, as a data: URL */
   preview?: string;
   /** its content, or the number under which the desktop shell knows it */
-  from: { blob: Blob } | { dropped: number };
+  from: { blob: Blob } | { dropped: number } | { sent: Attachment };
 }
 
 export const isPicture = (name: string, type: string) =>

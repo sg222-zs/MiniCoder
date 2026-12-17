@@ -17,18 +17,22 @@ import os
 import uuid
 from pathlib import Path
 
-from .. import project_doc
+from .. import permissions, project_doc
+from ..effort import LEVELS, choice
 from . import projects, providers
 
 FILE = Path.home() / ".minicoder" / "settings.json"
+RULES = permissions.DEFAULT_STORE
 # not `full`: that asks for nothing, so it is chosen for one conversation at a time
 MODES = ("review", "auto")
 SWITCHES = {
     "web": "MINICODER_WEB", "memory": "MINICODER_MEMORY", "skills": "MINICODER_SKILLS",
     "background": "MINICODER_BACKGROUND", "code_search": "MINICODER_CODE_SEARCH",
-    "browser": "MINICODER_BROWSER",
+    "browser": "MINICODER_BROWSER", "browser_check": "MINICODER_BROWSER_CHECK",
 }
-DEFAULTS = {"mode": "review", **dict.fromkeys(SWITCHES, False)}
+VARIABLES = {"mode": "MINICODER_MODE", "max_context": "MINICODER_MAX_CONTEXT", **SWITCHES}
+DEFAULTS = {"mode": "review", "max_context": 512_000, **dict.fromkeys(SWITCHES, False), "skills": True, "browser_check": True, "efforts": {}}
+CONTEXT = (16_000, 2_000_000)  # tokens. With less there is no room for the tools and a few files
 
 
 def read() -> dict:
@@ -52,12 +56,20 @@ def save(changes: dict) -> None:
     if not isinstance(changes, dict) or not changes.keys() <= DEFAULTS.keys():
         raise ValueError("unknown setting")
     values = {**read(), **{name: _checked(name, value) for name, value in changes.items()}}
+    # only what is different, so that a default that changes later reaches everybody who has not chosen
+    values = {name: value for name, value in values.items() if value != DEFAULTS[name]}
     _replace(FILE, json.dumps(values, ensure_ascii=False, indent=2) + "\n")
 
 
 def _checked(name: str, value):
-    if not isinstance(value, type(DEFAULTS[name])):
-        raise ValueError(f"{name}: not a valid value")  # noqa: TRY004 -- one kind of error for callers
+    if type(value) is not type(DEFAULTS[name]):  # True is an int, too
+        raise ValueError(f"{name}: not a valid value")
+    if name == "efforts":
+        value = {m: choice(e) if isinstance(e, str) else e for m, e in value.items()}
+        if not all(isinstance(m, str) and e in LEVELS for m, e in value.items()):
+            raise ValueError("efforts: not a valid value")
+    if name == "max_context" and not CONTEXT[0] <= value <= CONTEXT[1]:
+        raise ValueError(f"max_context must be between {CONTEXT[0]} and {CONTEXT[1]}")
     if not isinstance(value, str):
         return value
     value = value.strip()
@@ -70,7 +82,9 @@ def environment(service: dict | None = None) -> dict[str, str]:
     """The variables for an engine. They replace those that are there already.
     service: one of providers.py, with its key."""
     values = read()
-    found = {"MINICODER_MODE": values["mode"], **{variable: "1" for name, variable in SWITCHES.items() if values[name]}}
+    found = {"MINICODER_MODE": values["mode"], **{variable: "1" if values[name] else "0" for name, variable in SWITCHES.items() if values[name] != DEFAULTS[name] or values[name]}}
+    if values["max_context"] != DEFAULTS["max_context"]:
+        found["MINICODER_MAX_CONTEXT"] = str(values["max_context"])
     found = {name: value for name, value in found.items() if name not in os.environ}
     if service is None:  # none is left, so that of the environment must not be used either
         return found | dict.fromkeys(providers.KEY_NAMES, "")
@@ -79,6 +93,7 @@ def environment(service: dict | None = None) -> dict[str, str]:
     found |= {
         "MINICODER_API_KEY": service["key"] or "", "MINICODER_BASE_URL": service["endpoint"], "MINICODER_MODEL": service["model"],
         "MINICODER_PROTOCOL": service["protocol"], "MINICODER_AUTH": service["auth"], "MINICODER_PROVIDER": "openai",
+        "MINICODER_MODEL_CONTEXT": str(service.get("context") or ""),
     }
     if not service["key"]:  # or the engine would take one that belongs to another service
         found |= dict.fromkeys(providers.KEY_NAMES, "")
@@ -88,12 +103,42 @@ def environment(service: dict | None = None) -> dict[str, str]:
 def describe() -> dict:
     """For the settings page: what holds, and which of it is not up to the page."""
     values, fixed = read(), {}
-    for name, variable in {"mode": "MINICODER_MODE", **SWITCHES}.items():
+    for name, variable in VARIABLES.items():
         if variable in os.environ:
             fixed[name] = variable
             raw = os.environ[variable].strip()
-            values[name] = raw.lower() in ("1", "true", "yes", "on") if name in SWITCHES else raw or DEFAULTS[name]
+            if name in SWITCHES:  # those that are on by default need a 0 to be off, see config.py
+                values[name] = raw != "0" if DEFAULTS[name] else raw.lower() in ("1", "true", "yes", "on")
+            elif name == "max_context":
+                values[name] = int(raw) if raw.isdecimal() else DEFAULTS[name]
+            else:
+                values[name] = raw or DEFAULTS[name]
     return {"values": values, "fixed": fixed}
+
+
+# -- permission rules ----------------------------------------------------------------------
+
+
+def rules() -> dict:
+    """What the user has allowed or forbidden for good. They hold for every project."""
+    file = RULES
+    try:
+        parsed = permissions._parse_rules(permissions._read_store(file))
+    except (OSError, ValueError) as e:
+        return {"path": str(file), "problem": str(e), "rules": {kind: [] for kind in permissions.KINDS}}
+    return {"path": str(file), "problem": None, "rules": {kind: [str(r) for r in found] for kind, found in parsed.items()}}
+
+
+def remove_rule(kind: str, rule: str) -> None:
+    file = RULES
+    store = permissions._read_store(file)
+    permissions._parse_rules(store)  # one that we do not understand is not for us to write
+    if kind not in permissions.KINDS:
+        raise ValueError(f"unknown kind of rule {kind!r}")
+    for key in (kind, *(["always"] if kind == "allow" else [])):  # `always`: from older versions
+        if key in store:
+            store[key] = [r for r in store[key] if not isinstance(r, str) or str(permissions.Rule.parse(r)) != rule]
+    _replace(file, json.dumps(store, indent=2, ensure_ascii=False) + "\n")
 
 
 # -- AGENTS.md ---------------------------------------------------------------------------

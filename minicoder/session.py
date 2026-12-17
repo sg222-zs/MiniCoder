@@ -17,6 +17,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, mkdtemp
 
 from .attachments import typed_text
+from .background import is_notice
 from .context import ContextManager
 
 SESSIONS_DIR = Path.home() / ".minicoder" / "sessions"
@@ -57,6 +58,23 @@ def _session_path(session_id: str) -> Path:
     return path
 
 
+def _first_words(session: dict) -> str:
+    """How the user began the conversation, also after a summary has taken the place of that."""
+    if isinstance(session.get("first"), str):
+        return session["first"]
+    messages = session.get("messages")
+    for message in messages if isinstance(messages, list) else ():
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if message.get("role") == "user" and isinstance(content, str) and content:
+            if ContextManager.has_summary_prefix(messages):  # compacted before this was kept
+                found = re.search(r"^## What the user wrote, word for word\n- (.+)", content, re.MULTILINE)
+                return found[1][:80] if found else ""
+            return (typed_text(message) or ", ".join(a["name"] for a in message.get("attachments") or ()))[:80]
+    return ""
+
+
 def save_session(messages: list[dict], model: str, session_id: str | None = None, *, cwd: str | None = None) -> str:
     """Save conversation to disk. Returns the session ID."""
     return _write_session(messages, model, _normalize_session_id(session_id), create_only=False, cwd=cwd)
@@ -69,7 +87,8 @@ def _write_session(
 ) -> str:
     SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
     path = SESSIONS_DIR.resolve() / f"{session_id}.json" if create_only else _session_path(session_id)
-    if (preserve_pinned or preserve_title) and not create_only:
+    existing = None
+    if not create_only:
         try:
             existing = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -94,6 +113,8 @@ def _write_session(
         data["pinned_at"] = pinned_at
     if title:
         data["title"] = title
+    if ContextManager.has_summary_prefix(messages) and (first := _first_words(existing) if isinstance(existing, dict) else ""):
+        data["first"] = first  # the list shows it, and the summary has only the latest of them
 
     payload = json.dumps(data, ensure_ascii=False, indent=2)
     staged = None
@@ -129,10 +150,11 @@ class SavedSession:
     cwd: str | None = None
     pinned_at: str | None = None
     title: str | None = None
+    first: str | None = None  # see _first_words()
 
     def retained_turn_starts(self) -> list[int]:
         start = 2 if ContextManager.has_summary_prefix(self.messages) else 0
-        return [i for i in range(start, len(self.messages)) if self.messages[i]["role"] == "user"]
+        return [i for i in range(start, len(self.messages)) if self.messages[i]["role"] == "user" and not is_notice(self.messages[i])]
 
     def retained_dialogue(self) -> Iterator[tuple[str, str]]:
         start = 2 if ContextManager.has_summary_prefix(self.messages) else 0
@@ -140,7 +162,7 @@ class SavedSession:
             message = self.messages[i]
             role = message["role"]
             content = message.get("content")
-            if role in ("user", "assistant") and isinstance(content, str) and content.strip():
+            if role in ("user", "assistant") and isinstance(content, str) and content.strip() and not is_notice(message):
                 yield role, content
 
     def to_markdown(self) -> str:
@@ -324,6 +346,7 @@ def read_session(session_id: str) -> SavedSession:
         cwd if isinstance(cwd, str) else None,
         pinned_at if isinstance(pinned_at, str) and pinned_at else None,
         title,
+        data["first"] if isinstance(data.get("first"), str) else None,
     )
 
 
@@ -382,13 +405,7 @@ def list_sessions(
                 continue
             preview = next((content[:80] for role, content in saved.retained_dialogue() if role == "user"), "")
         else:
-            preview = ""
-            for message in saved.messages:
-                content = message.get("content")
-                if message["role"] == "user" and isinstance(content, str) and content:
-                    names = ", ".join(a["name"] for a in message.get("attachments") or ())
-                    preview = (typed_text(message) or names)[:80]
-                    break
+            preview = _first_words({"messages": saved.messages, "first": saved.first})
             if query and not any(query in field.casefold() for field in (f.stem, saved.model, preview, saved.title or "")):
                 continue
         record = {"id": f.stem}

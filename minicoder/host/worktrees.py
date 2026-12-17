@@ -15,23 +15,19 @@ from is kept in ~/.minicoder/worktrees/<session>.json.
 - Work is not thrown away unasked: a copy with changes that are in no commit stays,
   and so does a branch that has commits. Only a copy in which nothing was
   ever said goes by itself.
-
-Git may run programs: hooks, and a file system monitor. Both can be files that
-the agent has edited in its sandbox, so they are switched off here.
 """
 
 import contextlib
 import json
 import os
-import shutil
-import subprocess
-import tempfile
 import uuid
 from pathlib import Path
 
+from ..snapshots import git as _git
+from ..snapshots import take
+
 COPIES = Path.home() / ".local" / "share" / "minicoder" / "worktrees"
 RECORDS = Path.home() / ".minicoder" / "worktrees"
-TIMEOUT = 300  # seconds; a checkout of a large repository takes its time
 MAX_CHANGES = 300  # files
 
 
@@ -145,15 +141,9 @@ def branch(where: str) -> str | None:
 
 
 def snapshot(record: dict) -> str | None:
-    """The files as they are now, as a git tree, for changes(since=...). It is
-    made in an index of its own, so what the user has staged stays as it is."""
-    path = record["path"]
-    with contextlib.suppress(OSError, ValueError), tempfile.TemporaryDirectory(prefix="minicoder-index-") as folder:
-        index = os.path.join(folder, "index")
-        with contextlib.suppress(FileNotFoundError):  # git then reads only the files that have changed
-            shutil.copyfile(os.path.join(path, _line(path, "rev-parse", "--git-path", "index")), index)
-        _git(path, "add", "--all", "--ignore-errors", index=index)
-        return os.fsdecode(_git(path, "write-tree", index=index)).strip()
+    """The files as they are now, as a git tree, for changes(since=...)."""
+    with contextlib.suppress(OSError, ValueError):
+        return take(record["path"])
     return None
 
 
@@ -177,26 +167,6 @@ def changes(record: dict, since: str | None = None) -> list[tuple[str, bytes | N
 
 
 # -- git -----------------------------------------------------------------------------
-
-
-def _git(where: str, *args, index: str | None = None) -> bytes:
-    # variables like GIT_DIR, set where a hook has started us, would point git elsewhere
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env |= {"GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
-    if index is not None:
-        env["GIT_INDEX_FILE"] = index
-    try:
-        done = subprocess.run(
-            ["git", "-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}", "-C", where, *args],
-            stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=TIMEOUT, check=False,
-        )
-    except FileNotFoundError as e:
-        raise ValueError("git is not installed") from e
-    except (OSError, subprocess.TimeoutExpired) as e:
-        raise ValueError(f"git failed: {e}") from e
-    if done.returncode != 0:
-        raise ValueError(done.stderr.decode("utf-8", "replace").strip() or f"git {args[0]} failed")
-    return done.stdout
 
 
 def _line(where: str, *args) -> str:

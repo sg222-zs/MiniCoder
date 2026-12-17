@@ -14,7 +14,7 @@ mod host;
 mod keychain;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use serde::Serialize;
@@ -35,6 +35,14 @@ struct Shell {
     dropped: Mutex<Vec<PathBuf>>,
     /// conversations that would be interrupted
     busy: AtomicUsize,
+    /// The page says so. For the few words that are not on the page
+    english: AtomicBool,
+}
+
+impl Shell {
+    fn say(&self, chinese: &str, english: &str) -> String {
+        if self.english.load(Ordering::Relaxed) { english } else { chinese }.into()
+    }
 }
 
 // -- commands of the page. `async`: on a thread, because they wait for something -----------
@@ -52,7 +60,9 @@ fn send(shell: State<Shell>, line: &str) -> Result<(), String> {
 
 #[tauri::command(async)]
 fn pick_folder(shell: State<Shell>, app: AppHandle, window: tauri::WebviewWindow) -> Result<Value, String> {
-    let Some(folder) = app.dialog().file().set_parent(&window).set_title("打开文件夹").blocking_pick_folder() else {
+    let Some(folder) =
+        app.dialog().file().set_parent(&window).set_title(shell.say("打开文件夹", "Open a folder")).blocking_pick_folder()
+    else {
         return Ok(Value::Null);
     };
     let path = folder.into_path().map_err(|e| e.to_string())?;
@@ -70,7 +80,11 @@ fn save_provider(shell: State<Shell>, provider: Value, key: Option<String>, acti
     if let Some(key) = key.or(copied) {
         let id = settings["saved"].as_str().unwrap_or_default();
         if let Err(why) = keychain::store(id, Some(&key)) {
-            settings["key_problem"] = format!("配置已保存，但 API Key 没能存进系统的钥匙串，所以 key 只在这次有效：{why}").into();
+            let said = shell.say(
+                "配置已保存，但 API Key 没能存进系统的钥匙串，所以 key 只在这次有效：",
+                "Saved, but the API key could not go into the keychain of the system, so it holds only until you quit: ",
+            );
+            settings["key_problem"] = format!("{said}{why}").into();
         }
     }
     Ok(settings)
@@ -108,7 +122,7 @@ fn notify(app: AppHandle, title: String, body: String, session_id: String) {
     let mut note = notify_rust::Notification::new();
     note.summary(&title).body(&body.replace('&', "&amp;").replace('<', "&lt;")); // may contain markup on Linux
     #[cfg(target_os = "linux")]
-    note.appname("MiniCoder").icon("minicoder-desktop").action("default", "打开");
+    note.appname("MiniCoder").icon("minicoder-desktop").action("default", &app.state::<Shell>().say("打开", "Open"));
     #[cfg(target_os = "macos")]
     let _ = notify_rust::set_application(&app.config().identifier);
     #[cfg(windows)]
@@ -166,6 +180,11 @@ fn window_action(window: tauri::WebviewWindow, action: &str) -> Result<(), Strin
 #[tauri::command]
 fn set_busy(shell: State<Shell>, count: usize) {
     shell.busy.store(count, Ordering::Relaxed);
+}
+
+#[tauri::command]
+fn set_language(shell: State<Shell>, language: &str) {
+    shell.english.store(language == "en", Ordering::Relaxed);
 }
 
 // -- the window --------------------------------------------------------------------------
@@ -231,9 +250,14 @@ fn window_event(app: &AppHandle, event: &WindowEvent) {
             api.prevent_close();
             let app = app.clone();
             app.dialog()
-                .message(format!("还有 {busy} 个对话在运行。退出会中断它们，已经说过的话都会保留。"))
-                .title("退出 MiniCoder")
-                .buttons(MessageDialogButtons::OkCancelCustom("退出".into(), "取消".into()))
+                .message(shell.say(
+                    &format!("还有 {busy} 个对话在运行。退出会中断它们，已经说过的话都会保留。"),
+                    &format!(
+                        "Conversations that are still running: {busy}. Quitting interrupts them. What has been said is kept."
+                    ),
+                ))
+                .title(shell.say("退出 MiniCoder", "Quit MiniCoder"))
+                .buttons(MessageDialogButtons::OkCancelCustom(shell.say("退出", "Quit"), shell.say("取消", "Cancel")))
                 .show(move |yes| {
                     if yes {
                         app.exit(0)
@@ -249,7 +273,11 @@ fn window_event(app: &AppHandle, event: &WindowEvent) {
 /// little off what is set, so the window would climb with every start.
 fn remembered() -> StateFlags {
     let flags = StateFlags::all() - StateFlags::DECORATIONS;
-    if cfg!(target_os = "linux") { flags - StateFlags::POSITION } else { flags }
+    if cfg!(target_os = "linux") {
+        flags - StateFlags::POSITION
+    } else {
+        flags
+    }
 }
 
 fn main() {
@@ -271,13 +299,14 @@ fn main() {
                 }
             });
         }))
-        .plugin(
-            tauri_plugin_window_state::Builder::default()
-                .with_state_flags(remembered())
-                .build(),
-        )
+        .plugin(tauri_plugin_window_state::Builder::default().with_state_flags(remembered()).build())
         .plugin(tauri_plugin_dialog::init())
-        .manage(Shell { host: Host::default(), dropped: Mutex::default(), busy: AtomicUsize::new(0) })
+        .manage(Shell {
+            host: Host::default(),
+            dropped: Mutex::default(),
+            busy: AtomicUsize::new(0),
+            english: AtomicBool::new(false),
+        })
         .invoke_handler(tauri::generate_handler![
             connect,
             send,
@@ -290,7 +319,8 @@ fn main() {
             open_link,
             reveal,
             window_action,
-            set_busy
+            set_busy,
+            set_language
         ])
         .setup(move |app| {
             if let Some(image) = image {

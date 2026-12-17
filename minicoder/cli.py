@@ -18,12 +18,13 @@ from rich.markdown import Markdown
 from rich.markup import escape
 from rich.panel import Panel
 
-from . import __version__, attachments, checkpoints
+from . import __version__, attachments, checkpoints, outputs
 from .agent import Agent
 from .background import BackgroundManager
 from .browser.manager import Browser
 from .config import Config
 from .context import ContextManager, context_usage
+from .effort import LEVELS
 from .events import RunStats
 from .goal import CLEAR_WORDS, GoalController
 from .hooks import load_hooks
@@ -53,7 +54,8 @@ from .session import (
     set_session_title,
     tool_activity,
 )
-from .skills import SkillLoader
+from .skills import BUILTIN_DIR, SkillLoader
+from .snapshots import Turns, forget_old
 from .tools import ALL_TOOLS, BashTool
 from .tools.background_bash import BackgroundBashTool
 from .tools.browser import Link, browser_tools
@@ -215,9 +217,9 @@ def _show_context(usage: dict, context: ContextManager | None = None):
     if usage["unestimated_content_messages"]:
         console.print(f"Structured message bodies not estimated: {usage['unestimated_content_messages']}")
     if context is not None:
-        trim_at, summarize_at, collapse_at = context.compaction_thresholds
-        console.print("Compaction thresholds:")
-        console.print(f"  Tool trim > {trim_at:,}\n  Summary > {summarize_at:,}\n  Hard collapse > {collapse_at:,}")
+        clean_at, clean_to = context.compaction_thresholds
+        console.print(f"System prompt and tools: {context.overhead:,}")
+        console.print(f"Room is made at {clean_at:,}, down to {clean_to:,}")
     console.print("Message buffer estimate, not provider usage.", style="dim")
 
 
@@ -410,9 +412,11 @@ def main():
         on_fallback=lambda model: err_console.print(f"[dim]Using fallback model: {model}[/dim]"),
         **_protocol(config, llm_cls),
     )
+    llm.effort = config.effort
+    llm.window, llm.model_window, llm.larger_output = config.max_context_tokens, config.model_context, config.larger_output
     # consent layer: ask in the REPL, refuse in one-shot mode, full mode (--yes)
     # skips it (but not the deny rules, which hold in every mode)
-    own_dirs: list = []  # functions that name a directory outside cwd the model is sent to, or None
+    own_dirs: list = [outputs.folder]  # functions that name a directory outside cwd the model is sent to, or None
     permission = Permission(
         mode="full" if args.yes else config.mode, persist_path=DEFAULT_STORE, workspace=os.getcwd(),
         readable=lambda: [d for d in (get() for get in own_dirs) if d is not None],
@@ -453,7 +457,7 @@ def main():
         # a fresh BashTool, never a mutated ALL_TOOLS singleton
         tools = [BashTool(runner, outside, permission.confined) if t.name == "bash" else t for t in tools]
     documents = config.docs or config.uploads
-    searches = {"grep": GrepTool(permission.visible, documents), "glob": GlobTool(permission.visible)}
+    searches = {"grep": GrepTool(permission.searchable, documents), "glob": GlobTool(permission.visible)}
     tools = [searches.get(t.name, t) for t in tools]
     if uploads is not None:
         tools = [ReadFileTool(uploads) if t.name == "read_file" else t for t in tools]
@@ -482,11 +486,11 @@ def main():
         tools.append(ReadDocumentTool())
     repo_map = index.repo_map() if config.repo_map else None
     if config.skills:
-        # no skills found -> no tool and no catalog: nothing to choose from
-        loader = SkillLoader(os.getcwd())
+        loader = permission.skills = SkillLoader(os.getcwd())
         if loader.skills:
-            tools.append(LoadSkillTool(loader))
-            own_dirs += [lambda: loader.user_dir, lambda: loader.project_dir]
+            if loader.catalog():  # without one there is nothing to choose from for the model, only for the user
+                tools.append(LoadSkillTool(loader))
+            own_dirs += [lambda: BUILTIN_DIR, lambda: loader.user_dir, lambda: loader.project_dir]
     docs = find_project_docs(os.getcwd()) if config.project_doc else []
     if docs:
         err_console.print(f"Project instructions: {', '.join(map(str, docs))}", style="dim", markup=False, soft_wrap=True)
@@ -507,14 +511,18 @@ def main():
         # one-shot runs only recall: scripts and batch jobs should not
         # accumulate memories that make every later run behave differently
         memory=Memory(os.getcwd(), extract=not args.prompt, on_event=_show_memory_event) if config.memory else None,
-        safe_parallel=config.safe_parallel,
         on_event=server.events if server is not None else stats,
         project_doc=load_project_doc(docs),
+        window=server is not None,
     )
     other = None
     if config.review_model:
         other = llm_cls(model=config.review_model, api_key=config.api_key, base_url=config.base_url, temperature=0,
                         max_tokens=config.max_tokens, **_protocol(config, llm_cls))
+    agent.skills = permission.skills
+    if not args.prompt:  # nobody is left afterwards who could undo something
+        forget_old()
+        agent.turns = Turns(session_id, os.getcwd())
     if config.browser and config.browser_check:
         agent.page_check = permission.browser.check
     permission.reviewer = Reviewer(lambda: other or agent.llm, agent.project_doc)
@@ -559,7 +567,7 @@ def _serve(server: Server, agent: Agent, runners, config: Config, session_id: st
 
 def _autosave(agent: Agent, session_id: str | None) -> str | None:
     """Save after a turn, however it ended. Returns the session ID, or None if nothing was saved."""
-    if not agent.messages:
+    if not agent.messages and not (session_id and _session_path(session_id).exists()):  # all was taken back: that is worth saving
         return None
     try:
         return save_session(agent.messages, agent.llm.model, session_id, cwd=os.getcwd())
@@ -735,13 +743,12 @@ def _memory_command(agent: Agent, arg: str) -> None:
 
 def _skills_command(agent: Agent, config: Config) -> None:
     """/skills: the catalog the model sees, with where each skill lives."""
-    tool = next((t for t in agent.tools if isinstance(t, LoadSkillTool)), None)
-    if tool is None and not config.skills:
+    if agent.skills is None and not config.skills:
         console.print("Skills are off. Start with MINICODER_SKILLS=1 to enable them.", style="yellow", markup=False)
         return
     # the catalog was fixed when the session started; a fresh scan here would
-    # list skills the model cannot see, so only rescan when there is no tool
-    loader = tool._loader() if tool is not None else SkillLoader(os.getcwd())
+    # list skills the model cannot see
+    loader = agent.skills or SkillLoader(os.getcwd())
     if not loader.skills:
         console.print(f"No skills found. Add <name>/SKILL.md under {loader.user_dir} "
                       f"or {loader.project_dir}, then restart.", style="yellow", markup=False, soft_wrap=True)
@@ -778,6 +785,30 @@ def _report_goal(goal) -> None:
         "error": "Goal could not be checked",
     }[goal.status]
     err_console.print(f"{label}: {goal.last_reason}" if goal.last_reason else label, style=style, markup=False)
+
+
+def _undo_turn(agent: Agent) -> None:
+    """/undo turn"""
+    plan = agent.turns.describe() if agent.turns is not None else None
+    if not plan or not (plan["files"] or plan["kept"]):
+        console.print("No turn to undo.", style="dim")
+        return
+    for path in plan["files"]:
+        console.print(f"  {path}", markup=False, soft_wrap=True)
+    for path in plan["kept"]:
+        console.print(f"  {path} (changed since, stays as it is)", style="dim", markup=False, soft_wrap=True)
+    if not plan["commands"]:
+        console.print("What commands have changed is not included: this works only in a git repository.", style="yellow")
+    if plan["files"] and pt_prompt("  Put these files back to before the last turn? [y/N]: ").strip().lower() in ("y", "yes"):
+        console.print(f"[green]{len(agent.undo_turn()['files'])} files are as before.[/green]")
+
+
+def _report_end(agent: Agent) -> None:
+    """Say so if the turn did not end because the work was done."""
+    if agent.ended != "done":
+        reason = {"max_rounds": f"{agent.max_rounds} model calls in one turn", "cut_off": "several replies in a row reached the output limit",
+                  "circling": "the same few calls again and again"}[agent.ended]
+        err_console.print(f"Stopped: {reason}. Send \"continue\" to go on.", style="yellow", markup=False)
 
 
 def _printable(text: str) -> str:
@@ -839,6 +870,7 @@ def _run_once(agent: Agent, prompt: str):
         console.print(f"\n[red]Error: {e}[/red]")
         sys.exit(1)
     print()
+    _report_end(agent)
     goal = getattr(agent, "goal", None)
     if goal is not None:
         _report_goal(goal)
@@ -861,13 +893,28 @@ def _mode_text(perm: Permission | None) -> str:
     return f"{perm.mode}: {edits}, commands ask first" + (f" ({problem})" if problem else "")
 
 
+def _effort_command(llm, arg: str) -> None:
+    """/effort, /effort <level>."""
+    state = getattr(llm, "effort_state", None)
+    if state is None or (arg and arg not in LEVELS):
+        console.print(f"Usage: /effort {'|'.join(LEVELS)}", style="yellow", markup=False)
+        return
+    if arg:
+        llm.effort = arg
+    now = state()
+    has = "not known" if now["levels"] is None else ", ".join(now["levels"]) or "none to choose from"
+    instead = f" ({llm.model} gets {now['used'] or 'no level'})" if now["used"] != now["chosen"] else ""
+    console.print(f"Effort: {now['chosen']}{instead}. Levels of {llm.model}: {has}", style="green", markup=False)
+
+
 def _mode_command(perm: Permission | None, arg: str) -> None:
     """/mode, /mode <name>."""
     if arg and (perm is None or arg not in MODES):
         console.print(f"Usage: /mode {'|'.join(MODES)}", style="yellow", markup=False)
         return
     if arg == "full" and perm.mode != "full":
-        console.print("Full mode asks for nothing and runs commands without the sandbox. Only deny rules still hold.",
+        console.print("Full mode asks for nothing and runs commands without the sandbox. Only deny rules still hold.\n"
+                      "What a command deletes outside the working directory cannot be brought back.",
                       style="yellow", markup=False)
         try:
             if pt_prompt("  Switch to full mode? [y/N]: ").strip().lower() not in ("y", "yes"):
@@ -886,7 +933,6 @@ def _repl(agent: Agent, config: Config, *, session_id: str | None = None):
     cwd = Path.cwd()
     perm = agent.permission
     mcp_count = sum(1 for t in agent.tools if t.name.startswith("mcp__"))
-    skill_tool = next((t for t in agent.tools if isinstance(t, LoadSkillTool) and t.loader), None)
     console.print(Panel(
         f"[bold]MiniCoder[/bold] v{__version__}\n"
         f"Model: [cyan]{config.model}[/cyan]"
@@ -895,7 +941,7 @@ def _repl(agent: Agent, config: Config, *, session_id: str | None = None):
         + (f"\nHooks: [cyan]{len(agent.hooks.pre)} pre, {len(agent.hooks.post)} post[/cyan]"
            " from ~/.minicoder/hooks.json" if agent.hooks else "")
         + (f"\nMCP: [cyan]{mcp_count} tools[/cyan] from ~/.minicoder/mcp.json" if mcp_count else "")
-        + (f"\nSkills: [cyan]{len(skill_tool.loader.skills)}[/cyan] (/skills lists them)" if skill_tool else "")
+        + (f"\nSkills: [cyan]{len(agent.skills.skills)}[/cyan] (/skills lists them)" if agent.skills and agent.skills.skills else "")
         + "\nType [bold]/help[/bold] for commands, [bold]Ctrl+C[/bold] to cancel, [bold]quit[/bold] to exit.",
         border_style="blue",
     ))
@@ -1000,9 +1046,18 @@ def _repl(agent: Agent, config: Config, *, session_id: str | None = None):
             if cost is not None:
                 line += f"  (~${cost:.4f})"
             console.print(line)
+            usage = agent._usage()
+            if usage["cache_hit_ratio"] is not None:
+                console.print(f"  From the service's cache: {usage['cache_hit_ratio']:.0%} of the conversation's input")
+            if len(usage["by_purpose"]) > 1:
+                for name, n in usage["by_purpose"].items():
+                    console.print(f"  {name}: {n['calls']} calls, {n['prompt']} + {n['completion']}", markup=False)
             continue
         if user_input == "/context":
             _show_context(context_usage(agent.messages), agent.context)
+            continue
+        if user_input == "/effort" or user_input.startswith("/effort "):
+            _effort_command(agent.llm, user_input[len("/effort"):].strip().lower())
             continue
         if user_input == "/model" or user_input.startswith("/model "):
             new_model = user_input[7:].strip() if user_input.startswith("/model ") else ""
@@ -1014,10 +1069,16 @@ def _repl(agent: Agent, config: Config, *, session_id: str | None = None):
                 console.print(f"Current model: [cyan]{config.model}[/cyan]")
             continue
         if user_input == "/compact":
-            from .context import estimate_tokens
-            before = estimate_tokens(agent.messages)
-            compressed = agent.context.maybe_compress(agent.messages, agent.llm)
-            after = estimate_tokens(agent.messages)
+            before = agent.context.used(agent.messages)
+            try:
+                compressed = agent.compress(force=True)
+            except KeyboardInterrupt:
+                console.print("[yellow]Interrupted. The conversation is as it was.[/yellow]")
+                continue
+            except Exception as e:  # noqa: BLE001 -- no connection, say
+                console.print(f"[red]Not compressed, the conversation is as it was: {escape(str(e))}[/red]")
+                continue
+            after = agent.context.used(agent.messages)
             if compressed:
                 console.print(f"[green]Compressed: {before} → {after} tokens ({len(agent.messages)} messages)[/green]")
             else:
@@ -1049,6 +1110,12 @@ def _repl(agent: Agent, config: Config, *, session_id: str | None = None):
                 for f in sorted(_changed_files):
                     console.print(f"  [cyan]{f}[/cyan]")
             continue
+        if user_input == "/undo turn":
+            try:
+                _undo_turn(agent)
+            except (OSError, ValueError, EOFError, KeyboardInterrupt) as e:
+                console.print(f"Not undone: {e}", style="red", markup=False)
+            continue
         if user_input == "/undo":
             from .checkpoints import pending, undo
             console.print(undo())
@@ -1076,7 +1143,7 @@ def _repl(agent: Agent, config: Config, *, session_id: str | None = None):
             continue
 
         # an unknown /command shouldn't be sent to the model as a prompt
-        if user_input.startswith("/"):
+        if user_input.startswith("/") and not (agent.skills and agent.skills.called(user_input)):
             console.print(f"[yellow]Unknown command: {user_input.split()[0]} (try /help)[/yellow]")
             continue
 
@@ -1105,6 +1172,7 @@ def _repl(agent: Agent, config: Config, *, session_id: str | None = None):
             else:
                 # response wasn't streamed (came after tool calls)
                 console.print(Markdown(response))
+            _report_end(agent)
             if agent.goal is not None and agent.goal.checks > checks_before:
                 _report_goal(agent.goal)
             if agent.background is not None and (running := agent.background.running()):
@@ -1157,11 +1225,13 @@ def _show_help():
         "  /reset         Clear conversation history\n"
         "  /model         Show current model\n"
         "  /model <name>  Switch model mid-conversation\n"
+        "  /effort        Show how long the model thinks; /effort <level> changes it\n"
         "  /tokens        Show token usage\n"
         "  /context       Show the current context estimate and compaction thresholds\n"
         "  /compact       Compress conversation context\n"
         "  /diff          Show files modified this session\n"
         "  /undo          Revert the most recent file change\n"
+        "  /undo turn     Revert all that the last turn has changed\n"
         "  /plan          Toggle plan mode: read-only, then a plan to approve\n"
         "  /mode          Show the permission mode; /mode review, auto or full switches it\n"
         "  /goal <cond>   Work until an independent judge confirms the condition\n"
@@ -1169,7 +1239,7 @@ def _show_help():
         "  /memory        List memories; /memory recalled shows what the last turn used\n"
         "  /memory forget <name>  Delete one memory\n"
         "  /remember <note>       Save a memory explicitly\n"
-        "  /skills        List skills the agent can load\n"
+        "  /skills        List skills. /<name> starts one\n"
         "  /tasks         List background commands; /tasks stop <id> kills one\n"
         "  /save          Save session to disk\n"
         "  /pin           Pin the saved session; /unpin removes the pin\n"

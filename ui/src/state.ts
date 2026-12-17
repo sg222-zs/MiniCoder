@@ -5,7 +5,7 @@
 // reduce() returns a new Session and leaves the old one as it is. Turns and items
 // that have not changed stay the same objects, so that only what is new is drawn.
 import type {
-  ApprovalRequest, Arguments, Attachment, Decision, HostMessage, Mode, Review, SessionEvent, ToolStatus, Usage,
+  ApprovalRequest, Arguments, Attachment, Decision, EffortState, HostMessage, Mode, Review, SessionEvent, Task, ToolStatus, Usage,
 } from "./protocol.ts";
 
 export interface Tool {
@@ -15,8 +15,9 @@ export interface Tool {
   review?: { decision: Review | "running"; reason: string };
 }
 export type Note =
-  | { note: "interrupted" | "max_rounds" | "history_cut" }
+  | { note: "interrupted" | "max_rounds" | "cut_off" | "circling" | "history_cut" }
   | { note: "error"; text: string }
+  | { note: "compacted"; before: number; after: number; summary: boolean }
   | { note: "images_hidden"; model: string; reason: string }
   | { note: "page_checked"; url: string; errors: string }
   | { note: "blocked"; reason: string; name: string; arguments: Arguments }
@@ -36,6 +37,8 @@ export interface Turn {
   duration_ms: number | null;
   /** when it ended, in ms since 1970, if that is known */
   at: number | null;
+  /** it has changed files, and they can be taken back */
+  undo?: boolean;
 }
 
 export interface Approval extends ApprovalRequest {
@@ -44,6 +47,9 @@ export interface Approval extends ApprovalRequest {
 }
 
 export interface Todo { content: string; status: "pending" | "in_progress" | "done" }
+
+/** A question beside the conversation */
+export interface Aside { id: string; question: string; answer: string; running: boolean; error: string | null }
 
 export interface Session {
   id: string;
@@ -56,9 +62,12 @@ export interface Session {
   /** the engine has started */
   up: boolean;
   running: boolean;
+  /** earlier messages are being made into a summary: in a turn, or because the user wants it */
+  compacting: boolean;
   stopped: { code: number; stderr: string } | null;
   mode: Mode;
   model: string;
+  effort: EffortState | null;
   plan: boolean;
   /** there is a finished plan to carry out */
   planned: boolean;
@@ -68,6 +77,9 @@ export interface Session {
   turns: Turn[];
   approvals: Approval[];
   todos: Todo[];
+  /** commands in the background */
+  tasks: Task[];
+  asides: Aside[];
   /** of uploaded files: they are stored under their IDs, but the user knows their names */
   names: Record<string, string>;
 }
@@ -75,8 +87,8 @@ export interface Session {
 export function begin(message: Extract<HostMessage, { type: "reset" }>): Session {
   return {
     id: message.session_id, stream: message.stream, after: 0, cwd: message.cwd, project: message.project, models: message.models,
-    up: false, running: false, stopped: null, mode: "review", model: "", plan: false, planned: false,
-    sandbox: null, sandboxProblem: "", usage: null, turns: [], approvals: [], todos: [], names: {},
+    up: false, running: false, compacting: false, stopped: null, mode: "review", model: "", effort: null, plan: false, planned: false,
+    sandbox: null, sandboxProblem: "", usage: null, turns: [], approvals: [], todos: [], tasks: [], asides: [], names: {},
   };
 }
 
@@ -98,7 +110,8 @@ function apply(s: Session, e: SessionEvent): void {
   switch (e.type) {
     case "ready":
       Object.assign(s, {
-        up: true, stopped: null, plan: e.plan_mode, mode: e.mode, model: e.model, sandbox: e.sandbox, sandboxProblem: e.sandbox_problem ?? "",
+        tasks: [], // those of the process before have ended with it
+        up: true, compacting: false, stopped: null, plan: e.plan_mode, mode: e.mode, model: e.model, effort: e.effort ?? null, sandbox: e.sandbox, sandboxProblem: e.sandbox_problem ?? "",
       });
       break;
     case "turn_started": {
@@ -169,14 +182,33 @@ function apply(s: Session, e: SessionEvent): void {
       s.usage = usage;
       break;
     }
+    case "compact_started":
+      s.compacting = true;
+      break;
+    case "compact_finished":
+      s.compacting = false;
+      if (e.status === "done") note(s, e, { note: "compacted", before: e.before, after: e.after, summary: e.summary });
+      break;
     case "turn_finished":
-      s.running = false;
+      s.running = s.compacting = false;
       s.planned = s.plan && e.status === "done";
       if (e.usage) s.usage = e.usage;
-      if (s.turns.length) Object.assign(s.turns[s.turns.length - 1]!, { duration_ms: e.duration_ms ?? null, at: e.at ? e.at * 1000 : null });
+      if (s.turns.length) Object.assign(s.turns[s.turns.length - 1]!, { undo: Boolean(e.undo), duration_ms: e.duration_ms ?? null, at: e.at ? e.at * 1000 : null });
       if (e.status === "error") note(s, e, { note: "error", text: e.error ?? "" });
       else if (e.status !== "done") note(s, e, { note: e.status });
       break;
+    case "turn_undone": {
+      const at = s.turns.findLastIndex((t) => t.undo);
+      if (at >= 0) s.turns[at] = { ...s.turns[at]!, undo: false };
+      break;
+    }
+    case "rewound": {
+      const starts = s.turns.flatMap((t, i) => (t.user ? [i] : []));
+      s.turns = s.turns.slice(0, starts.at(-e.turns) ?? 0);
+      s.planned = false;
+      s.todos = todos((s.turns.flatMap((t) => t.items).findLast((i) => i.kind === "tool" && i.name === "todo_write" && i.status === "ok") as Tool | undefined)?.arguments ?? {});
+      break;
+    }
     case "images_hidden":
       note(s, e, { note: "images_hidden", model: e.model, reason: e.reason });
       break;
@@ -195,13 +227,32 @@ function apply(s: Session, e: SessionEvent): void {
       break;
     case "model_changed":
       s.model = e.model;
+      s.effort = e.effort ?? null;
+      break;
+    case "effort_changed":
+      s.effort = e.effort;
+      break;
+    case "tasks_changed":
+      s.tasks = e.tasks;
+      break;
+    case "side_started":
+      s.asides = [...s.asides, { id: e.id, question: e.text, answer: "", running: true, error: null }];
+      break;
+    case "side_delta":
+      s.asides = s.asides.map((a) => (a.id === e.id ? { ...a, answer: a.answer + e.text } : a));
+      break;
+    case "side_finished":
+      s.asides = s.asides.map((a) => (a.id === e.id ? { ...a, running: false, error: e.error } : a));
+      if (e.usage) s.usage = e.usage;
       break;
     case "engine_stopped":
-      Object.assign(s, { up: false, running: false, approvals: [], stopped: { code: e.code, stderr: e.stderr } });
+      Object.assign(s, { up: false, running: false, compacting: false, tasks: [], approvals: [], asides: s.asides.map((a) => ({ ...a, running: false })), stopped: { code: e.code, stderr: e.stderr } });
       break;
     case "message_refused": // these concern the composer, see store.ts
     case "error":
     case "undo_finished":
+    case "turn_undo_planned":
+    case "rewind_planned":
     case "session_saved":
       break;
     default:

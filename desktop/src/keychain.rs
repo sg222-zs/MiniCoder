@@ -44,7 +44,7 @@ pub fn store(id: &str, key: Option<&str>) -> Result<(), String> {
     match done {
         Ok(()) => Ok(()),
         Err(Error::NoDefaultStore) if key.is_none() => Ok(()),
-        Err(Error::NoDefaultStore) => Err("这个系统里没有可用的钥匙串".into()),
+        Err(Error::NoDefaultStore) => Err("no keychain / 没有可用的钥匙串".into()),
         Err(e) => Err(e.to_string()),
     }
 }

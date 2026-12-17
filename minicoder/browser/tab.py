@@ -8,7 +8,7 @@ left. That makes it cheap to say after an action only what is different now.
 What the page may not do:
 - lead somewhere the user has not agreed to. Requests for a new document stop here
   first, also each step of a redirect, and only sites in `allowed` go through
-- open windows (they open in this tab instead), start downloads, or hold everything
+- open windows (they open in this tab instead, or in a new one if the user has clicked), start downloads, or hold everything
   up with a dialog
 
 The user sees the same tab in a panel (watch) and can use it (input). Chrome sends a
@@ -19,11 +19,12 @@ user goes, the page may go: the stop for other sites is meant for the model.
 
 import base64
 import contextlib
+import itertools
 import re
 import threading
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 from ..webpage import host_of, is_local
 from .chrome import SIZE, BrowserError, Chrome
@@ -131,9 +132,14 @@ class Tab:
     """Every method that is not marked as an event may be called from one
     thread at a time: `lock`."""
 
-    def __init__(self, chrome: Chrome, target: str, session: str, on_change: Callable[[], None] = lambda: None):
+    def __init__(self, chrome: Chrome, target: str, session: str, on_change: Callable[[], None] = lambda: None,
+                 refs: Iterator[int] | None = None, on_window: Callable[[str], None] | None = None):
+        """refs: the numbers for refs, shared by the tabs of a conversation.
+        on_window(address): a click of the user wants a new window. On a thread of its own."""
         self._chrome = chrome
         self.target, self.session = target, session
+        self.number = 0  # in its conversation, see manager.py
+        self.by_model = False  # it was opened by the model, and the user has not put another page there
         self.lock = threading.RLock()
         self.url = "about:blank"
         self.allowed: set[str] = set()
@@ -143,7 +149,7 @@ class Tab:
         self._refs: dict[str, tuple[str, int]] = {}  # ref -> session, node
         self._nodes: dict[tuple[str, int], str] = {}
         self._labels: dict[str, str] = {}
-        self._made = 0  # refs. Never used again, so an old one cannot mean something new
+        self._numbers = refs or itertools.count(1)  # never used again, so an old ref cannot mean something new
         self._before: list[str] = []  # the page as the model knows it
         self._console: deque[dict] = deque(maxlen=MAX_CONSOLE)
         self._requests: dict[str, str] = {}  # running: ID -> address
@@ -151,6 +157,7 @@ class Tab:
         self._last = 0.0  # when something happened to the requests
         self._notes: list[str] = []  # what the model has to hear with the next result
         self._accept = False  # dialogs
+        self._open_window = on_window
         self._changed = on_change  # the address, the title, loading, a dialog
         self.title = ""
         self.dialog: dict | None = None  # one that the user has to answer
@@ -216,6 +223,9 @@ class Tab:
         self._frames = {target: s for target, s in self._frames.items() if s != p["sessionId"]}
 
     def _on_Page_windowOpen(self, p: dict, session: str) -> None:
+        if self._open_window is not None and time.monotonic() < self._user_until and host_of(p["url"]):
+            threading.Thread(target=self._open_window, args=(p["url"],), daemon=True).start()
+            return
         self._notes.append("The page wanted a new window; it was opened in this tab instead.")
         self._chrome.post("Page.navigate", self.session, url=p["url"])
 
@@ -261,6 +271,7 @@ class Tab:
         if p["frameId"] == self.target:
             self._loading, self._last = False, time.monotonic()
             self._changed()
+            threading.Thread(target=self._ask_title, daemon=True).start()  # not here: this thread reads the answers
 
     def _on_Network_requestWillBeSent(self, p: dict, session: str) -> None:
         if p.get("type") in ("Document", "XHR", "Fetch", "Script", "Stylesheet"):  # not what stays open, or is only looks
@@ -413,6 +424,20 @@ class Tab:
             base64.b64decode(data, validate=True)
             return {**self._result([]), "lines": None, "jpeg": data}
 
+    def picture(self, x: float = 0, y: float = 0, width: float = 0, height: float = 0) -> str:
+        """What the user sees, or a part of it, as a JPEG in base64. For the user: it takes no notes
+        away from the model."""
+        params: dict = {"format": "jpeg", "quality": 80}
+        if width > 0 and height > 0:
+            view = self._chrome.call("Page.getLayoutMetrics", self.session)["cssVisualViewport"]
+            left, top = max(0.0, x), max(0.0, y)
+            right, bottom = min(x + width, view["clientWidth"]), min(y + height, view["clientHeight"])
+            if right - left < 1 or bottom - top < 1:
+                raise BrowserError("this is not in sight")
+            # Chrome wants to know where it is in the whole page
+            params["clip"] = {"x": view["pageX"] + left, "y": view["pageY"] + top, "width": right - left, "height": bottom - top, "scale": 1}
+        return self._chrome.call("Page.captureScreenshot", self.session, timeout=30, **params)["data"]
+
     def console(self) -> dict:
         return {"url": self.url, "entries": list(self._console)}
 
@@ -496,6 +521,7 @@ class Tab:
             if host is None:
                 raise BrowserError("the address must begin with http:// or https://")
             self.allowed.add(host)
+            self.by_model = False
             self._loading, self._last = True, time.monotonic()
             problem = self._chrome.call("Page.navigate", self.session, timeout=30, url=url).get("errorText")
             if problem and problem != "net::ERR_ABORTED":
@@ -576,15 +602,20 @@ class Tab:
     def _result(self, lines: list[str]) -> dict:
         if self.crashed:
             raise BrowserError("the page has crashed. Open it again")
+        self._ask_title()
+        notes, self._notes = list(dict.fromkeys(self._notes)), []
+        return {"url": self.url, "title": self.title, "lines": lines, "labels": dict(self._labels), "notes": notes}
+
+    def _ask_title(self) -> None:
+        url = self.url
         try:
             title = self._chrome.call("Runtime.evaluate", self.session, expression="document.title", returnByValue=True)["result"].get("value", "")
         except BrowserError:
             title = ""
-        if title != self.title:
-            self.title = str(title)[:300]
+        title = str(title)[:300]
+        if title != self.title and url == self.url:
+            self.title = title
             self._changed()
-        notes, self._notes = list(dict.fromkeys(self._notes)), []
-        return {"url": self.url, "title": str(title)[:300], "lines": lines, "labels": dict(self._labels), "notes": notes}
 
     def _settle(self, longest: float) -> None:
         """Until the page has loaded and is quiet, or it takes too long: some never are."""
@@ -667,8 +698,7 @@ class Tab:
     def _ref(self, node: tuple[str, int], label: str) -> str:
         ref = self._nodes.get(node)
         if ref is None:
-            self._made += 1
-            ref = self._nodes[node] = f"e{self._made}"
+            ref = self._nodes[node] = f"e{next(self._numbers)}"
             self._refs[ref] = node
         self._labels[ref] = label
         return ref

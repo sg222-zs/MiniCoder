@@ -13,6 +13,7 @@ from minicoder.demo import ScriptedLLM
 from minicoder.goal import GoalController
 from minicoder.llm import LLMResponse
 from minicoder.memory import Memory, Record, dialogue_text, parse_frontmatter, project_id
+from minicoder.notes import is_note
 from minicoder.tools.agent import AgentTool
 from tests.conftest import repl_with
 
@@ -350,7 +351,18 @@ def test_agent_recalls_once_per_turn_and_extracts_at_the_end(tmp_path):
     assert len(llm.prompts) == 3
     assert "Select the memory records" in llm.prompts[0]
     assert "Extract only durable knowledge" in llm.prompts[2]
-    assert "用 tab 缩进。" in agent._full_messages()[0]["content"]
+    assert "用 tab 缩进。" in agent.messages[1]["content"] and is_note(agent.messages[1], "memory")
+
+
+def test_a_memory_is_told_once(tmp_path):
+    mem = Memory(str(tmp_path), root=tmp_path / "m")
+    _seed(mem)
+    llm = FakeLLM("[0]", LLMResponse(content="a"), "[]", "[0, 1]", LLMResponse(content="b"), "[]")
+    agent = Agent(llm=llm, tools=[], memory=mem)
+    agent.chat("怎么缩进？")
+    agent.chat("还有呢？")
+    told = [m["content"] for m in agent.messages if is_note(m, "memory")]
+    assert len(told) == 2 and "用 tab 缩进。" in told[0] and "用 tab 缩进。" not in told[1]
 
 
 def test_extraction_runs_after_the_goal_check(tmp_path):

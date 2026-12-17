@@ -192,7 +192,7 @@ def test_compaction_keeps_the_name_and_place(shot):
     messages = [user_message("x" * 350 + " fix the login", [shot])]
     messages += [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "y" * 4000}] * 6
     seen = []
-    llm = SimpleNamespace(chat=lambda messages: seen.append(messages[1]["content"]) or LLMResponse(content="summary"))
+    llm = SimpleNamespace(chat=lambda messages, tools: seen.append(messages[0]["content"]) or LLMResponse(content="summary"))
     context = ContextManager(max_tokens=4000)
     assert context.maybe_compress(messages, llm)
     assert shot["path"] in seen[0]
@@ -503,6 +503,24 @@ def test_a_picture_the_model_would_not_see_is_not_sent(folder, shot, monkeypatch
 
     agent, _ = run(llm, client_code, folder, monkeypatch)
     assert len(agent.messages) == 2
+
+
+def test_a_picture_that_is_optional_does_not_hold_the_message_up(folder, shot, monkeypatch):
+    other = store(b"\x89PNG\r\n\x1a\nother", "b.png", folder)
+    llm = Looking([LLMResponse(content="ok")] * 2)
+    llm.sees = False
+    optional = {**attachments.public([shot])[0], "optional": True}
+
+    def client_code(client):
+        client.send("user_message", text="bigger", attachments=[optional])
+        assert "attachments" not in client.wait("turn_started")
+        client.send("user_message", text="look", attachments=[optional, *attachments.public([other])])
+        assert client.wait("message_refused")["reason"] == "blind"  # the other one was meant to be seen
+        llm.sees = True
+        client.send("user_message", text="bigger", attachments=[optional])
+        assert len(client.wait("turn_started")["attachments"]) == 1
+
+    run(llm, client_code, folder, monkeypatch)
 
 
 def test_interrupt_while_the_model_is_asked(folder, shot, monkeypatch):

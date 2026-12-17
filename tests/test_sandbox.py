@@ -327,13 +327,6 @@ def test_bash_tool_reports_timeout_from_runner(tmp_path, monkeypatch):
     assert tool.execute("sleep 9", timeout=4) == "Error: timed out after 4s"
 
 
-def test_blacklist_still_blocks_before_the_runner():
-    runner = RecordingRunner()
-    out = BashTool(runner=runner).execute("rm -rf /")
-    assert out.startswith("⚠ Blocked")
-    assert runner.calls == []
-
-
 def test_subagent_copy_shares_the_runner():
     runner = RecordingRunner()
     tool = BashTool(runner=runner)

@@ -5,6 +5,8 @@ import secrets
 import threading
 from abc import ABC, abstractmethod
 
+from ..notes import quote
+
 # File-mutating tools (write_file/edit_file) serialize on this, so a parallel
 # batch can't interleave read-modify-write on the same file and lose an edit.
 FILE_MUTATION_LOCK = threading.Lock()
@@ -27,7 +29,7 @@ def quote_untrusted(text: str, kind: str, source: str, tag: str | None = None) -
     an injected instruction less likely to be followed, never impossible: what
     such an instruction could do is limited by the permissions."""
     tag = tag or f"untrusted-{secrets.token_hex(4)}"  # a given one must be impossible to guess for whoever wrote the text
-    text = re.sub("[\U000E0000-\U000E007F]", "", text)  # invisible characters that models can read
+    text = quote(re.sub("[\U000E0000-\U000E007F]", "", text))  # invisible characters that models can read
     source = " ".join(source.split())
     return (
         f"<{tag}>\n[{kind}: {source}]\n{text}\n</{tag}>\n"

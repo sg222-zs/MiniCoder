@@ -52,3 +52,24 @@ def test_only_in_known_projects(window, repo, home):  # noqa: F811
     assert window.ask("project_branch", project=str(repo)) == "main"
     with pytest.raises(ValueError, match="not one of the projects"):
         window.ask("find_files", project=str(home), query="a")
+
+
+def test_a_folder(repo, tmp_path):  # noqa: F811
+    (repo / "Zoo").mkdir()
+    (repo / "out.log").write_text("x")
+    (repo / ".gitignore").write_text("*.log\nnode_modules/\n")
+    (repo / "node_modules" / "left").mkdir(parents=True)
+    (tmp_path / "secret").mkdir()
+    (repo / "way-out").symlink_to(tmp_path / "secret")
+    found = {e["name"]: (e["folder"], e["ignored"]) for e in files.folder(str(repo))}
+    assert found["Zoo"] == (True, False) and found["node_modules"] == (True, True) and found["out.log"] == (False, True)
+    assert "way-out" not in found and ".git" not in found and found[".gitignore"] == (False, False)
+    folders = [e["folder"] for e in files.folder(str(repo))]
+    assert folders == sorted(folders, reverse=True)
+    assert files.folder(str(repo), "node_modules") == [{"name": "left", "folder": True, "ignored": True}]
+    for bad in ("..", "way-out", str(tmp_path), "a.txt", "missing"):
+        with pytest.raises(ValueError, match=r"outside|no such"):
+            files.folder(str(repo), bad)
+    (tmp_path / "plain").mkdir()
+    (tmp_path / "plain" / "a.log").write_text("")
+    assert files.folder(str(tmp_path / "plain")) == [{"name": "a.log", "folder": False, "ignored": False}]

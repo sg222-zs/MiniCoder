@@ -281,7 +281,7 @@ def test_search_code_runs_in_plan_mode(repo):
     )
     agent.plan_mode = True
     assert agent.chat("where is config parsed?") == "plan"
-    result = agent.messages[2]
+    result = agent.messages[3]
     assert result["tool_call_id"] == "s1"
     assert result["content"].startswith("config.py:7-10")
 

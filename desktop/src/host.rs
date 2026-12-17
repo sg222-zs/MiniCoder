@@ -26,7 +26,7 @@ use crate::keychain;
 /// What the page may ask for. Not attach_file, add_project and set_keys: with them it
 /// could read any file, and choose the folder in which commands run unasked. And
 /// save_provider and remove_provider are commands of main.rs, which keep the keys.
-const METHODS: [&str; 34] = [
+const METHODS: [&str; 42] = [
     "open_session",
     "unwatch",
     "close_session",
@@ -36,7 +36,11 @@ const METHODS: [&str; 34] = [
     "changes",
     "branch",
     "show_file",
+    "show_picture",
     "find_files",
+    "list_folder",
+    "task_log",
+    "skills",
     "project_branch",
     "browser_watch",
     "browser_go",
@@ -45,6 +49,8 @@ const METHODS: [&str; 34] = [
     "browser_close",
     "browser_forget",
     "browser_pick",
+    "browser_show",
+    "browser_picture",
     "server_options",
     "server_start",
     "server_log",
@@ -53,6 +59,8 @@ const METHODS: [&str; 34] = [
     "remove_worktree",
     "settings",
     "save_settings",
+    "rules",
+    "remove_rule",
     "activate_provider",
     "test_provider",
     "refresh_models",
@@ -62,8 +70,22 @@ const METHODS: [&str; 34] = [
     "upload",
     "picture",
 ];
-const COMMANDS: [&str; 8] =
-    ["user_message", "approval_response", "interrupt", "set_plan_mode", "set_mode", "set_model", "undo", "browser_input"];
+const COMMANDS: [&str; 14] = [
+    "user_message",
+    "approval_response",
+    "interrupt",
+    "set_plan_mode",
+    "set_mode",
+    "set_model",
+    "set_effort",
+    "compact",
+    "undo",
+    "undo_turn",
+    "rewind",
+    "stop_task",
+    "side_question",
+    "browser_input",
+];
 const OURS: &str = "shell-"; // the IDs of our own requests; the page has numbers
 const PATIENCE: Duration = Duration::from_secs(20); // the host gives its engines up to 16
 

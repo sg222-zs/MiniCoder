@@ -6,7 +6,7 @@ from typing import ClassVar
 
 from ..background import DEFAULT_TIMEOUT, BackgroundError, BackgroundManager
 from ..sandbox import Runner, SandboxError
-from .bash import BashTool, blocked_message, get_tracked_cwd
+from .bash import BashTool, get_tracked_cwd
 
 
 class BackgroundBashTool(BashTool):
@@ -39,9 +39,6 @@ class BackgroundBashTool(BashTool):
     ) -> str:
         if not run_in_background:
             return super().execute(command, timeout or 120, outside_sandbox)
-        blocked = blocked_message(command)
-        if blocked:
-            return blocked
         # the task starts in the session's directory, but a `cd` inside it
         # stays inside it: it ends at some later moment, not in call order
         cwd = get_tracked_cwd() or os.getcwd()

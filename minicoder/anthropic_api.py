@@ -11,6 +11,8 @@ What is different over there:
 - results of tools are part of a user message, all those of one reply together
 - roles have to alternate, so neighbouring messages of one role are joined
 - `max_tokens` is required, and newer models reject `temperature`
+- the thinking comes in signed blocks, which the next request has to bring back, see LLM._with_thoughts()
+- only what stands before a mark is cached, so the request has to bring marks along
 """
 
 import json
@@ -91,10 +93,15 @@ def to_request(params: dict) -> dict:
             messages[-1]["content"] += blocks
         elif blocks:
             messages.append({"role": role, "content": blocks})
+    # What is sent now is the beginning of the next request. The mark before the last one is
+    # where the last request ended: the service looks for it only so many blocks back
+    for m in [m for m in messages if m["role"] == "user"][-2:]:
+        m["content"][-1] = {**m["content"][-1], **_CACHED}
     request = {"model": params["model"], "max_tokens": params.get("max_tokens") or 4096, "messages": messages, "stream": True}
     if system:
         # the same in every round, like the tools before it, so it pays to have it cached
         request["system"] = [{"type": "text", "text": "\n\n".join(system), **_CACHED}]
+    request |= {name: params[name] for name in ("thinking", "output_config") if name in params}
     if params.get("tools"):
         request["tools"] = [{"name": f["name"], "description": f.get("description", ""), "input_schema": f["parameters"]}
                             for f in (t["function"] for t in params["tools"])]
@@ -105,7 +112,11 @@ def _blocks(message: dict) -> tuple[str, list[dict]]:
     content = message.get("content")
     if message["role"] == "tool":
         return "user", [{"type": "tool_result", "tool_use_id": message["tool_call_id"], "content": _parts(content) or "(no output)"}]
-    blocks = _parts(content)
+    blocks, done = [], 0
+    for thought in message.get("thinking_blocks") or ():  # signed, so they go back as they came and where they stood
+        blocks += [*_parts((content or "")[done:thought["at"]]), thought["block"]]
+        done = thought["at"]
+    blocks += _parts(content[done:] if done else content)
     for call in message.get("tool_calls") or []:
         try:
             arguments = json.loads(call["function"]["arguments"] or "{}")
@@ -136,6 +147,7 @@ def _parts(content) -> list[dict]:
 def _chunks(response: httpx.Response):
     """Server-sent events as the chunks of a chat completion."""
     prompt = completion = 0
+    cached = finish = thought = None
     ended = False
     try:
         for line in response.iter_lines():
@@ -146,22 +158,33 @@ def _chunks(response: httpx.Response):
             if kind == "message_start":
                 usage = event["message"].get("usage") or {}
                 prompt = sum(usage.get(k) or 0 for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+                cached = usage.get("cache_read_input_tokens")
             elif kind == "content_block_start" and event["content_block"]["type"] == "tool_use":
                 block = event["content_block"]
                 yield _delta(tool_calls=[Chunk(index=event["index"], id=block["id"], function=Chunk(name=block["name"], arguments=""))])
+            elif kind == "content_block_start" and event["content_block"]["type"] in ("thinking", "redacted_thinking"):
+                thought = dict(event["content_block"])
+            elif kind == "content_block_stop" and thought is not None:
+                yield _delta(thinking_block=thought)
+                thought = None
             elif kind == "content_block_delta":
                 delta = event["delta"]
                 if delta["type"] == "text_delta":
                     yield _delta(content=delta["text"])
                 elif delta["type"] == "thinking_delta":
-                    # `reasoning`: shown, but not sent back, unlike reasoning_content
+                    # `reasoning`: to be shown. What is sent back is the block
                     yield _delta(reasoning=delta["thinking"])
+                    if thought is not None:
+                        thought["thinking"] = thought.get("thinking", "") + delta["thinking"]
+                elif delta["type"] == "signature_delta" and thought is not None:
+                    thought["signature"] = thought.get("signature", "") + delta["signature"]
                 elif delta["type"] == "input_json_delta":
                     yield _delta(tool_calls=[Chunk(index=event["index"], id=None, function=Chunk(name=None, arguments=delta["partial_json"]))])
             elif kind == "message_delta":
                 usage = event.get("usage") or {}
                 completion = usage.get("output_tokens") or completion
                 prompt = prompt or usage.get("input_tokens") or 0
+                finish = (event.get("delta") or {}).get("stop_reason") or finish
             elif kind == "message_stop":
                 ended = True
             elif kind == "error":
@@ -175,8 +198,10 @@ def _chunks(response: httpx.Response):
         response.close()
     if not ended:
         raise APIConnectionError(message="the stream ended early", request=response.request)
-    yield Chunk(choices=[], usage=Chunk(prompt_tokens=prompt, completion_tokens=completion))
+    if finish in ("max_tokens", "model_context_window_exceeded"):
+        yield _delta(finish="length")
+    yield Chunk(choices=[], usage=Chunk(prompt_tokens=prompt, completion_tokens=completion, prompt_cache_hit_tokens=cached))
 
 
-def _delta(content=None, reasoning=None, tool_calls=None):
-    return Chunk(usage=None, choices=[Chunk(delta=Chunk(content=content, reasoning=reasoning, reasoning_content=None, tool_calls=tool_calls))])
+def _delta(content=None, reasoning=None, tool_calls=None, finish=None, thinking_block=None):
+    return Chunk(usage=None, choices=[Chunk(finish_reason=finish, delta=Chunk(content=content, reasoning=reasoning, reasoning_content=None, tool_calls=tool_calls, thinking_block=thinking_block))])

@@ -64,7 +64,7 @@ def test_context_reports_the_agents_live_budget_without_changing_messages(monkey
         {"role": "tool", "content": "synthetic tool result that should stay private"},
     ]
     before = json.dumps(agent.messages)
-    expected = estimate_tokens(agent.messages)
+    overhead, expected = agent.context.overhead, estimate_tokens(agent.messages)
 
     def unexpected(*args, **kwargs):
         raise AssertionError("diagnostics must not chat or compact")
@@ -75,7 +75,7 @@ def test_context_reports_the_agents_live_budget_without_changing_messages(monkey
 
     out = capsys.readouterr().out
     assert f"Estimated context: {expected} / 2,000 tokens" in out
-    assert "Tool trim > 1,000" in out and "Summary > 1,400" in out and "Hard collapse > 1,800" in out
+    assert f"System prompt and tools: {overhead:,}" in out and "Room is made at 1,600, down to 1,000" in out
     assert "Tool results:" in out and "/context" in out
     assert "should stay private" not in out and "不要回显正文" not in out
     assert "Unknown command" not in out and json.dumps(agent.messages) == before

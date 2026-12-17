@@ -36,7 +36,7 @@ def test_the_recording_is_up_to_date(window, script, home, repo):  # noqa: F811
     messages, results = record(window, script, home)
     text = json.dumps([messages, results], ensure_ascii=False)
     # what is different in each run
-    for found, name in {str(home.resolve()): "/home/me", **{i: f"session_{n}" for n, i in enumerate(dict.fromkeys(
+    for found, name in {str(home.resolve()): "/home/me", str(home.resolve().parent): "/home", **{i: f"session_{n}" for n, i in enumerate(dict.fromkeys(
             re.findall(r"session_\d{8}_\d{6}_\w{8}", text)), 1)}}.items():
         text = text.replace(found, name)
     for n, stream in enumerate(dict.fromkeys(re.findall(r'"stream": "(\w+)"', text)), 1):
@@ -64,6 +64,7 @@ def record(window, script, home):  # noqa: F811
         "auto": [[("bash", {"command": "make it"})]],
         "plan": ["1. think"],
         "look": ["a text"],
+        "why": ["because"],
     }
     session_id = window.open()
     results = {}
@@ -87,6 +88,7 @@ def record(window, script, home):  # noqa: F811
     ask("project_branch", project=str((home / "cart").resolve()))
     ask("show_file", session_id=session_id, path="a.txt")
     ask("find_files", session_id=session_id, query="a")
+    ask("list_folder", session_id=session_id, path="")
     ended = say("wait", 1)
     window.allow(session_id, 2)
     window.until(lambda: window.find(session_id, "approval_resolved", 2))
@@ -94,6 +96,10 @@ def record(window, script, home):  # noqa: F811
     ended()
     window.send("undo", session_id=session_id)
     window.wait(session_id, "undo_finished")
+    for preview in (True, False):
+        window.send("undo_turn", session_id=session_id, preview=preview)
+        window.wait(session_id, "turn_undo_planned" if preview else "turn_undone")
+    ask("skills", session_id=session_id)
     window.send("set_mode", session_id=session_id, mode="auto")
     say("auto", 2)()
     window.send("set_mode", session_id=session_id, mode="plan")
@@ -116,7 +122,17 @@ def record(window, script, home):  # noqa: F811
     window.wait(session_id, "error")
     window.send("undo", session_id="nobody")
     window.until(lambda: window.problems)
+    say("why", 5)()
+    window.send("rewind", session_id=session_id, turns=1, text="why", preview=True)
+    window.wait(session_id, "rewind_planned")
+    window.send("rewind", session_id=session_id, turns=1, text="why")
+    window.wait(session_id, "rewound")
+    window.send("compact", session_id=session_id)
+    window.wait(session_id, "compact_finished")
+    window.send("side_question", session_id=session_id, text="why")
+    window.wait(session_id, "side_finished")
     ask("settings")
+    ask("rules")
     ask("save_settings", values={"code_search": True})
     for name in ("settings", "save_settings"):  # they have the port of this run
         results[name]["providers"][0] |= {"base_url": "https://api.example.com/v1", "endpoint": "https://api.example.com/v1"}

@@ -1,11 +1,12 @@
 // The services that models come from: cards to choose one, and a form to change it.
+import { t } from "../i18n.ts";
 import { useRef, useState, type ReactNode } from "react";
 import { ENVIRONMENT, type Probe, type Provider, type ProviderForm } from "../protocol.ts";
-import { app, explain, NEW, useApp } from "../store.ts";
+import { app, explain, nameOf, NEW, useApp } from "../store.ts";
 import { Icon } from "./bits.tsx";
 
 const PROTOCOLS = { openai: "OpenAI Chat", anthropic: "Anthropic" } as const;
-const EMPTY: ProviderForm = { name: "", supplier: "", protocol: "openai", auth: "bearer", base_url: "", endpoint: "", remark: "", model: "", models: [] };
+const EMPTY: ProviderForm = { name: "", supplier: "", protocol: "openai", auth: "bearer", base_url: "", endpoint: "", remark: "", model: "", models: [], context: null };
 
 export function Providers() {
   const settings = useApp((s) => s.settings)!;
@@ -13,22 +14,22 @@ export function Providers() {
   const edit = (id: string | null) => app.set({ editing: id });
   if (editing === NEW) return <Editor key={NEW} start={EMPTY} hasKey={false} onDone={() => edit(null)} />;
   if (chosen) {
-    const { key, ...start } = chosen;
-    return <Editor key={chosen.id} start={chosen.id === ENVIRONMENT ? { ...start, name: "我的供应商", remark: "" } : start} hasKey={key} onDone={() => edit(null)} />;
+    const { key, efforts: _, ...start } = chosen;
+    return <Editor key={chosen.id} start={chosen.id === ENVIRONMENT ? { ...start, name: t`我的供应商`, remark: "" } : start} hasKey={key} onDone={() => edit(null)} />;
   }
   return (
     <>
       <header>
-        <div><h2>模型供应商</h2><p>保存多个 API 供应商，随时一键切换。连接成功后，它的模型会出现在输入框旁的模型菜单里。</p></div>
-        <button type="button" className="main" onClick={() => edit(NEW)}><Icon name="plus" />新建配置</button>
+        <div><h2>{t`模型供应商`}</h2><p>{t`保存多个 API 供应商，随时一键切换。连接成功后，它的模型会出现在输入框旁的模型菜单里。`}</p></div>
+        <button type="button" className="main" onClick={() => edit(NEW)}><Icon name="plus" />{t`新建配置`}</button>
       </header>
-      {!settings.providers.length && <p className="nothing">还没有供应商。中转站、DeepSeek、OpenAI、Anthropic 和本地的 Ollama 都可以添加。</p>}
+      {!settings.providers.length && <p className="nothing">{t`还没有供应商。中转站、DeepSeek、OpenAI、Anthropic 和本地的 Ollama 都可以添加。`}</p>}
       <div className="cards">
         {settings.providers.map((p) => (
           <Card key={p.id} provider={p} active={p.id === settings.active} onEdit={() => edit(p.id)} />
         ))}
       </div>
-      {settings.hidden && <p className="hidden">环境变量里还有一个供应商，已从列表移除。<button type="button" className="quiet" onClick={() => void app.restoreEnvironment().catch((e) => app.toast(explain(e)))}>恢复</button></p>}
+      {settings.hidden && <p className="hidden">{t`环境变量里还有一个供应商，已从列表移除。`}<button type="button" className="quiet" onClick={() => void app.restoreEnvironment().catch((e) => app.toast(explain(e)))}>{t`恢复`}</button></p>}
     </>
   );
 }
@@ -47,21 +48,21 @@ function Card({ provider: p, active, onEdit }: { provider: Provider; active: boo
       setBusy(false);
     }
   };
-  const test = () => run(() => app.refreshModels(p.id), () => `连接成功，有 ${app.state.settings?.providers.find((x) => x.id === p.id)?.models.length} 个模型`);
+  const test = () => run(() => app.refreshModels(p.id), () => t`连接成功，有 ${app.state.settings?.providers.find((x) => x.id === p.id)?.models.length} 个模型`);
   return (
-    <article className="provider" aria-label={p.name} data-active={active || undefined}>
-      <h3>{p.name}{active && <span className="badge">生效中</span>}</h3>
-      <p>{p.supplier || "通用供应商"}</p>
+    <article className="provider" aria-label={nameOf(p)} data-active={active || undefined}>
+      <h3>{nameOf(p)}{active && <span className="badge">{t`生效中`}</span>}</h3>
+      <p>{p.supplier || t`通用供应商`}</p>
       <code>{p.base_url}</code>
-      <p>协议：{PROTOCOLS[p.protocol]} · {!p.key ? <b>缺少 API Key</b> : p.models.length ? `${p.models.length} 个模型` : "还没有获取模型"}{p.model && <> · 默认 {p.model}</>}</p>
-      {p.remark && <p>{p.remark}</p>}
+      <p>{t`协议：${PROTOCOLS[p.protocol]} · `}{!p.key ? <b>{t`缺少 API Key`}</b> : p.models.length ? t`${p.models.length} 个模型` : t`还没有获取模型`}{p.model && <>{t` · 默认 ${p.model}`}</>}</p>
+      {p.remark && <p>{p.id === ENVIRONMENT ? t(p.remark) : p.remark}</p>}
       {result && <p className={result.good ? "good" : "bad"} role="status">{result.text}</p>}
       <div className="row">
-        <button type="button" onClick={onEdit}>编辑</button>
-        {p.key && <button type="button" disabled={busy} onClick={test}>{busy ? <span className="spinner" /> : <Icon name="pulse" />}测试</button>}
-        <button type="button" className="quiet danger" disabled={busy} onClick={() => run(() => app.removeProvider(p.id, p.name))}>删除</button>
+        <button type="button" onClick={onEdit}>{t`编辑`}</button>
+        {p.key && <button type="button" disabled={busy} onClick={test}>{busy ? <span className="spinner" /> : <Icon name="pulse" />}{t`测试`}</button>}
+        <button type="button" className="quiet danger" disabled={busy} onClick={() => run(() => app.removeProvider(p.id, p.name))}>{t`删除`}</button>
         <span className="space" />
-        {active ? <small><Icon name="check" />当前生效</small> : <button type="button" className="main" disabled={busy} onClick={() => run(() => app.activateProvider(p.id))}>应用此配置</button>}
+        {active ? <small><Icon name="check" />{t`当前生效`}</small> : <button type="button" className="main" disabled={busy} onClick={() => run(() => app.activateProvider(p.id))}>{t`应用此配置`}</button>}
       </div>
     </article>
   );
@@ -123,55 +124,58 @@ function Editor({ start, hasKey, onDone }: { start: ProviderForm; hasKey: boolea
   };
   return (
     <form className="editor" onSubmit={(e) => { e.preventDefault(); if (complete && !busy) void save(); }}>
-      <header><button type="button" className="quiet" aria-label="返回" onClick={onDone}><Icon name="back" /></button><h2>{start.id ? "编辑供应商" : "新建供应商"}</h2></header>
-      {start.id === ENVIRONMENT && <p className="nothing">这个供应商来自环境变量。保存后会变成你自己的配置，代替原来那一张；环境变量本身不会改动。</p>}
+      <header><button type="button" className="quiet" aria-label={t`返回`} onClick={onDone}><Icon name="back" /></button><h2>{start.id ? t`编辑供应商` : t`新建供应商`}</h2></header>
+      {start.id === ENVIRONMENT && <p className="nothing">{t`这个供应商来自环境变量。保存后会变成你自己的配置，代替原来那一张；环境变量本身不会改动。`}</p>}
       <div className="grid">
-        <Field label="配置名称" required wide><input data-first value={form.name} maxLength={80} placeholder="例如：我的中转站" onChange={(e) => setForm({ ...form, name: e.target.value })} /></Field>
-        <Field label="供应商备注"><input value={form.supplier} placeholder="例如：NewAPI" onChange={(e) => setForm({ ...form, supplier: e.target.value })} /></Field>
-        <Field label="接口协议格式" required>
+        <Field label={t`配置名称`} required wide><input data-first value={form.name} maxLength={80} placeholder={t`例如：我的中转站`} onChange={(e) => setForm({ ...form, name: e.target.value })} /></Field>
+        <Field label={t`供应商备注`}><input value={form.supplier} placeholder={t`例如：NewAPI`} onChange={(e) => setForm({ ...form, supplier: e.target.value })} /></Field>
+        <Field label={t`接口协议格式`} required>
           <select value={form.protocol} onChange={(e) => {
             const protocol = e.target.value as ProviderForm["protocol"];
             edit({ protocol, auth: protocol === "anthropic" ? "x-api-key" : "bearer" });
           }}>
             <option value="openai">OpenAI Chat Completions (/v1/chat/completions)</option>
-            <option value="anthropic">Anthropic 原生格式 (/v1/messages)</option>
+            <option value="anthropic">{t`Anthropic 原生格式 (/v1/messages)`}</option>
           </select>
         </Field>
-        <Field label="上游请求地址 (Base URL)" required wide hint={form.endpoint && found ? `实际请求：${form.endpoint}` : "可以省略 /v1 和后面的路径，会自动补全；末尾的斜杠不影响"}>
+        <Field label={t`上游请求地址 (Base URL)`} required wide hint={form.endpoint && found ? t`实际请求：${form.endpoint}` : t`可以省略 /v1 和后面的路径，会自动补全；末尾的斜杠不影响`}>
           <input className="mono" value={form.base_url} placeholder={form.protocol === "anthropic" ? "https://api.anthropic.com" : "https://api.deepseek.com"} spellCheck={false} autoComplete="off" onChange={(e) => edit({ base_url: e.target.value })} />
         </Field>
-        <Field label="API Key" required hint={app.shell ? "保存在系统的钥匙串里，不写进配置文件，这个页面也读不到" : "保存在本机 ~/.minicoder/credentials.json，只有你的账户能读，这个页面读不到"}>
+        <Field label="API Key" required hint={app.shell ? t`保存在系统的钥匙串里，不写进配置文件，这个页面也读不到` : t`保存在本机 ~/.minicoder/credentials.json，只有你的账户能读，这个页面读不到`}>
           <span className="secret">
-            <input type={shown ? "text" : "password"} value={key} placeholder={hasKey ? (start.id === ENVIRONMENT ? "沿用环境变量里的 key，留空即可" : "已保存，留空表示不修改") : "sk-…"} spellCheck={false} autoComplete="off" onChange={(e) => { setKey(e.target.value); edit({}); }} />
-            <button type="button" className="quiet" aria-label={shown ? "隐藏" : "显示"} aria-pressed={shown} disabled={!key} onClick={() => setShown(!shown)}><Icon name="eye" /></button>
+            <input type={shown ? "text" : "password"} value={key} placeholder={hasKey ? (start.id === ENVIRONMENT ? t`沿用环境变量里的 key，留空即可` : t`已保存，留空表示不修改`) : "sk-…"} spellCheck={false} autoComplete="off" onChange={(e) => { setKey(e.target.value); edit({}); }} />
+            <button type="button" className="quiet" aria-label={shown ? t`隐藏` : t`显示`} aria-pressed={shown} disabled={!key} onClick={() => setShown(!shown)}><Icon name="eye" /></button>
           </span>
         </Field>
-        <Field label="鉴权协议">
+        <Field label={t`鉴权协议`}>
           <select value={form.auth} onChange={(e) => edit({ auth: e.target.value as ProviderForm["auth"] })}>
-            <option value="bearer">Bearer（通用）</option>
+            <option value="bearer">{t`Bearer（通用）`}</option>
             <option value="x-api-key">x-api-key（Anthropic）</option>
           </select>
         </Field>
-        <Field label="备注说明" wide><input value={form.remark} placeholder="例如：自用账号，仅用于日常开发" onChange={(e) => setForm({ ...form, remark: e.target.value })} /></Field>
-        <Field label="默认模型" hint={form.models.length ? `共 ${form.models.length} 个，新对话用这一个，对话里随时可以换` : "测试连接后自动获取"}>
+        <Field label={t`备注说明`} wide><input value={form.remark} placeholder={t`例如：自用账号，仅用于日常开发`} onChange={(e) => setForm({ ...form, remark: e.target.value })} /></Field>
+        <Field label={t`默认模型`} hint={form.models.length ? t`共 ${form.models.length} 个，新对话用这一个，对话里随时可以换` : t`测试连接后自动获取`}>
           <select value={form.model} disabled={!form.models.length} onChange={(e) => setForm({ ...form, model: e.target.value })}>
-            {!form.models.length && <option value="">还没有模型</option>}
+            {!form.models.length && <option value="">{t`还没有模型`}</option>}
             {form.models.map((m) => <option key={m} value={m}>{m}</option>)}
           </select>
         </Field>
-        <Field label="手动添加模型" hint="服务不提供模型列表时才需要">
+        <Field label={t`上下文长度`} hint={t`单位是 token。不填就自动：最多用 512000，服务说放不下时按它说的来`}>
+          <input className="mono" inputMode="numeric" value={form.context ?? ""} placeholder={t`自动`} onChange={(e) => setForm({ ...form, context: Number(e.target.value.replace(/\D/g, "")) || null })} />
+        </Field>
+        <Field label={t`手动添加模型`} hint={t`服务不提供模型列表时才需要`}>
           <span className="secret">
-            <input className="mono" value={extra} placeholder="模型名称" spellCheck={false} autoComplete="off" onChange={(e) => setExtra(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); add(); } }} />
-            <button type="button" className="quiet" aria-label="添加模型" disabled={!extra.trim()} onClick={add}><Icon name="plus" /></button>
+            <input className="mono" value={extra} placeholder={t`模型名称`} spellCheck={false} autoComplete="off" onChange={(e) => setExtra(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); add(); } }} />
+            <button type="button" className="quiet" aria-label={t`添加模型`} disabled={!extra.trim()} onClick={add}><Icon name="plus" /></button>
           </span>
         </Field>
       </div>
-      {found && <p className="result good" role="status"><Icon name="check" />连接成功，{found.ms} 毫秒，获取到 {found.models.length} 个模型</p>}
+      {found && <p className="result good" role="status"><Icon name="check" />{t`连接成功，${found.ms} 毫秒，获取到 ${found.models.length} 个模型`}</p>}
       {problem && <p className="result bad" role="alert">{problem}</p>}
       <footer>
-        <button type="button" onClick={onDone}>取消</button>
-        <button type="button" disabled={!complete || busy !== null} onClick={async () => { setBusy("test"); await test(); setBusy(null); }}>{busy === "test" ? <span className="spinner" /> : <Icon name="pulse" />}测试连接</button>
-        <button type="submit" className="main" disabled={!complete || busy !== null}>{busy === "save" && <span className="spinner" />}{anyway ? "仍然保存" : "保存并应用"}</button>
+        <button type="button" onClick={onDone}>{t`取消`}</button>
+        <button type="button" disabled={!complete || busy !== null} onClick={async () => { setBusy("test"); await test(); setBusy(null); }}>{busy === "test" ? <span className="spinner" /> : <Icon name="pulse" />}{t`测试连接`}</button>
+        <button type="submit" className="main" disabled={!complete || busy !== null}>{busy === "save" && <span className="spinner" />}{anyway ? t`仍然保存` : t`保存并应用`}</button>
       </footer>
     </form>
   );

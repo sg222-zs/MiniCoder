@@ -3,6 +3,7 @@
 from minicoder import Agent
 from minicoder.demo import ScriptedLLM
 from minicoder.llm import LLMResponse, ToolCall
+from minicoder.notes import is_note
 from minicoder.permissions import Permission
 from minicoder.tools.write import WriteFileTool
 from tests.conftest import get_tool, repl_with
@@ -30,7 +31,7 @@ def test_plan_mode_refuses_a_write_and_the_model_gets_the_reason(tmp_path):
 
     assert agent.chat("go") == "here is the plan"  # the loop survived the refusal
     assert not (tmp_path / "a.txt").exists()
-    result = agent.messages[2]
+    result = agent.messages[3]  # after the request and the note about the mode
     assert result["role"] == "tool" and result["tool_call_id"] == "c1"
     assert "Plan mode is on" in result["content"]
     assert "approve" in result["content"]  # the model is told how execution resumes
@@ -41,7 +42,7 @@ def test_plan_mode_off_lets_the_same_write_through(tmp_path):
 
     assert agent.chat("go") == "here is the plan"
     assert (tmp_path / "a.txt").exists()
-    assert agent.messages[2]["content"].startswith("Wrote")
+    assert agent.messages[3]["content"].startswith("Wrote")
 
 
 def test_read_only_tools_still_run_in_plan_mode(tmp_path):
@@ -57,19 +58,25 @@ def test_read_only_tools_still_run_in_plan_mode(tmp_path):
     agent.plan_mode = True
 
     assert agent.chat("go") == "read it"
-    assert "hello" in agent.messages[2]["content"]
+    assert "hello" in agent.messages[3]["content"]
 
 
-def test_system_prompt_gains_the_plan_section_only_while_on():
-    agent = Agent(llm=ScriptedLLM([]))
+def test_the_model_is_told_when_the_mode_changes_and_only_then():
+    agent = Agent(llm=ScriptedLLM([LLMResponse(content="ok")] * 5))
+    system = agent._full_messages()[0]
 
-    assert "# Plan mode" not in agent._full_messages()[0]["content"]
-    agent.plan_mode = True
-    system = agent._full_messages()[0]["content"]
-    assert "# Plan mode" in system
-    assert "numbered\n   list" in system
-    agent.plan_mode = False
-    assert "# Plan mode" not in agent._full_messages()[0]["content"]
+    def notes_after(plan):
+        agent.plan_mode = plan
+        agent.chat("go")
+        return [m["content"] for m in agent.messages if is_note(m, "mode")]
+
+    assert notes_after(False) == []
+    [note] = notes_after(True)
+    assert "# Plan mode" in note and "numbered\n   list" in note
+    assert notes_after(True) == [note]  # once is enough
+    assert "# Normal mode" in notes_after(False)[1]
+    assert len(notes_after(False)) == 2
+    assert agent._full_messages()[0] == system
 
 
 def test_plan_slash_command_toggles(monkeypatch):

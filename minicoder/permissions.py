@@ -17,7 +17,11 @@ How often the user is asked depends on the mode, which can change at any time:
             is left is judged by a model instead of the user (review.py). It
             comes back to the user after several refusals, for an ask rule, and
             for the few things in _only_the_user()
-    full    asks for nothing and uses no sandbox (--yes)
+    full    asks for nothing and uses no sandbox (--yes). Nothing is held back but
+            what the user's own deny rules say: whoever chooses it wants no more questions
+
+Two kinds of reading ask as well: a .env file, which is there for its secrets, and a skill
+that comes with the project, until the user has seen it once (trust.py).
 
 Plan mode is not one of them. It is a state of the agent on top of any mode, in
 which nothing may change: check_plan_command() decides what commands it may use.
@@ -63,6 +67,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
+from . import trust
 from .review import Verdict
 from .sandbox import SandboxError
 from .webpage import host_of, is_local
@@ -73,9 +78,10 @@ FILE_READERS = frozenset({"read_file", "read_document", "grep", "glob"})
 FILE_WRITERS = frozenset({"edit_file", "write_file"})
 KINDS = ("allow", "ask", "deny")
 MODES = ("review", "auto", "full")
-# in auto mode these still ask: git runs what .git says, and .env says where
-# minicoder sends the API key when it starts. The sandbox protects them too
-CONTROL_FILES = (".git", ".env")
+# In auto mode changes of these are reviewed, since they act later: git runs what .git says,
+# .env says where minicoder sends the API key when it starts (the sandbox protects these two),
+# the others are instructions for this agent or others, and what the build server runs
+CONTROL_FILES = frozenset([".git", ".env", "agents.md", "claude.md", ".minicoder", ".claude", ".github", ".gitlab-ci.yml", ".husky"])
 # the same goes for our own code, if the working directory contains it: what is
 # written there runs outside the sandbox the next time minicoder starts
 OWN_CODE = (Path(__file__).resolve().parent, Path(sys.prefix).resolve())
@@ -153,16 +159,19 @@ class Permission:
         self._persist_path = persist_path
         self._stored = self._version()
         self._lock = threading.RLock()
+        self.skills = None  # skills.SkillLoader: which of them come with the project
         self.browser = None  # tools.browser.Link: where the page is that browser_act is about
         self.reviewer = None  # review.Reviewer, who decides in auto mode instead of the user
         # on_review(tool_name, arguments, verdict): None when it begins, then the Verdict
         self.on_review = None
         self.blocked: str | None = None  # while the user is asked after refusals: the reason of the last one
+        self._written: set[str] = set()  # the allow rules that the file had when we last looked
         self._reason = ""
         self._in_a_row = self._blocked = 0
         if persist_path is not None:
             try:
                 self.rules = _parse_rules(_read_store(persist_path))
+                self._written = set(map(str, self.rules["allow"]))
             except (OSError, ValueError) as e:
                 self.problem = f"{persist_path}: {e}"
 
@@ -180,9 +189,10 @@ class Permission:
     def _needs_no_question(self, tool_name: str, arguments: dict) -> bool:
         """The default of the current mode, for a call that no rule covers."""
         if tool_name in self.READ_ONLY:
-            return not self.outside(tool_name, arguments)
+            return not self.outside(tool_name, arguments) and not _holds_secrets(tool_name, arguments)
         if tool_name == "bash":
-            return self.confined(arguments.get("outside_sandbox"))
+            # the sandbox lets a command write in the working directory, so also delete all of it
+            return self.confined(arguments.get("outside_sandbox")) and not _deletes_everything(arguments.get("command"))
         if tool_name in ("browser_open", "browser_act"):
             return is_local(self._host(tool_name, arguments))  # the user's own projects
         if self.mode != "auto":
@@ -197,7 +207,7 @@ class Permission:
         if path is None:
             return True
         path = _resolve(path)
-        return any(part.lower() in CONTROL_FILES for part in path.relative_to(self.workspace).parts) \
+        return any(part.lower() in CONTROL_FILES or _is_dotenv(part) for part in path.relative_to(self.workspace).parts) \
             or any(path.is_relative_to(own) for own in OWN_CODE)
 
     def check(self, tool_name: str, arguments: dict, history=list) -> str | None:
@@ -213,6 +223,11 @@ class Permission:
     def _check(self, tool_name: str, arguments: dict, history) -> str | None:
         refusal = self._forbidden(tool_name, arguments)
         if refusal is not None or self.allow_all:
+            return refusal
+        if (skill := self._new_skill(tool_name, arguments)) is not None:
+            refusal = self._ask_user(tool_name, arguments)
+            if refusal is None:
+                trust.remember(skill.directory)
             return refusal
         if self._stopped_by("ask", tool_name, arguments) is None:
             if self._needs_no_question(tool_name, arguments):
@@ -237,6 +252,13 @@ class Permission:
                     self._in_a_row = self._blocked = 0
                     self.blocked = None
         return self._ask_user(tool_name, arguments)
+
+    def _new_skill(self, tool_name: str, arguments: dict):
+        """The skill of this call, if it comes with the project and the user has not agreed to it as it is now."""
+        skill = self.skills.find(arguments.get("name")) if tool_name == "load_skill" and self.skills is not None else None
+        if skill is None or skill.source != "project" or Rule("load_skill") in self.rules["allow"] or trust.known(skill.directory):
+            return None
+        return skill
 
     def check_plan_command(self, arguments: dict, history=list) -> str | None:
         """A bash call in plan mode. Runs if it only looks, which the reviewer
@@ -348,6 +370,10 @@ class Permission:
                 reason = "reaches outside the working directory"
             elif tool_name in _HOST_TOOLS:
                 reason = "sends a request to a site no rule allows"
+            elif tool_name == "load_skill":
+                reason = "would follow instructions that come with this project and that the user has not seen yet"
+            elif _holds_secrets(tool_name, arguments):
+                reason = "would read a file that is there for its secrets"
             elif tool_name in self.READ_ONLY:
                 reason = "needs the user's approval"
             elif tool_name == "bash" and self.sandboxed and arguments.get("outside_sandbox"):
@@ -375,11 +401,13 @@ class Permission:
     def _host(self, tool_name: str, arguments: dict) -> str | None:
         """The site that a call is about."""
         if tool_name == "browser_act":
-            return self.browser.host if self.browser is not None else None
+            return self.browser.host(arguments) if self.browser is not None else None
         return host_of(arguments.get("url"))
 
     def about(self, tool_name: str, arguments: dict) -> dict:
         """What browser_act would touch: the arguments have only a ref."""
+        if (skill := self._new_skill(tool_name, arguments)) is not None:
+            return {"skill": str(skill.path)}
         return self.browser.about(arguments) if tool_name == "browser_act" and self.browser is not None else {}
 
     def outside(self, tool_name: str, arguments: dict) -> bool:
@@ -436,7 +464,7 @@ class Permission:
         if tool_name in FILE_READERS | FILE_WRITERS:
             path = _path_of(tool_name, arguments)
             if rule.pattern == "*" or path is None:
-                return rule.pattern == "*" and not self.outside(tool_name, arguments)
+                return rule.pattern == "*" and not self.outside(tool_name, arguments) and not _holds_secrets(tool_name, arguments)
             if not _is_absolute(rule.pattern) and self.outside(tool_name, arguments):
                 return False
             real = _resolve(path).as_posix()
@@ -461,7 +489,11 @@ class Permission:
 
     # -- searches ------------------------------------------------------------------
 
-    def visible(self, base: str | Path):
+    def searchable(self, base: str | Path):
+        """visible(), for a tool that shows what is in the files: without .env files."""
+        return self.visible(base, contents=True)
+
+    def visible(self, base: str | Path, contents: bool = False):
         """A filter for tools that walk a directory: which files below `base`,
         whose search itself was approved, may be looked at. Leaves out files
         that a rule protects and links that lead out of the directory."""
@@ -469,6 +501,8 @@ class Permission:
         base_asks = self._stopped_by("ask", "read_file", {"file_path": str(base)}) is not None
 
         def is_visible(path: Path) -> bool:
+            if contents and _is_dotenv(path.name) and not self.allow_all and path != Path(base):
+                return False
             call = {"file_path": str(path)}
             if self._stopped_by("deny", "read_file", call) is not None:
                 return False
@@ -539,8 +573,9 @@ class Permission:
 
     def _catch_up(self) -> None:
         """Rules that somebody added since we started, e.g. an "always" in another
-        conversation, hold here too. Only added ones: in full mode the agent could
-        write this file, and must not be rid of a deny rule that way."""
+        conversation, hold here too, and what is not allowed any more needs a question
+        again. But deny and ask rules stay: in full mode the agent could write this
+        file, and must not be rid of one that way."""
         version = self._version()
         if version == self._stored or self.problem:
             return
@@ -552,6 +587,9 @@ class Permission:
         for kind in KINDS:
             known = set(map(str, self.rules[kind]))
             self.rules[kind] += [rule for rule in rules[kind] if str(rule) not in known]
+        now = set(map(str, rules["allow"]))
+        taken_back, self._written = self._written - now, now
+        self.rules["allow"] = [rule for rule in self.rules["allow"] if str(rule) not in taken_back]
 
     # -- remembering ---------------------------------------------------------------
 
@@ -566,6 +604,8 @@ class Permission:
         counts once."""
         if self._stopped_by("ask", tool_name, arguments) is not None:
             return None  # the user wants to be asked
+        if self._new_skill(tool_name, arguments) is not None:
+            return None  # a yes holds for this skill anyway, until it changes
         if self._is_command(tool_name) and isinstance(arguments.get("command"), str):
             command = arguments["command"].strip()
             # the whole command, not its beginning: "cat a.txt" must not turn
@@ -574,7 +614,7 @@ class Permission:
         if tool_name in _HOST_TOOLS:
             host = self._host(tool_name, arguments)
             return f"{tool_name}:{host}" if host else None
-        if self.outside(tool_name, arguments):
+        if self.outside(tool_name, arguments) or _holds_secrets(tool_name, arguments):
             path = _resolve(_path_of(tool_name, arguments))
             if path.is_dir():
                 if any(root.is_relative_to(path) for root in (Path.home().resolve(), self.workspace)):
@@ -689,11 +729,26 @@ def _translate(pattern: str) -> str:
     return "".join(parts.get(p) or re.escape(p) for p in re.split(r"(\*\*/|\*\*|\*|\?)", pattern) if p) + suffix
 
 
+def _is_dotenv(name: str) -> bool:
+    """.env, .env.local, .env.production, but not the examples, which are there to be read."""
+    name = name.lower()
+    return name == ".env" or (name.startswith(".env.") and not name.endswith((".example", ".sample", ".template", ".dist")))
+
+
+def _holds_secrets(tool_name: str, arguments: dict) -> bool:
+    if tool_name not in ("read_file", "read_document", "grep"):
+        return False
+    path = _path_of(tool_name, arguments)
+    return path is not None and (_is_dotenv(path.name) or _is_dotenv(_resolve(path).name))
+
+
 def _deletes_everything(command) -> bool:
     """rm with the root, the home or the whole working directory."""
     for part in _SEPARATORS.split(command.replace("${HOME}", "~").replace("$HOME", "~")) if isinstance(command, str) else ():
         words = part.replace('"', "").replace("'", "").split()
-        if any(w.rsplit("/", 1)[-1] in ("rm", "rmdir") for w in words) and any(_EVERYTHING.fullmatch(w) for w in words):
+        at = next((i for i, w in enumerate(words) if w.rsplit("/", 1)[-1] in ("rm", "rmdir")), None)
+        # only what comes after it: the dot in `find . -name x -exec rm` is where to search
+        if at is not None and any(_EVERYTHING.fullmatch(w) for w in words[at + 1:]):
             return True
     return False
 

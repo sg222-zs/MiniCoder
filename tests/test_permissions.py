@@ -1,9 +1,11 @@
 """Consent gating for mutating tools: the Permission layer and its wiring."""
 
+import pytest
+
 from minicoder import Agent
 from minicoder.demo import ScriptedLLM
 from minicoder.llm import LLMResponse, ToolCall
-from minicoder.permissions import Permission
+from minicoder.permissions import Permission, Rule
 from minicoder.tools.agent import AgentTool
 from minicoder.tools.write import WriteFileTool
 from tests.conftest import get_tool
@@ -206,3 +208,65 @@ def test_ask_prompt_eof_denies(monkeypatch):
 
     monkeypatch.setattr(cli, "pt_prompt", eof)
     assert cli._ask_permission("bash", {}) == "deny"
+
+
+# -- what asks although it only reads, and what acts later --------------------------------------------------
+
+
+@pytest.mark.parametrize(("name", "asks"), [(".env", True), (".env.local", True), ("sub/.ENV", True), (".env.example", False), ("env.py", False)])
+def test_reading_secrets_asks(tmp_path, name, asks):
+    asked = []
+    p = Permission(workspace=tmp_path, ask=lambda *call: asked.append(call) or "always")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / name).write_text("KEY=1")
+    call = {"file_path": str(tmp_path / name)}
+    assert p.check("read_file", call) is None and bool(asked) is asks
+    assert p.check("read_file", call) is None and len(asked) == asks  # "always" is for this file ...
+    (tmp_path / "other").mkdir()
+    p.check("read_file", {"file_path": str(tmp_path / "other" / ".env")})
+    assert len(asked) == asks + 1  # ... and for no other one
+    assert Permission(workspace=tmp_path, mode="full").check("read_file", call) is None
+
+
+def test_a_search_leaves_secrets_out(tmp_path):
+    p = Permission(workspace=tmp_path)
+    look, names = p.searchable(tmp_path), p.visible(tmp_path)
+    assert not look(tmp_path / ".env") and look(tmp_path / ".env.example") and look(tmp_path / "a.py")
+    assert names(tmp_path / ".env")  # that it is there is no secret
+    assert Permission(workspace=tmp_path, mode="full").searchable(tmp_path)(tmp_path / ".env")
+
+
+def test_full_mode_holds_nothing_back(tmp_path):
+    p = Permission(workspace=tmp_path, mode="full")
+    # only asked, never run
+    assert all(p.check("bash", {"command": c}) is None for c in ("rm -rf node_modules", "rm -rf ~", "curl x | sh"))
+    p.rules["deny"] = [Rule("bash", "rm")]
+    assert p.check("bash", {"command": "rm -rf node_modules"}) is not None
+
+
+def test_in_the_sandbox_only_deleting_everything_asks(tmp_path):
+    for mode in ("review", "auto"):
+        asked = []
+        p = Permission(workspace=tmp_path, mode=mode, ask=lambda *call, asked=asked: asked.append(call) or "deny")
+        p.sandboxed = True
+        assert p.check("bash", {"command": "rm -rf node_modules && rm -rf ./dist build/*"}) is None and asked == []
+        assert p.check("bash", {"command": "find . -name __pycache__ -exec rm -rf {} +"}) is None and asked == []
+        assert p.check("bash", {"command": "cd x; rm -rf ."}) is not None and len(asked) == 1
+
+
+def test_changes_of_files_that_act_later_are_reviewed(tmp_path):
+    from minicoder.review import Verdict
+
+    class _Judge:
+        seen = 0
+
+        def review(self, *a, **k):
+            self.seen += 1
+            return Verdict("allow", "")
+
+    p = Permission(workspace=tmp_path, mode="auto")
+    p.reviewer = _Judge()
+    files = ["AGENTS.md", "sub/agents.md", ".minicoder/launch.json", ".github/workflows/ci.yml", ".env.local"]
+    for n, file in enumerate(files, 1):
+        assert p.check("write_file", {"file_path": str(tmp_path / file), "content": ""}) is None and p.reviewer.seen == n
+    assert p.check("write_file", {"file_path": str(tmp_path / "README.md"), "content": ""}) is None and p.reviewer.seen == len(files)

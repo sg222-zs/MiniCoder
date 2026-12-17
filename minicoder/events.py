@@ -12,10 +12,17 @@ that as plain dicts (see docs/mini桌面版方案.md section 4):
     reasoning_delta  text
     tool_started     call_id, name, arguments
     tool_finished    call_id, name, status, result, duration_ms, and attachments: pictures it opened
-    usage            one per model reply: token totals, cost, context share
+    usage            one per model reply: token totals, cost, how full the context is, the
+                     share that came from the service's cache (None: not reported), calls by purpose
     images_hidden    model, reason: the model gets a text instead of pictures
     page_checked     url, errors: the page in the browser was loaded again after changes. errors: new ones, or ""
-    turn_finished    turn_id, status, duration_ms, at (seconds since 1970), usage, and error if there was one
+    tasks_changed    tasks: the commands in the background, see BackgroundManager.describe()
+    compact_started  the conversation gets too long, or the user wants it shorter, see context.py
+    compact_finished status (done, nothing, failed, interrupted), error or None, before and after in tokens,
+                     summary: earlier messages are a summary now. Otherwise only old results were cleared
+    turn_finished    turn_id, status (done, max_rounds, cut_off, circling, interrupted, error), duration_ms, at (seconds since 1970), usage, and error if there was one.
+                     undo: the files it has changed can be taken back; `commands`: also those that commands
+                     have changed, or `problem`, why not
 
 serve.py adds its own (ready, approval_requested, ...) to the same stream.
 

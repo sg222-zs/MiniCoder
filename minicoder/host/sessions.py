@@ -8,9 +8,9 @@ is one protocol:
 to us
     {"type": "request", "id": 1, "method": "open_session", ...}    answered, see Client._methods
     {"type": "user_message", "session_id": "...", "text": "..."}   for the engine, see serve.py; also
-        approval_response, interrupt, set_plan_mode, set_mode, set_model and undo.
+        approval_response, interrupt, set_plan_mode, set_mode, set_model, undo, undo_turn, rewind, set_effort, compact, stop_task and side_question.
         set_model may name a `provider`, if the model is that of another service
-    {"type": "browser_input", "session_id": "...", "kind": "down", ...}   for its browser, see Tab.input
+    {"type": "browser_input", "session_id": "...", "tab": 1, "kind": "down", ...}   for a tab of its browser, see Tab.input
 
 from us
     connected   first of all: protocol, `last`, the conversation opened last, and cwd,
@@ -42,19 +42,22 @@ import threading
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
-from .. import attachments
+from .. import attachments, limits, trust
+from ..background import read_log
 from ..browser import chrome, servers
 from ..browser.chrome import BrowserError
 from ..browser.manager import Browser
+from ..effort import LEVELS, supported
 from ..llm import PRICING_FILE
 from ..session import _new_session_id, read_session
+from ..skills import SkillLoader
 from . import files, projects, providers, settings, worktrees
 from .changes import session_changes
-from .engine import Engine, coalesce, service_of, set_service
+from .engine import Engine, coalesce, effort_of, service_of, set_effort, set_service
 
 PROTOCOL_VERSION = 3
 MAX_IDLE = 4  # processes that wait although nobody looks; each takes about 60 MB
-FORWARDED = {"user_message", "approval_response", "interrupt", "set_plan_mode", "set_mode", "set_model", "undo"}
+FORWARDED = {"user_message", "approval_response", "interrupt", "set_plan_mode", "set_mode", "set_model", "undo", "undo_turn", "stop_task", "side_question", "rewind", "set_effort", "compact"}
 
 
 class Host:
@@ -113,7 +116,7 @@ class Host:
         cwd = await asyncio.to_thread(projects.resolve_folder, cwd)
         engine = self.sessions.setdefault(
             session_id, Engine(session_id, cwd, project, command=self._command, on_change=self.ring,
-                               settings=lambda: settings.environment(self._service_for(session_id)),
+                               settings=lambda: self._environment_for(session_id),
                                model=lambda saved: self._model_for(session_id, saved),
                                browser=lambda method, arguments: asyncio.to_thread(self.browser.call, session_id, method, arguments)))
         engine.watchers += 1  # until our caller watches it, or retire() would close it
@@ -209,6 +212,12 @@ class Host:
     async def show_file(self, session_id, path) -> dict:
         return await asyncio.to_thread(files.show, self.engine(session_id).cwd, path)
 
+    async def show_picture(self, session_id, path) -> str:
+        """As a data: URL."""
+        engine = self.engine(session_id)
+        kind, data = await asyncio.to_thread(files.picture, engine.cwd, path, attachments.folder(engine.session_id))
+        return f"data:{kind};base64,{base64.b64encode(data).decode()}"
+
     async def worktree(self, session_id) -> dict | None:
         record = await asyncio.to_thread(worktrees.find, self.engine(session_id).session_id)
         return await asyncio.to_thread(worktrees.status, record) if record is not None else None
@@ -239,6 +248,24 @@ class Host:
             return None
         return {"key": self.keys.get(found["id"]), **found}
 
+    def _environment_for(self, session_id: str) -> dict[str, str]:
+        effort = effort_of(session_id)
+        return {**settings.environment(self._service_for(session_id)), **({"MINICODER_EFFORT": effort} if effort is not None else {})}
+
+    async def set_effort(self, session_id, effort, model=None) -> bool:
+        """For this conversation. model: new ones with this one begin with the same."""
+        engine = self.engine(session_id)
+        if effort not in LEVELS:
+            raise ValueError("unknown effort")
+        if not await engine.send({"type": "set_effort", "effort": effort}):
+            return False
+        await asyncio.to_thread(set_effort, session_id, effort)
+        if isinstance(model, str) and model:
+            usual = {m: e for m, e in settings.read()["efforts"].items() if m != model}
+            await asyncio.to_thread(settings.save, {"efforts": {**usual, model: effort}})
+        engine.up_to_date()
+        return True
+
     def _service_for(self, session_id: str) -> dict | None:
         if session_id not in self._chosen and (chosen := service_of(session_id)):
             self._chosen[session_id] = chosen
@@ -262,7 +289,7 @@ class Host:
         command = {"type": "set_model", "model": model}
         if engine.provider != provider:
             command["service"] = {"api_key": service["key"], "base_url": service["endpoint"],
-                                  "protocol": service["protocol"], "auth": service["auth"]}
+                                  "protocol": service["protocol"], "auth": service["auth"], "context": service.get("context")}
         if not await engine.send(command):
             return False
         self._chosen[session_id] = provider
@@ -342,11 +369,14 @@ class Host:
             await asyncio.to_thread(providers.store_keys, self.keys)
 
     def _settings(self) -> dict:
-        store, environment = providers.read(), providers.from_environment()
+        store, environment, known = providers.read(), providers.from_environment(), limits.read_json(limits.FILE)
         listed = [*([environment] if environment and not store["hidden"] else []), *store["providers"]]
         active = providers.choose(store)
         shown = [{**{k: v for k, v in p.items() if k != "key"}, "key": bool(p.get("key") or self.keys.get(p["id"])),
                   "models": self._environment_models if p["id"] == providers.ENVIRONMENT else p["models"]} for p in listed]
+        for p in shown:  # how long each of its models can think. null: nobody knows
+            p["efforts"] = {m: supported(m, limits.recall(limits.key_of(p["endpoint"] or p["base_url"], m), known).get("efforts"))
+                            for m in dict.fromkeys([*p["models"], p["model"]]) if m}
         return {**settings.describe(), "providers": shown, "active": active and active["id"],
                 "hidden": bool(environment and store["hidden"])}
 
@@ -357,10 +387,20 @@ class Host:
         await asyncio.to_thread(settings.save, values)
         return await self.renew()
 
-    async def renew(self) -> dict:
+    async def rules(self) -> dict:
+        return await asyncio.to_thread(settings.rules)
+
+    async def remove_rule(self, kind, rule) -> dict:
+        """What was allowed is no longer, at once and everywhere. A conversation does not let go of what
+        was forbidden while it runs, see Permission._catch_up, so it has to start again."""
+        await asyncio.to_thread(settings.remove_rule, kind, rule)
+        busy = (await self.renew(force=True))["busy"] if kind != "allow" else 0
+        return {**await self.rules(), "busy": busy}
+
+    async def renew(self, force: bool = False) -> dict:
         """Open conversations go on with the new settings. Those that are busy
         keep the old ones until they are opened the next time: `busy`, how many."""
-        done = await asyncio.gather(*(e.renew() for e in self.sessions.values()), return_exceptions=True)
+        done = await asyncio.gather(*(e.renew(force) for e in self.sessions.values()), return_exceptions=True)
         self.ring()
         return {**await self.settings(), "busy": done.count(False)}
 
@@ -395,13 +435,13 @@ class Client:
             "open_session": self._open, "unwatch": self._unwatch, "close_session": self._close,
             "projects": host.projects, "remove_project": self._remove_project, "folders": self._folders,
             "changes": host.changes, "worktree": host.worktree, "remove_worktree": host.remove_worktree,
-            "branch": host.branch, "show_file": host.show_file, "find_files": self._find_files, "project_branch": self._project_branch,
-            "settings": host.settings, "save_settings": host.save_settings,
+            "branch": host.branch, "show_file": host.show_file, "show_picture": host.show_picture, "find_files": self._find_files, "list_folder": self._list_folder, "task_log": self._task_log, "project_branch": self._project_branch,
+            "settings": host.settings, "save_settings": host.save_settings, "rules": host.rules, "remove_rule": host.remove_rule,
             "activate_provider": host.activate_provider, "test_provider": host.test_provider, "refresh_models": host.refresh_models,
             "restore_environment": host.restore_environment,
             "browser_watch": self._browser_watch, "browser_go": self._browser_go, "browser_dialog": self._browser_dialog,
             "browser_copy": self._browser_copy, "browser_close": self._browser_close, "browser_forget": self._browser_forget,
-            "browser_pick": self._browser_pick, "server_options": self._server_options, "server_start": self._server_start,
+            "browser_pick": self._browser_pick, "browser_show": self._browser_show, "browser_picture": self._browser_picture, "skills": self._skills, "server_options": self._server_options, "server_start": self._server_start,
             "server_log": self._server_log, "server_stop": self._server_stop,
             "instructions": self._instructions, "save_instructions": self._save_instructions,
         }
@@ -475,7 +515,7 @@ class Client:
 
     def _look_away(self, session_id: str) -> None:
         with contextlib.suppress(BrowserError):  # it may be closed already
-            self._host.browser.tab(session_id).unwatch(self)
+            self._host.browser.unwatch(session_id, self)
 
     # -- what it wants ---------------------------------------------------------------
 
@@ -497,7 +537,9 @@ class Client:
         else:
             try:
                 command.pop("service", None)  # an address and a key: only we may say that
-                if kind == "set_model" and command.get("provider") is not None:
+                if kind == "set_effort":
+                    sent = await self._host.set_effort(session_id, command.get("effort"), command.get("model"))
+                elif kind == "set_model" and command.get("provider") is not None:
                     sent = await self._host.set_model(session_id, command.get("model"), command["provider"])
                 else:
                     sent = await self._host.engine(session_id).send(command)
@@ -548,17 +590,17 @@ class Client:
                 event = self._inputs.get_nowait()  # only the last place matters
             try:
                 session_id = self._host.engine(event.get("session_id")).session_id
-                found = await asyncio.to_thread(lambda event=event, id=session_id: self._host.browser.tab(id).input(event))
+                found = await asyncio.to_thread(lambda event=event, id=session_id: self._host.browser.tab(id, event.get("tab")).input(event))
             except (BrowserError, ValueError, KeyError, TypeError):
                 continue  # no page, or no sense: there is nobody to tell
             if found:
-                await self.send({"type": "browser_list", "session_id": session_id, **found})
+                await self.send({"type": "browser_list", "session_id": session_id, "tab": event.get("tab"), **found})
 
-    async def _browser_watch(self, session_id, on, width=0, height=0, scale=1) -> None:
+    async def _browser_watch(self, session_id, on, tab=None, width=0, height=0, scale=1) -> None:
         self._host.engine(session_id)
         if not on:
-            self._looking.discard(session_id)
-            await asyncio.to_thread(self._look_away, session_id)
+            with contextlib.suppress(BrowserError):  # it may be closed already
+                await asyncio.to_thread(lambda: self._host.browser.tab(session_id, tab).unwatch(self))
             return
         loop = asyncio.get_running_loop()
 
@@ -567,47 +609,75 @@ class Client:
                 loop.call_soon_threadsafe(send, picture)
 
         def send(picture: dict) -> None:
-            task = asyncio.ensure_future(self.send({"type": "browser_frame", "session_id": session_id, **picture}))
+            task = asyncio.ensure_future(self.send({"type": "browser_frame", "session_id": session_id, "tab": tab, **picture}))
             self._answers.add(task)
             task.add_done_callback(self._answers.discard)
 
         self._looking.add(session_id)
-        await asyncio.to_thread(lambda: self._host.browser.tab(session_id).watch(self, show, width, height, scale))
+        await asyncio.to_thread(lambda: self._host.browser.tab(session_id, tab).watch(self, show, width, height, scale))
 
-    async def _browser_go(self, session_id, action, url="") -> None:
+    async def _browser_go(self, session_id, action, url="", tab=None) -> None:
+        """tab: its number. To open an address also 0, a new one, or None, where it is open already or a new one."""
         self._host.engine(session_id)
-        await asyncio.to_thread(lambda: self._host.browser.tab(session_id, create=action == "open").go(action, url))
+        browser = self._host.browser
+        await asyncio.to_thread(lambda: browser.visit(session_id, url, tab) if action == "open" else browser.tab(session_id, tab).go(action))
 
-    async def _browser_dialog(self, session_id, accept, text="") -> None:
+    async def _browser_show(self, session_id, tab) -> None:
         self._host.engine(session_id)
-        await asyncio.to_thread(lambda: self._host.browser.tab(session_id).answer(accept is True, str(text)))
+        await asyncio.to_thread(self._host.browser.show, session_id, tab)
 
-    async def _browser_copy(self, session_id) -> str:
+    async def _browser_picture(self, session_id, tab=None, x=0, y=0, width=0, height=0) -> str:
+        """What is in sight of the page, or a part of it: a JPEG in base64."""
         self._host.engine(session_id)
-        return await asyncio.to_thread(lambda: self._host.browser.tab(session_id).selection())
+        return await asyncio.to_thread(lambda: self._host.browser.tab(session_id, tab).picture(x, y, width, height))
 
-    async def _browser_close(self, session_id) -> None:
+    async def _browser_dialog(self, session_id, accept, text="", tab=None) -> None:
         self._host.engine(session_id)
-        self._looking.discard(session_id)
-        await asyncio.to_thread(self._host.browser.close_tab, session_id)
+        await asyncio.to_thread(lambda: self._host.browser.tab(session_id, tab).answer(accept is True, str(text)))
+
+    async def _browser_copy(self, session_id, tab=None) -> str:
+        self._host.engine(session_id)
+        return await asyncio.to_thread(lambda: self._host.browser.tab(session_id, tab).selection())
+
+    async def _browser_close(self, session_id, tab) -> None:
+        self._host.engine(session_id)
+        await asyncio.to_thread(self._host.browser.close_tab, session_id, tab)
 
     async def _browser_forget(self) -> None:
         await asyncio.to_thread(self._host.browser.forget)
 
-    async def _browser_pick(self, session_id, x, y) -> dict | None:
+    async def _browser_pick(self, session_id, x, y, tab=None) -> dict | None:
         self._host.engine(session_id)
-        return await asyncio.to_thread(lambda: self._host.browser.tab(session_id).pick(x, y))
+        return await asyncio.to_thread(lambda: self._host.browser.tab(session_id, tab).pick(x, y))
+
+    async def _skills(self, session_id=None, project=None) -> list[dict]:
+        """What the user can start with /name."""
+        if not settings.describe()["values"]["skills"]:
+            return []
+        where = self._host.engine(session_id).cwd if session_id is not None else projects.resolve_folder(project)
+        found = await asyncio.to_thread(SkillLoader, where)
+        return [{"name": s.name, "description": s.description, "source": s.source} for s in found.skills.values()]
 
     async def _server_options(self, session_id) -> list[dict]:
-        found = await asyncio.to_thread(servers.options, self._host.engine(session_id).cwd)
-        return [{k: o[k] for k in ("name", "command", "port")} for o in found]
+        """new: it is from a file of the project that the user has not agreed to yet, see trust.py"""
+        cwd = self._host.engine(session_id).cwd
+        found = await asyncio.to_thread(servers.options, cwd)
+        file = servers.config_file(cwd)
+        new = file is not None and not trust.known(file)
+        return [{**{k: o[k] for k in ("name", "command", "port")}, "new": new} for o in found]
 
-    async def _server_start(self, session_id, name) -> dict:
+    async def _server_start(self, session_id, name, agreed: bool = False) -> dict:
         """One of the options, by its name: the page cannot say what is run."""
-        found = await asyncio.to_thread(servers.options, self._host.engine(session_id).cwd)
+        cwd = self._host.engine(session_id).cwd
+        found = await asyncio.to_thread(servers.options, cwd)
         chosen = next((o for o in found if o["name"] == name), None)
         if chosen is None:
             raise ValueError(f"there is no server {name!r} here")
+        file = servers.config_file(cwd)
+        if file is not None and not trust.known(file):
+            if agreed is not True:
+                raise ValueError(f"{file} is new or has changed, so somebody has to agree to its commands first")
+            trust.remember(file)
         started = await asyncio.to_thread(lambda: self._host.browser.servers.start(
             session_id, chosen["command"], chosen["cwd"], chosen["port"], chosen["env"]))
         await self._browser_go(session_id, "open", started.url)
@@ -649,6 +719,14 @@ class Client:
 
     async def _find_files(self, query, session_id=None, project=None) -> list[str]:
         return await asyncio.to_thread(files.find, await self._folder(session_id, project), query)
+
+    async def _list_folder(self, session_id, path="") -> list[dict]:
+        return await asyncio.to_thread(files.folder, self._host.engine(session_id).cwd, path)
+
+    async def _task_log(self, session_id, task_id) -> str:
+        """What a command in the background has said so far: its beginning and its end."""
+        file = self._host.engine(session_id).task_logs.get(task_id)
+        return await asyncio.to_thread(read_log, Path(file), 2000, 20_000) if file else ""
 
     async def _project_branch(self, project) -> str | None:
         return await asyncio.to_thread(worktrees.branch, await self._folder(None, project))

@@ -1,13 +1,17 @@
+import { setLanguage, t } from "../i18n.ts";
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { app, NEW, NO_FILES, useApp, useSession } from "../store.ts";
+import { app, NEW, NO_FILES, useApp, useSession, type Prefs } from "../store.ts";
 import type { Session } from "../state.ts";
-import { Dialog, Icon } from "./bits.tsx";
+import { Aside } from "./Aside.tsx";
+import { Dialog, Icon, type IconName } from "./bits.tsx";
 import { Composer } from "./Composer.tsx";
+import { Divider } from "./Divider.tsx";
 import { Folders } from "./Folders.tsx";
 import { Approvals, Log } from "./Log.tsx";
 import { Overview } from "./Overview.tsx";
-import { Panel } from "./Panel.tsx";
+import { Panel, Tabs } from "./Panel.tsx";
 import { Place } from "./Place.tsx";
+import { Rewind } from "./Rewind.tsx";
 import { Settings } from "./Settings.tsx";
 import { Sidebar } from "./Sidebar.tsx";
 
@@ -22,21 +26,32 @@ function useMedia(query: string): boolean {
   }, () => matchMedia(query).matches);
 }
 
+/** Drawn anew in another language, with everything in it. */
 export function Window() {
+  const language = useApp((s) => s.prefs.language);
+  setLanguage(language); // here and not in an effect: what is drawn below needs it already
+  useEffect(() => {
+    document.documentElement.lang = language === "zh" ? "zh-CN" : "en";
+    app.shell?.setLanguage(language);
+  }, [language]);
+  return <Frame key={language} />;
+}
+
+function Frame() {
   const view = useApp((s) => s.view), session = useSession(), prefs = useApp((s) => s.prefs), dialog = useApp((s) => s.dialog);
-  const files = useApp((s) => s.files[s.view]) ?? NO_FILES, panel = useApp((s) => s.panel);
+  const files = useApp((s) => s.files[s.view]) ?? NO_FILES, panel = useApp((s) => s.panel), opened = useApp((s) => s.opened);
   const back = useApp((s) => s.back.length > 0), forward = useApp((s) => s.forward.length > 0);
   const wide = useMedia(WIDE), roomy = useMedia(ROOMY);
   const [search, setSearch] = useState<string | null>(null), [drawer, setDrawer] = useState(false);
 
   const panelOpen = Boolean(session) && panel !== null, large = useApp((s) => s.large) && panelOpen;
   const sidebar = roomy ? prefs.sidebar : drawer;
-  const togglePanel = () => app.set({ panel: panelOpen ? null : files.all.length || !session?.todos.length ? "changes" : "plan" });
+  const togglePanel = () => (panelOpen ? app.set({ panel: null }) : app.openTab(opened.at(-1) ?? (files.all.length ? "changes" : session?.todos.length ? "plan" : "start")));
   const toggleSidebar = () => (roomy ? app.setPrefs({ sidebar: !prefs.sidebar }) : setDrawer(!drawer));
   const find = () => { if (!sidebar) toggleSidebar(); setSearch((s) => s ?? ""); };
 
   useEffect(() => setDrawer(false), [view]);
-  useEffect(() => { document.documentElement.dataset.theme = prefs.theme; }, [prefs.theme]);
+  useEffect(() => look(document.documentElement, prefs), [prefs]);
   useTitle(session);
   useDrop();
   useShortcuts({ togglePanel, toggleSidebar, search: find });
@@ -45,37 +60,58 @@ export function Window() {
     <>
       <header className="top" onMouseDown={moveWindow}>
         <span className="brand" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M3.5 4.500 7 8l-3.500 3.500M8.500 11.500h4" /></svg></span>
-        <button type="button" className="quiet" aria-label="侧栏" aria-expanded={sidebar} title="侧栏（Ctrl+B）" onClick={toggleSidebar}><Icon name="sidebar" /></button>
-        <button type="button" className="quiet" aria-label="后退" title="上一个看过的对话" disabled={!back} onClick={() => app.travel(-1)}><Icon name="back" /></button>
-        <button type="button" className="quiet" aria-label="前进" title="下一个看过的对话" disabled={!forward} onClick={() => app.travel(1)}><Icon name="forward" /></button>
-        <button type="button" className="quiet" aria-label="搜索对话" aria-pressed={search !== null} title="搜索对话（Ctrl+K）" onClick={() => (search === null ? find() : setSearch(null))}><Icon name="search" /></button>
+        <button type="button" className="quiet" aria-label={t`侧栏`} aria-expanded={sidebar} title={t`侧栏（Ctrl+B）`} onClick={toggleSidebar}><Icon name="sidebar" /></button>
+        <button type="button" className="quiet" aria-label={t`后退`} title={t`上一个看过的对话`} disabled={!back} onClick={() => app.travel(-1)}><Icon name="back" /></button>
+        <button type="button" className="quiet" aria-label={t`前进`} title={t`下一个看过的对话`} disabled={!forward} onClick={() => app.travel(1)}><Icon name="forward" /></button>
+        <button type="button" className="quiet" aria-label={t`搜索对话`} aria-pressed={search !== null} title={t`搜索对话（Ctrl+K）`} onClick={() => (search === null ? find() : setSearch(null))}><Icon name="search" /></button>
         {session && <Heading session={session} />}
         <span className="space" />
         {session && wide && !panelOpen && (
-          <button type="button" className="quiet" aria-label="概览" aria-pressed={prefs.overview} title="概览" onClick={() => app.setPrefs({ overview: !prefs.overview })}><Icon name="overview" /></button>
+          <button type="button" className="quiet" aria-label={t`概览`} aria-pressed={prefs.overview} title={t`概览`} onClick={() => app.setPrefs({ overview: !prefs.overview })}><Icon name="overview" /></button>
         )}
-        {session && (
-          <button type="button" className="quiet" aria-label="改动和计划" aria-expanded={panelOpen} title="改动和计划（Ctrl+J）" onClick={togglePanel}>
-            {files.all.length > 0 && !panelOpen && !(wide && prefs.overview) && <small>{files.all.length} 个文件有改动</small>}<Icon name="panel" />
-          </button>
-        )}
-        {framed() && <Controls />}
+        <div className="shelf" data-open={panelOpen || undefined}>
+          {panelOpen && session && <Tabs session={session} />}
+          {panelOpen && <span className="space" />}
+          {panelOpen && <button type="button" className="quiet" aria-label={large ? t`还原` : t`放大`} title={large ? t`还原` : t`放大`} onClick={() => app.set({ large: !large })}><Icon name={large ? "small" : "large"} /></button>}
+          {session && (
+            <button type="button" className="quiet" aria-label={t`右侧面板`} aria-expanded={panelOpen} title={panelOpen ? t`收起（Ctrl+J）` : t`改动、文件、浏览器和计划（Ctrl+J）`} onClick={togglePanel}>
+              {files.all.length > 0 && !panelOpen && !(wide && prefs.overview) && <small>{t`${files.all.length} 个文件有改动`}</small>}<Icon name="panel" />
+            </button>
+          )}
+          {framed() && <Controls />}
+        </div>
       </header>
       <div className="middle">
         <Sidebar search={search} onSearch={setSearch} hidden={!sidebar} />
+        {roomy && sidebar && <Divider of="sidebarWidth" />}
         {!roomy && drawer && <div className="veil" onClick={() => setDrawer(false)} />}
         <div className="stage">
           <main hidden={large}>{view === NEW ? <NewChat /> : <Conversation session={session} />}</main>
           {session && wide && prefs.overview && !panelOpen && <Overview session={session} />}
-          {panelOpen && session && <Panel key={session.id} session={session} onClose={togglePanel} />}
+          {panelOpen && session && !large && <Divider of="panelWidth" />}
+          {panelOpen && session && <Panel key={session.id} session={session} />}
         </div>
       </div>
       {dialog === "settings" && <Settings />}
       {dialog === "folders" && <Folders />}
+      <Rewind />
       <Confirm />
       <Toast />
     </>
   );
+}
+
+/** How everything looks is up to style.css; these are its knobs. */
+function look({ dataset, style }: HTMLElement, { theme, contrast, tint, size, font, mono }: Prefs): void {
+  dataset.theme = theme;
+  dataset.contrast = contrast;
+  dataset.tint = tint;
+  style.fontSize = `${(16 * size) / 15}px`; // all sizes of text are in rem, and the usual text has 15/16 of one
+  const named = (name: string) => (name.trim() ? `"${name.trim().replace(/["\\]/g, "")}"` : "");
+  for (const [knob, name] of [["--font", font], ["--font-mono", mono]] as const) {
+    if (named(name)) style.setProperty(knob, named(name));
+    else style.removeProperty(knob);
+  }
 }
 
 /** In the desktop window this bar is the title bar too. macOS keeps its own. */
@@ -90,9 +126,9 @@ function moveWindow(e: React.MouseEvent): void {
 function Controls() {
   return (
     <div className="controls">
-      <button type="button" className="quiet" aria-label="最小化" onClick={() => app.shell!.window("minimize")}><Icon name="minimize" /></button>
-      <button type="button" className="quiet" aria-label="最大化" onClick={() => app.shell!.window("maximize")}><Icon name="maximize" /></button>
-      <button type="button" className="quiet close" aria-label="关闭窗口" onClick={() => app.shell!.window("close")}><Icon name="close" /></button>
+      <button type="button" className="quiet" aria-label={t`最小化`} onClick={() => app.shell!.window("minimize")}><Icon name="minimize" /></button>
+      <button type="button" className="quiet" aria-label={t`最大化`} onClick={() => app.shell!.window("maximize")}><Icon name="maximize" /></button>
+      <button type="button" className="quiet close" aria-label={t`关闭窗口`} onClick={() => app.shell!.window("close")}><Icon name="close" /></button>
     </div>
   );
 }
@@ -108,11 +144,13 @@ function Heading({ session }: { session: Session }) {
 }
 
 function Conversation({ session }: { session: Session | undefined }) {
+  const aside = useApp((s) => s.aside);
   return (
     <>
-      {session ? <Log session={session} /> : <div className="scroll"><p className="status working opening">正在打开…</p></div>}
+      {session ? <Log session={session} /> : <div className="scroll"><p className="status working opening">{t`正在打开…`}</p></div>}
       <div className="bottom">
         <Notices />
+        {session && aside && <Aside session={session} />}
         {session && <Approvals session={session} />}
         <Composer />
       </div>
@@ -120,18 +158,29 @@ function Conversation({ session }: { session: Session | undefined }) {
   );
 }
 
+/** To begin with. They fill the field and are sent by the user */
+const IDEAS: [IconName, string, string][] = [
+  ["book", "了解这个项目", "带我读一遍这个项目：它做什么，怎么组织的，先看哪几个文件。"],
+  ["pulse", "找出一个问题", "运行这个项目的测试或构建，找出问题，说明原因，然后修好。"],
+  ["globe", "做一个网页", "做一个网页，内容是：\n"],
+  ["plan", "先写计划", "先不要改动，给我一个计划：\n"],
+];
+
 function NewChat() {
   const settings = useApp((s) => s.settings);
   return (
     <>
       <div className="fresh">
         <Mark />
-        <h1>今天想做点什么？</h1>
+        <h1>{t`今天想做点什么？`}</h1>
+        <div className="ideas">
+          {IDEAS.map(([icon, name, text]) => <button key={name} type="button" onClick={() => { app.edit(NEW, { text: t(text) }); app.focusField(); }}><Icon name={icon} /><span>{t(name)}</span></button>)}
+        </div>
       </div>
       <div className="bottom">
         <Notices />
         {settings && !settings.providers.some((p) => p.key) && (
-          <p className="hint">还没有可用的模型。<button type="button" onClick={() => app.openSettings("models")}>添加供应商</button></p>
+          <p className="hint">{t`还没有可用的模型。`}<button type="button" onClick={() => app.openSettings("models")}>{t`添加供应商`}</button></p>
         )}
         <Composer><Place /></Composer>
       </div>
@@ -145,24 +194,24 @@ function Notices() {
   const connection = useApp((s) => s.connection), notice = useApp((s) => s.notice), session = useSession();
   const settings = () => app.openSettings("models");
   switch (connection.state) {
-    case "lost": return <Notice text="和本地服务的连接断开了，正在重连。如果它已经退出，请在终端里重新运行 minicoder-web。" />;
-    case "refused": return <Notice text="访问令牌无效。请使用终端里 minicoder-web 打印的完整地址重新打开。" />;
-    case "no-token": return <Notice text="缺少访问令牌。请使用终端里 minicoder-web 打印的完整地址打开。" />;
+    case "lost": return <Notice text={t`和本地服务的连接断开了，正在重连。如果它已经退出，请在终端里重新运行 minicoder-web。`} />;
+    case "refused": return <Notice text={t`访问令牌无效。请使用终端里 minicoder-web 打印的完整地址重新打开。`} />;
+    case "no-token": return <Notice text={t`缺少访问令牌。请使用终端里 minicoder-web 打印的完整地址打开。`} />;
     case "ended":
       return (
-        <Notice text={`后台退出了${connection.code === null ? "" : `（退出码 ${connection.code}）`}。${connection.stderr && `\n${connection.stderr}`}`}>
-          <button type="button" onClick={() => app.shell?.restart()}>重新启动</button>
+        <Notice text={t`后台退出了${connection.code === null ? "" : t`（退出码 ${connection.code}）`}。${connection.stderr && `\n${connection.stderr}`}`}>
+          <button type="button" onClick={() => app.shell?.restart()}>{t`重新启动`}</button>
         </Notice>
       );
   }
   if (session?.stopped) {
     const { code, stderr } = session.stopped;
     if (/No API key found/.test(stderr)) {
-      return <Notice text="还没有可用的 API Key，所以没能开始。添加供应商以后会自动继续，写好的消息还在。"><button type="button" onClick={settings}>打开设置</button></Notice>;
+      return <Notice text={t`还没有可用的 API Key，所以没能开始。添加供应商以后会自动继续，写好的消息还在。`}><button type="button" onClick={settings}>{t`打开设置`}</button></Notice>;
     }
     return (
-      <Notice text={`这个对话的进程退出了（退出码 ${code}）。${stderr && `\n${stderr}`}`}>
-        <button type="button" onClick={() => app.restart(session.id)}>重新启动</button>
+      <Notice text={t`这个对话的进程退出了（退出码 ${code}）。${stderr && `\n${stderr}`}`}>
+        <button type="button" onClick={() => app.restart(session.id)}>{t`重新启动`}</button>
       </Notice>
     );
   }
@@ -205,7 +254,7 @@ function useTitle(session: Session | undefined): void {
   const waits = useApp((s) => s.listing.some((l) => l.status === "waiting"));
   const current = useApp(() => app.project());
   const name = (session?.project ?? current ?? "").split(/[\\/]/).pop();
-  const title = (waits ? "等待确认 · " : session?.running ? "运行中 · " : "") + (name || "MiniCoder");
+  const title = (waits ? t`等待确认 · ` : session?.running ? t`运行中 · ` : "") + (name || "MiniCoder");
   useEffect(() => { document.title = title; }, [title]);
 }
 

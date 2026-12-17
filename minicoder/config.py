@@ -7,6 +7,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from .effort import LEVELS, choice
 from .permissions import MODES
 
 API_KEYS = ("MINICODER_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY")
@@ -66,6 +67,13 @@ def _choice(name: str, default: str, allowed: tuple[str, ...]) -> str:
     return value
 
 
+def _level(name: str) -> str:
+    level = choice(os.getenv(name) or "")
+    if level not in ("", *LEVELS):
+        raise ValueError(f"{name} must be one of: {', '.join(LEVELS)}")
+    return level
+
+
 def _positive_int(name: str, default: int) -> int:
     raw = (os.getenv(name) or "").strip()
     if not raw:
@@ -88,9 +96,13 @@ class Config:
     model: str = "gpt-5.5"
     api_key: str = ""
     base_url: str | None = None
-    max_tokens: int = 4096
+    # how long one reply may be, and how long in a second try if a tool call did not fit
+    max_tokens: int = 32_000
+    larger_output: int | None = 64_000
     temperature: float = 0.0
-    max_context_tokens: int = 128_000
+    effort: str = ""  # how long the model thinks, see effort.py. "": nothing was chosen
+    max_context_tokens: int = 512_000  # or what the model takes, if that is less
+    model_context: int | None = None  # what it takes, if the user knows. None: the service will tell, see limits.py
     provider: str = "openai"
     # how the service is spoken to, and how it wants to see the key
     protocol: str = "openai"  # openai | anthropic
@@ -111,9 +123,7 @@ class Config:
     # B: cross-session memory (recall every turn; extract only in the REPL)
     memory: bool = False
     # E: skills catalog in the system prompt, full SKILL.md via load_skill
-    skills: bool = False
-    # G: in a batch of tool calls, only neighbouring read-only ones run in parallel
-    safe_parallel: bool = False
+    skills: bool = True
     # F: bash accepts run_in_background; results arrive as notices
     background: bool = False
     # I: save the conversation after every turn, always under the same session ID
@@ -145,9 +155,13 @@ class Config:
             api_key=api_key,
             # ours first, as for the key: the two belong together
             base_url=os.getenv("MINICODER_BASE_URL") or os.getenv("OPENAI_BASE_URL"),
-            max_tokens=int(os.getenv("MINICODER_MAX_TOKENS", "4096")),
+            max_tokens=_positive_int("MINICODER_MAX_TOKENS", 32_000),
+            # whoever sets a limit means it
+            larger_output=None if (os.getenv("MINICODER_MAX_TOKENS") or "").strip() else 64_000,
             temperature=float(os.getenv("MINICODER_TEMPERATURE", "0")),
-            max_context_tokens=int(os.getenv("MINICODER_MAX_CONTEXT", "128000")),
+            effort=_level("MINICODER_EFFORT"),
+            max_context_tokens=_positive_int("MINICODER_MAX_CONTEXT", 512_000),
+            model_context=_positive_int("MINICODER_MODEL_CONTEXT", 0) or None,
             provider=os.getenv("MINICODER_PROVIDER", "openai"),
             protocol=(protocol := _choice("MINICODER_PROTOCOL", "openai", ("openai", "anthropic"))),
             auth=_choice("MINICODER_AUTH", "x-api-key" if protocol == "anthropic" else "bearer", ("bearer", "x-api-key")),
@@ -167,8 +181,7 @@ class Config:
             judge_model=(os.getenv("MINICODER_JUDGE_MODEL") or "").strip() or None,
             review_model=(os.getenv("MINICODER_REVIEW_MODEL") or "").strip() or None,
             memory=_flag("MINICODER_MEMORY"),
-            skills=_flag("MINICODER_SKILLS"),
-            safe_parallel=_flag("MINICODER_SAFE_PARALLEL"),
+            skills=(os.getenv("MINICODER_SKILLS") or "1").strip() != "0",
             background=_flag("MINICODER_BACKGROUND"),
             autosave=_flag("MINICODER_AUTOSAVE"),
             project_doc=_flag("MINICODER_PROJECT_DOC"),

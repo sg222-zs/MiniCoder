@@ -2,6 +2,7 @@
 // desktop window has the Rust shell, which holds the pipe to minicoder-host. The
 // rest of the page uses only what is declared here, so it is the same for both,
 // and a test can put something else in its place.
+import type { Language } from "./i18n.ts";
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import type { Attachment, Command, HostMessage, Method, Methods, ProviderForm, SavedProvider, Settings } from "./protocol.ts";
 
@@ -37,6 +38,8 @@ export interface Shell {
   reveal(path: string): void;
   /** how many conversations a closed window would interrupt */
   setBusy(count: number): void;
+  /** for its own dialogs */
+  setLanguage(language: Language): void;
   restart(): void;
   /** the bar of the page takes the place of the title bar, except on macOS */
   window(action: "minimize" | "maximize" | "close" | "drag"): void;
@@ -172,6 +175,7 @@ export class DesktopTransport extends Transport {
     notify: (title, body, sessionId) => void invoke("notify", { title, body, sessionId }).catch(console.warn),
     openLink: (url) => void invoke("open_link", { url }).catch(console.warn),
     reveal: (path) => void invoke("reveal", { path }).catch(console.warn),
+    setLanguage: (language) => void invoke("set_language", { language }).catch(console.warn),
     setBusy: (count) => void invoke("set_busy", { count }).catch(console.warn),
     restart: () => this.connect(),
     window: (action) => void invoke("window_action", { action }).catch(console.warn),

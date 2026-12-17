@@ -63,7 +63,7 @@ def test_pre_hook_fires_before_plan_mode_and_its_reason_wins(tmp_path):
     agent.plan_mode = True
 
     agent.chat("go")
-    result = agent.messages[2]
+    result = agent.messages[3]
     assert result["tool_call_id"] == "c1"
     assert result["content"] == "Blocked by hook: hook says no"
     assert not (tmp_path / "a.txt").exists()
@@ -102,7 +102,7 @@ def test_a_hook_can_veto_a_read_only_tool(tmp_path):
     )
 
     agent.chat("go")
-    assert agent.messages[2]["content"] == "Blocked by hook: no grep today"
+    assert agent.messages[3]["content"] == "Blocked by hook: no grep today"
 
 
 def test_post_hook_observes_only_calls_that_actually_executed(tmp_path):

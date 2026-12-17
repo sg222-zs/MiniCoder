@@ -111,12 +111,11 @@ def test_parallel_calls_report_as_each_one_ends():
 
 
 @pytest.mark.parametrize("batch", [("read_file",), ("read_file", "read_file", "grep")])
-@pytest.mark.parametrize("safe_parallel", [False, True])
-def test_interrupted_calls_are_closed(batch, safe_parallel):
+def test_interrupted_calls_are_closed(batch):
     def interrupt(tag):
         raise KeyboardInterrupt
 
-    agent, events = run([calls(*batch)], [_Tool(action=interrupt), _Tool("grep")], safe_parallel=safe_parallel)
+    agent, events = run([calls(*batch)], [_Tool(action=interrupt), _Tool("grep")])
     assert events[-1]["status"] == "interrupted"
     assert {e["status"] for e in events if e["type"] == "tool_finished"} <= {"interrupted", "ok"}
     answered = {m["tool_call_id"] for m in agent.messages if m["role"] == "tool"}

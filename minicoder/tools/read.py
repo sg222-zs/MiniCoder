@@ -4,7 +4,10 @@ from pathlib import Path
 from typing import ClassVar
 
 from ..attachments import ToolResult, open_image
+from ..context import _approx_tokens, shorten
 from .base import Tool
+
+MAX_TOKENS = 24_000  # of one call, a little less than any result may have (outputs.py)
 
 
 class ReadFileTool(Tool):
@@ -26,7 +29,7 @@ class ReadFileTool(Tool):
             },
             "limit": {
                 "type": "integer",
-                "description": "Max lines to read. Default 2000.",
+                "description": "Max lines to read. Default 2000. Fewer are shown if they are very long.",
             },
         },
         "required": ["file_path"],
@@ -56,9 +59,15 @@ class ReadFileTool(Tool):
             chunk = lines[start : start + limit]
             numbered = [f"{start + i + 1}\t{ln}" for i, ln in enumerate(chunk)]
             result = "\n".join(numbered)
+            while (tokens := _approx_tokens(result)) > MAX_TOKENS and len(numbered) > 1:
+                numbered = numbered[:max(1, int(len(numbered) * MAX_TOKENS / tokens * 0.95))]
+                result = "\n".join(numbered)
+            if tokens > MAX_TOKENS:  # a single line: a minified file, or data
+                result = shorten(result, len(result) * MAX_TOKENS // tokens, "This line is too long, search it with grep or a command")
 
-            if total > start + limit:
-                result += f"\n... ({total} lines total, showing {start+1}-{start+len(chunk)})"
+            end = start + len(numbered)
+            if total > end:
+                result += f"\n... ({total} lines total, showing {start+1}-{end}. Go on with offset={end+1})"
             return result or "(empty file)"
         except Exception as e:  # noqa: BLE001
             # boundary: the agent gets an error string, not a traceback

@@ -149,10 +149,10 @@ def test_messages_run_in_order_and_end_of_stdin_lets_them_finish():
 
 
 def test_eight_parallel_tools_never_mix_their_lines():
-    big = [_Tool("read_file", lambda tag: f"{tag}\n中文" * 20_000)]  # far larger than a pipe buffer
+    big = [_Tool("read_file", lambda tag: f"{tag}\n中文" * 9_000)]  # far larger than a pipe buffer
     _, events = serve([calls(*["read_file"] * 8), LLMResponse(content="ok")], lambda c: c.say(), big)
     results = {e["call_id"]: e["result"] for e in events if e["type"] == "tool_finished"}
-    assert results == {f"c{i}": f"{i}\n中文" * 20_000 for i in range(8)}
+    assert results == {f"c{i}": f"{i}\n中文" * 9_000 for i in range(8)}
 
 
 def test_bad_commands_are_reported_and_survived():
@@ -190,6 +190,44 @@ def test_a_failed_turn_does_not_end_the_session():
 
     _, events = serve([], client)
     assert statuses(events) == ["error"]
+
+
+@posix_signals
+def test_compact_on_request_and_stopped_halfway():
+    asked = threading.Event()
+
+    class Slow(ScriptedLLM):
+        def chat(self, messages, **kwargs):
+            if "getting too long" in str(messages[-1]["content"]) and not asked.is_set():
+                asked.set()
+                time.sleep(20)
+            return super().chat(messages=messages, **kwargs)
+
+    def client(c):
+        c.send("compact")
+        assert c.wait("compact_finished")["status"] == "nothing"
+        c.say("word " * 2000)
+        c.wait("turn_finished")
+        c.send("compact")
+        assert asked.wait(10)
+        c.send("interrupt")
+        stopped = c.wait("compact_finished")
+        assert stopped["status"] == "interrupted" and stopped["before"] == stopped["after"]
+        c.send("compact")
+        done = c.wait("compact_finished")
+        assert done["status"] == "done" and done["summary"]
+        c.send("compact")  # nothing new was said
+        assert c.wait("compact_finished")["status"] == "nothing"
+        c.say("word " * 2000)
+        c.wait("turn_finished")
+        c.send("compact")  # there is no reply left in the script
+        failed = c.wait("compact_finished")
+        assert failed["status"] == "failed" and failed["error"] and failed["before"] == failed["after"]
+
+    agent, events = serve([], client, llm=Slow([LLMResponse(content="long " * 2000), LLMResponse(content="## Goal"), LLMResponse(content="x")]))
+    assert agent.context.has_summary_prefix(agent.messages)
+    kinds = [e["type"] for e in events]
+    assert kinds.count("compact_started") == kinds.count("compact_finished") == 5
 
 
 # -- approvals ---------------------------------------------------------------------
@@ -275,15 +313,15 @@ def test_interrupt_an_approval_then_carry_on(batch):
     assert agent.messages[-1]["content"] == "fine"
 
 
-@pytest.mark.parametrize("count", [1, 3, 12])  # 12: more than the pool runs at once
-def test_interrupt_kills_running_commands_and_their_children(count, tmp_path):
+@pytest.mark.parametrize("count", [1, 3])
+def test_interrupt_kills_the_running_command_and_its_children(count, tmp_path):
     runner = InterruptibleRunner(HostRunner())
     commands = [f"touch {tmp_path}/s{i}; (sleep 2; touch {tmp_path}/late{i}) & wait" for i in range(count)]
     began = []
 
     def client(c):
         c.say("one")
-        while len(list(tmp_path.glob("s*"))) < min(count, 8):
+        while len(list(tmp_path.glob("s*"))) < 1:
             time.sleep(0.01)
         began.append(time.monotonic())
         c.send("interrupt")
@@ -296,7 +334,7 @@ def test_interrupt_kills_running_commands_and_their_children(count, tmp_path):
     assert began[1] - began[0] < 1.5
     assert statuses(events) == ["interrupted", "done"]
     assert statuses(events, "tool_finished") == ["interrupted"] * count + ["ok"]
-    assert len(list(tmp_path.glob("s*"))) <= 8  # queued commands never started
+    assert len(list(tmp_path.glob("s*"))) == 1  # they run one after another, and the others never started
     time.sleep(max(0, 2.3 - (time.monotonic() - began[0])))
     assert not list(tmp_path.glob("late*"))
 

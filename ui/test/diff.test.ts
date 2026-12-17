@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { rows, withComments } from "../src/diff.ts";
+import { apart, rows, withComments, withMarks, type Row } from "../src/diff.ts";
 import { segments, shorten, summary } from "../src/tools.ts";
 import type { Item } from "../src/state.ts";
 
@@ -42,4 +42,14 @@ test("neighbouring calls are one line, also with thoughts between them", () => {
   if (steps.type !== "steps") throw new Error();
   expect(steps.items).toHaveLength(5);
   expect(summary(steps.tools)).toBe("看了 2 个文件，运行 1 条命令，1 个没有成功");
+});
+
+test("remarks are told apart from the message again", () => {
+  const row: Row = { kind: "add", text: "x = 1", old: null, now: 3 };
+  const comments = [{ path: "a.py", row, text: "why?\n\n- really" }, { path: "a.py", row: { ...row, now: 4 }, text: "two" }];
+  const marks = [{ url: "http://localhost:3000/", selector: "#buy", tag: "button", text: "Buy", look: "12px", said: "larger" }];
+  const sent = withMarks(withComments("and then\n\n- this", comments, (p) => p), marks);
+  expect(apart(sent)).toEqual({ remarks: ["元素 `#buy`（<button>，文字“Buy”，12px）：larger", "a.py 第 3 行（x = 1）：why?\n\n- really", "a.py 第 4 行（x = 1）：two"], text: "and then\n\n- this" });
+  expect(apart(withComments("", comments.slice(1), (p) => p))).toEqual({ remarks: ["a.py 第 4 行（x = 1）：two"], text: "" });
+  for (const plain of ["", "- a list", "对改动的评论：很好", "see\n对改动的评论：\n- x"]) expect(apart(plain)).toEqual({ remarks: [], text: plain });
 });

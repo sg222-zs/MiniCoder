@@ -25,6 +25,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .notes import is_note
+
 DEFAULT_TIMEOUT = 600
 MAX_RUNNING = 4
 NOTICE_HEAD, NOTICE_TAIL = 1000, 3000  # bytes of output quoted in a notice
@@ -50,9 +52,10 @@ class Task:
 
 
 def is_notice(message: dict) -> bool:
-    """Sent in the place of the user, but by this program: results of background
-    tasks, and what the checks at the end of a turn have found (goal.py, agent.py)."""
-    return message.get("role") == "user" and str(message.get("content") or "").startswith((NOTICE_PREFIX, "[goal check ", "[page check] "))
+    """Sent in the place of the user, but by this program: a note (notes.py), or what
+    stands for one in older sessions."""
+    return is_note(message) or (
+        message.get("role") == "user" and str(message.get("content") or "").startswith((NOTICE_PREFIX, "[goal check ", "[page check] ")))
 
 
 def read_log(path: Path, head: int = NOTICE_HEAD, tail: int = NOTICE_TAIL) -> str:
@@ -79,6 +82,7 @@ class BackgroundManager:
         # results; the REPL hands control back and delivers them next turn
         self.wait_at_end = wait_at_end
         self.on_event = on_event  # callback(str) for one-line status messages
+        self.on_change = lambda tasks: None  # callback(describe()) when one begins, ends or goes. From any thread
         self.max_running = max_running
         self._tasks: dict[str, Task] = {}  # running, or finished but not yet delivered
         self._counter = 0
@@ -109,7 +113,13 @@ class BackgroundManager:
                 proc, kill = (runner or self.runner).spawn(command, cwd=cwd, timeout=timeout, stdout=out)
             task = self._tasks[task_id] = Task(task_id, command, timeout, log, proc, kill)
         threading.Thread(target=self._watch, args=(task,), name=task_id, daemon=True).start()
+        self.on_change(self.describe())
         return task
+
+    def describe(self) -> list[dict]:
+        """For a page: those that run, and those that have ended and the model does not know it yet."""
+        return [{"id": t.id, "command": t.command, "status": t.status, "log": str(t.log),
+                 "seconds": round(t.seconds if t.done else time.monotonic() - t.started)} for t in self.tasks()]
 
     def _watch(self, task: Task) -> None:
         try:
@@ -125,6 +135,7 @@ class BackgroundManager:
                 task.status = status
             task.done = True
             self._changed.notify_all()
+        self.on_change(self.describe())
         if self._tasks.get(task.id) is task:
             self._notify(f"{task.id} {task.status} after {task.seconds:.0f}s: {_short(task.command)}")
 
@@ -157,6 +168,8 @@ class BackgroundManager:
             done = self.finished()
             for task in done:
                 del self._tasks[task.id]
+        if done:
+            self.on_change(self.describe())
         return [self._notice(t) for t in done]
 
     def _notice(self, task: Task) -> str:
@@ -190,6 +203,7 @@ class BackgroundManager:
             self._changed.notify_all()
         for task in running:
             task.kill()
+        self.on_change([])
 
     def close(self) -> None:
         self.cancel_all()

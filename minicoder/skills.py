@@ -5,6 +5,7 @@ name and a one-line description, then instructions in Markdown, plus any
 scripts or reference files the instructions point to (see docs/改造方案.md
 section 8.E; modelled on learn-claude-code s07).
 
+    minicoder/builtin/<name>/SKILL.md              those that we bring along
     ~/.minicoder/skills/<name>/SKILL.md            user skills, every project
     <project root>/.minicoder/skills/<name>/SKILL.md   committed with the repo
 
@@ -13,8 +14,13 @@ cost a few hundred tokens instead of twenty documents. The model calls
 load_skill(name) when a task matches; the file is read again at that moment,
 so an edit made during the session is picked up.
 
-A project skill wins over a user skill of the same name: it is the more
-specific of the two, the same way a project's settings override the user's.
+Of two with the same name the more specific one wins: project, user, built-in. So
+whoever does not like one of ours writes their own. One that comes with the project
+is shown to the user before its first use, see trust.py.
+
+The user starts a skill with /name, followed by what it is about. With
+`disable-model-invocation: true` only the user can. A skill gives no rights:
+`allowed-tools`, which other programs know, is ignored.
 """
 
 from __future__ import annotations
@@ -25,6 +31,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+BUILTIN_DIR = Path(__file__).parent / "builtin"
 USER_SKILLS_DIR = Path.home() / ".minicoder" / "skills"
 PROJECT_SKILLS_SUBDIR = Path(".minicoder") / "skills"
 MANIFEST = "SKILL.md"
@@ -41,7 +48,8 @@ class Skill:
     name: str
     description: str
     path: Path  # the SKILL.md
-    source: str  # "user" | "project"
+    source: str  # "builtin" | "user" | "project"
+    by_model: bool = True  # False: only the user can start it
 
     @property
     def directory(self) -> Path:
@@ -148,6 +156,7 @@ def _read_skill(manifest: Path, source: str) -> Skill | None:
         description=_one_line(description, MAX_DESCRIPTION),
         path=manifest,
         source=source,
+        by_model=meta.get("disable-model-invocation", "").lower() != "true",
     )
 
 
@@ -183,9 +192,8 @@ class SkillLoader:
         self.scan()
 
     def scan(self) -> None:
-        merged: dict[str, Skill] = {}
-        for skill in scan_dir(self.user_dir, "user"):
-            merged.setdefault(skill.name, skill)
+        merged = {skill.name: skill for skill in scan_dir(BUILTIN_DIR, "builtin")}
+        merged |= {skill.name: skill for skill in reversed(scan_dir(self.user_dir, "user"))}
         for skill in scan_dir(self.project_dir, "project", confine_to=self._project_root):
             merged[skill.name] = skill  # project overrides user
         self.skills = dict(sorted(merged.items()))
@@ -195,7 +203,7 @@ class SkillLoader:
         note saying how many were left out (they can still be loaded)."""
         lines: list[str] = []
         used = 0
-        names = list(self.skills)
+        names = [name for name, skill in self.skills.items() if skill.by_model]
         for i, name in enumerate(names):
             line = f"- {name}: {self.skills[name].description}"
             if used + len(line) + 1 > max_chars:
@@ -206,12 +214,21 @@ class SkillLoader:
             used += len(line) + 1
         return "\n".join(lines)
 
-    def load(self, name: str) -> str:
-        key = (name or "").strip().lower()
-        skill = self.skills.get(key)
+    def find(self, name) -> Skill | None:
+        return self.skills.get(name.strip().lower()) if isinstance(name, str) else None
+
+    def called(self, text: str) -> Skill | None:
+        """The skill that the user starts with this message: /name, and what it is about."""
+        found = re.match(r"/(\S+)(?:\s|$)", text)
+        return self.find(found[1]) if found else None
+
+    def load(self, name: str, by_user: bool = False) -> str:
+        skill = self.find(name)
         if skill is None:
-            available = ", ".join(self.skills) or "none"
+            available = ", ".join(n for n, s in self.skills.items() if s.by_model) or "none"
             return f"Error: unknown skill '{name}'. Available: {available}"
+        if not skill.by_model and not by_user:
+            return f"Error: only the user can start this skill, by writing /{skill.name}. Suggest it if it fits."
         try:
             text = skill.path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as e:

@@ -285,7 +285,9 @@ def test_a_conversation_as_messages_request():
     ], "tools": [{"type": "function", "function": {"name": "bash", "description": "d", "parameters": {"type": "object"}}}]})
     assert "temperature" not in body and body["system"][0]["text"] == "S"
     user, assistant, results = body["messages"]
-    assert user == {"role": "user", "content": [{"type": "text", "text": "hi"}]}
+    assert user == {"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}]}
+    # the end of this request and that of the one before: both are in the cache, and are looked for there
+    assert ["cache_control" in b for b in results["content"]] == [False, False, False, True]
     assert [b["type"] for b in assistant["content"]] == ["tool_use", "tool_use"] and assistant["content"][0]["input"] == {"command": "ls"}
     assert [b["type"] for b in results["content"]] == ["tool_result", "tool_result", "text", "image"]
     assert results["content"][1]["content"] == "(no output)"
@@ -309,7 +311,10 @@ def test_a_streamed_answer_with_tools(service):
     reply = llm.chat([{"role": "user", "content": "go"}], on_reasoning=thoughts.append)
     assert (reply.content, thoughts, reply.reasoning_content) == ("I look", ["hm"], None)
     assert [(c.id, c.name, c.arguments) for c in reply.tool_calls] == [("t1", "bash", {"command": "ls"})]
-    assert (llm.total_prompt_tokens, llm.total_completion_tokens) == (100, 7)
+    assert (llm.total_prompt_tokens, llm.total_completion_tokens, llm.total_cached_tokens) == (100, 7, 90)
+    assert not reply.cut_off
+    service.routes["POST /v1/messages"][1][-2]["delta"]["stop_reason"] = "max_tokens"
+    assert llm.chat([{"role": "user", "content": "go"}]).cut_off
     assert service.seen[0][2]["Authorization"] == "Bearer K"
 
 
@@ -323,3 +328,19 @@ def test_failures_look_like_those_of_the_other_protocol(service, monkeypatch):
         with pytest.raises(kind, match="because"):
             llm.chat([{"role": "user", "content": "go"}])
         assert tries is None or len(service.seen) == tries
+
+
+def test_the_context_length_of_a_service(clean):
+    made = providers.save({**A, "context": 131072}, "K", {})
+    assert providers.read()["providers"][0]["context"] == 131072
+    assert settings.environment({**made, "key": "K"})["MINICODER_MODEL_CONTEXT"] == "131072"
+    assert settings.environment({**made, "key": "K", "context": None})["MINICODER_MODEL_CONTEXT"] == ""
+    for wrong in (12, "8k", True, 10**9):
+        with pytest.raises(providers.ProviderError, match="上下文长度"):
+            providers.save({**A, "context": wrong}, "K", {})
+    llm = LLM("m", "K", "https://a.example")
+    llm.window = 512_000
+    llm.connect("K", "https://b.example", context=131072)
+    assert llm.context_window() == 131072
+    llm.connect("K", "https://b.example")
+    assert llm.context_window() == 512_000

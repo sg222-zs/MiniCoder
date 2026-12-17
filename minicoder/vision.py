@@ -6,13 +6,13 @@ each model is asked to read a number from one. The answer is remembered.
 """
 
 import base64
-import json
-import os
 import random
 import struct
 import time
 import zlib
 from pathlib import Path
+
+from .limits import read_json, write_json
 
 VISION_FILE = Path.home() / ".minicoder" / "vision.json"
 ASK_AGAIN = 7 * 86400  # seconds. A service may give a model eyes later; it will not take them away
@@ -54,7 +54,7 @@ def number_png(number: str) -> bytes:
 
 def recall(model: str) -> bool | None:
     """What we know about this model; None means nothing, or nothing recent."""
-    entry = _read().get(model)
+    entry = read_json(VISION_FILE).get(model)
     if not isinstance(entry, dict) or not isinstance(entry.get("sees"), bool):
         return None
     checked = entry.get("checked")
@@ -63,19 +63,4 @@ def recall(model: str) -> bool | None:
 
 
 def remember(model: str, sees: bool) -> None:
-    known = {**_read(), model: {"sees": sees, "checked": int(time.time())}}
-    try:
-        VISION_FILE.parent.mkdir(parents=True, exist_ok=True)
-        temporary = VISION_FILE.with_suffix(f".{os.getpid()}.tmp")
-        temporary.write_text(json.dumps(known, indent=2) + "\n", encoding="utf-8")
-        os.replace(temporary, VISION_FILE)
-    except OSError:
-        pass  # asked again next time
-
-
-def _read() -> dict:
-    try:
-        known = json.loads(VISION_FILE.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return known if isinstance(known, dict) else {}
+    write_json(VISION_FILE, {**read_json(VISION_FILE), model: {"sees": sees, "checked": int(time.time())}})

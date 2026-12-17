@@ -140,11 +140,15 @@ def _listens(port: int) -> bool:
 def options(project: str) -> list[dict]:
     """[{name, command, port, cwd, env}]. Nothing is run to find out."""
     root = Path(project)
-    for name in FILES:
-        found = _configured(root, root / name)
-        if found:
-            return found
+    if (file := config_file(project)) is not None:
+        return _configured(root, file)
     return [{"port": None, "cwd": str(folder), "env": {}, **o} for folder in _folders(root) for o in _usual(folder, root)][:8]
+
+
+def config_file(project: str) -> Path | None:
+    """The file of the project that says which servers there are. None: there is no usable one."""
+    root = Path(project)
+    return next((root / name for name in FILES if _configured(root, root / name)), None)
 
 
 def _configured(root: Path, file: Path) -> list[dict]:

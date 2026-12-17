@@ -1,4 +1,5 @@
 // What a tool call is about, in words.
+import { t } from "./i18n.ts";
 import { rows } from "./diff.ts";
 import type { Arguments, Change } from "./protocol.ts";
 import type { Item, Tool } from "./state.ts";
@@ -10,9 +11,9 @@ export function shorten(path: string, cwd: string): string {
 
 /** the one argument that says it */
 export function what(args: Arguments, cwd: string, names: Record<string, string>): string {
-  if (typeof args.action === "string") return args.action in SERVER ? `${SERVER[args.action]} ${args.command ?? ""}`.trim() : act(args);
+  if (typeof args.action === "string") return args.action in SERVER ? `${t(SERVER[args.action]!)} ${args.command ?? ""}`.trim() : act(args);
   const value = args.command ?? args.file_path ?? args.url ?? args.pattern ?? args.query ?? args.task ?? args.path ?? args.name
-    ?? (Array.isArray(args.tasks) ? args.tasks.map((t) => t?.name ?? t?.task ?? t?.content).join("、") : Object.values(args)[0]);
+    ?? (Array.isArray(args.tasks) ? args.tasks.map((t) => t?.name ?? t?.task ?? t?.content).join(", ") : Object.values(args)[0]);
   if (typeof value !== "string") return value === undefined ? "" : JSON.stringify(value);
   return names[value.split(/[\\/]/).pop()!] ?? shorten(value, cwd);
 }
@@ -25,12 +26,12 @@ const ACTS: Record<string, string> = {
 /** A step of browser_act. element: what its ref means, as `button 'Save'` */
 export function act(args: Arguments, element?: string): string {
   const name = element?.match(/'(.*)'|"(.*)"/)?.slice(1).find(Boolean) ?? element ?? (typeof args.ref === "string" ? args.ref : "");
-  const text = typeof args.text === "string" ? (args.action === "type" ? `“${args.text}”` : args.text) : "";
-  return [ACTS[String(args.action)] ?? String(args.action), text, name && (text ? `（${name}）` : `“${name}”`)].filter(Boolean).join(" ");
+  const text = typeof args.text === "string" ? (args.action === "type" ? t`“${args.text}”` : args.text) : "";
+  return [t(ACTS[String(args.action)] ?? String(args.action)), text, name && (text ? t`（${name}）` : t`“${name}”`)].filter(Boolean).join(" ");
 }
 
 export function describe(args: Arguments): string {
-  if (typeof args.command === "string") return `$ ${args.command}${args.outside_sandbox ? "\n（申请在沙箱外运行）" : ""}`;
+  if (typeof args.command === "string") return `$ ${args.command}${args.outside_sandbox ? t`\n（申请在沙箱外运行）` : ""}`;
   return Object.entries(args).map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`).join("\n");
 }
 
@@ -44,9 +45,9 @@ const KINDS: Record<string, string> = {
   browser_open: "browser", browser_read: "browser", browser_act: "browser", browser_screenshot: "browser", browser_console: "browser", preview_server: "browser",
 };
 const WORDS: Record<string, (n: number) => string> = {
-  read: (n) => `看了 ${n} 个文件`, search: (n) => `搜索 ${n} 次`, edit: (n) => `改了 ${n} 个文件`,
-  bash: (n) => `运行 ${n} 条命令`, web_fetch: (n) => `打开 ${n} 个网页`, web_search: (n) => `联网搜索 ${n} 次`,
-  browser: (n) => `操作浏览器 ${n} 次`, agent: (n) => `派出 ${n} 个子任务`, todo_write: () => "更新计划", load_skill: (n) => `加载 ${n} 个技能`,
+  read: (n) => t`看了 ${n} 个文件`, search: (n) => t`搜索 ${n} 次`, edit: (n) => t`改了 ${n} 个文件`,
+  bash: (n) => t`运行 ${n} 条命令`, web_fetch: (n) => t`打开 ${n} 个网页`, web_search: (n) => t`联网搜索 ${n} 次`,
+  browser: (n) => t`操作浏览器 ${n} 次`, agent: (n) => t`派出 ${n} 个子任务`, todo_write: () => t`更新计划`, load_skill: (n) => t`加载 ${n} 个技能`,
 };
 
 /** "看了 3 个文件，运行 2 条命令". A file that was read twice is one file. */
@@ -57,9 +58,9 @@ export function summary(tools: Tool[]): string {
     const one = kind === "read" || kind === "edit" ? tool.arguments.file_path ?? tool.arguments.path ?? tool.key : tool.key;
     counted.set(kind, (counted.get(kind) ?? new Set()).add(one));
   }
-  const parts = [...counted].map(([kind, set]) => WORDS[kind]?.(set.size) ?? `${kind} ${set.size} 次`);
+  const parts = [...counted].map(([kind, set]) => WORDS[kind]?.(set.size) ?? t`${kind} ${set.size} 次`);
   const failed = tools.filter((t) => t.status === "error" || t.status === "denied").length;
-  return parts.join("，") + (failed ? `，${failed} 个没有成功` : "");
+  return parts.join(t`，`) + (failed ? t`，${failed} 个没有成功` : "");
 }
 
 export type Segment = { type: "item"; item: Item } | { type: "steps"; key: number; items: Item[]; tools: Tool[] };
@@ -87,34 +88,47 @@ export function segments(items: Item[]): Segment[] {
 
 export function alwaysLabel(rule: string): string {
   const [tool = ""] = rule.split(":", 1), pattern = rule.slice(tool.length + 1);
-  if (!pattern) return `总是允许 ${tool}`;
-  if (tool === "browser_open") return `总是允许打开 ${pattern}`;
-  if (tool === "browser_act") return `总是允许在 ${pattern} 上操作`;
-  return tool === "bash" ? "总是允许这条命令" : `总是允许 ${tool} ${pattern}`;
+  if (!pattern) return t`总是允许 ${tool}`;
+  if (tool === "browser_open") return t`总是允许打开 ${pattern}`;
+  if (tool === "browser_act") return t`总是允许在 ${pattern} 上操作`;
+  return tool === "bash" ? t`总是允许这条命令` : t`总是允许 ${tool} ${pattern}`;
+}
+
+/** A permission rule in words */
+export function describeRule(rule: string): string {
+  const [tool = ""] = rule.split(":", 1), pattern = rule.slice(tool.length + 1);
+  if (tool === "bash") return !pattern ? t`运行任何命令` : pattern.startsWith("=") ? t`运行 ${pattern.slice(1)}` : t`运行 ${pattern} …`;
+  if (tool === "browser_act") return pattern ? t`在 ${pattern} 上操作` : t`操作任何网页`;
+  if (tool === "browser_open" || tool === "web_fetch") return pattern ? `${verb(tool)} ${pattern}` : t`${verb(tool)}（任何网站）`;
+  return pattern ? `${verb(tool)} ${pattern}` : verb(tool);
 }
 
 /** "48 秒", "3 分 5 秒" */
 export function spent(ms: number): string {
   const seconds = Math.max(1, Math.round(ms / 1000)), minutes = Math.floor(seconds / 60);
-  if (!minutes) return `${seconds} 秒`;
-  return minutes < 60 ? `${minutes} 分 ${seconds % 60} 秒` : `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`;
+  if (!minutes) return t`${seconds} 秒`;
+  return minutes < 60 ? t`${minutes} 分 ${seconds % 60} 秒` : t`${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`;
 }
 
 /** How long ago, as short as the sidebar needs it. saved: "2026-12-16 01:30:00", local time */
 export function age(saved: string, now = Date.now()): string {
   const minutes = Math.floor((now - new Date(saved.replace(" ", "T")).getTime()) / 60_000);
   if (!Number.isFinite(minutes)) return "";
-  if (minutes < 1) return "刚刚";
-  if (minutes < 60) return `${minutes} 分`;
-  if (minutes < 1440) return `${Math.floor(minutes / 60)} 时`;
-  if (minutes < 43200) return `${Math.floor(minutes / 1440)} 天`;
-  return `${Math.floor(minutes / 43200)} 月`;
+  if (minutes < 1) return t`刚刚`;
+  if (minutes < 60) return t`${minutes} 分`;
+  if (minutes < 1440) return t`${Math.floor(minutes / 60)} 时`;
+  if (minutes < 43200) return t`${Math.floor(minutes / 1440)} 天`;
+  return t`${Math.floor(minutes / 43200)} 月`;
 }
 
 /** "2 天前" */
 export function ago(at: number, now = Date.now()): string {
-  const said = age(new Date(at).toISOString(), now);
-  return said === "刚刚" ? said : said.replace("分", "分钟").replace("时", "小时").replace("月", "个月") + "前";
+  const minutes = Math.floor((now - at) / 60_000);
+  if (minutes < 1) return t`刚刚`;
+  if (minutes < 60) return t`${minutes} 分钟前`;
+  if (minutes < 1440) return t`${Math.floor(minutes / 60)} 小时前`;
+  if (minutes < 43200) return t`${Math.floor(minutes / 1440)} 天前`;
+  return t`${Math.floor(minutes / 43200)} 个月前`;
 }
 
 const VERBS: Record<string, string> = {
@@ -122,7 +136,7 @@ const VERBS: Record<string, string> = {
   bash: "运行", web_fetch: "打开网页", web_search: "联网搜索", agent: "子任务", todo_write: "更新计划", load_skill: "使用技能",
   browser_open: "浏览器打开", browser_read: "读取页面", browser_act: "操作页面", browser_screenshot: "页面截图", browser_console: "查看控制台", preview_server: "本地服务",
 };
-export const verb = (name: string) => VERBS[name] ?? name;
+export const verb = (name: string) => t(VERBS[name] ?? name);
 
 export interface Counted { path: string; add: number; del: number }
 
@@ -167,4 +181,9 @@ export function finder(paths: Iterable<string>): (text: string) => string | null
     if (!/[\w\u4e00-\u9fff]\.\w+$/.test(name)) return null;
     return known.find((p) => p === name) ?? known.find((p) => p.replaceAll("\\", "/").endsWith(`/${name}`)) ?? null;
   };
+}
+
+/** 155000 -> 155k */
+export function short(tokens: number): string {
+  return tokens < 1000 ? `${tokens}` : tokens < 1_000_000 ? `${Math.round(tokens / 1000)}k` : `${(tokens / 1_000_000).toFixed(1)}M`;
 }

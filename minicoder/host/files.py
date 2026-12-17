@@ -1,4 +1,4 @@
-"""Files of a project, for the page to look at: finding one by name and showing its text.
+"""Files of a project, for the page to look at: a folder, finding one by name, and showing its text.
 
 The page is trusted less than this program, so it sees only what is inside the
 folder of a project or conversation, with links resolved first.
@@ -8,10 +8,13 @@ import os
 import time
 from pathlib import Path
 
-from . import worktrees
+from .. import attachments
+from ..snapshots import git
 
 MAX_TEXT = 1_000_000  # bytes
+MAX_PICTURE = 20_000_000
 MAX_FOUND = 40
+MAX_ENTRIES = 1000  # of one folder
 MAX_WALK = 30_000
 KEEP = 5  # seconds that a list of names is good for: it is asked for with every key
 SKIPPED = {"node_modules", "__pycache__", ".git", ".venv", "venv", "target", "dist", "build"}
@@ -39,6 +42,60 @@ def show(root: str, path: str) -> dict:
         return {**found, "text": data.decode("utf-8")}
     except ValueError:
         return {**found, "problem": "binary"}
+
+
+def picture(root: str, path: str, uploads: Path) -> tuple[str, bytes]:
+    """(type, content) of a picture in the project, or of one that belongs to the conversation, which
+    goes by its name there. An SVG is safe as long as the page shows it as a picture and not as a part of itself."""
+    if not isinstance(path, str):
+        raise ValueError("path must be a string")  # noqa: TRY004
+    real = attachments.stored(path.rsplit("/", 1)[-1], uploads)
+    if real is None:
+        real = Path(os.path.realpath(Path(root, path)))
+        if not real.is_relative_to(os.path.realpath(root)):
+            raise ValueError(f"{path}: is outside of the project")
+        if not real.is_file():
+            raise ValueError(f"{path}: no such file")
+    if real.stat().st_size > MAX_PICTURE:
+        raise ValueError(f"{path}: is too large")
+    data = real.read_bytes()
+    kind = attachments.MIME.get(attachments.image_suffix(data[:16]) or "") or ("image/svg+xml" if real.suffix.lower() == ".svg" else None)
+    if kind is None:
+        raise ValueError(f"{path}: is no picture")
+    return kind, data
+
+
+def folder(root: str, path: str = "") -> list[dict]:
+    """What is in one folder of the project: [{name, folder, ignored}], folders first. A link that
+    leads out of the project is left out, like .git. ignored: git does not keep it."""
+    if not isinstance(path, str):
+        raise ValueError("path must be a string")  # noqa: TRY004
+    base = Path(os.path.realpath(root))
+    here = Path(os.path.realpath(Path(root, path)))
+    if not here.is_relative_to(base):
+        raise ValueError(f"{path}: is outside of the project")
+    if not here.is_dir():
+        raise ValueError(f"{path}: no such folder")
+    found = []
+    with os.scandir(here) as entries:
+        for entry in entries:
+            if entry.name == ".git" or not entry.name.isprintable():
+                continue
+            if entry.is_symlink() and not Path(os.path.realpath(entry.path)).is_relative_to(base):
+                continue
+            found.append({"name": entry.name, "folder": entry.is_dir()})
+    found.sort(key=lambda e: (not e["folder"], e["name"].lower()))
+    ignored = _ignored(str(here), [e["name"] for e in found[:MAX_ENTRIES]])
+    return [{**e, "ignored": e["name"] in ignored} for e in found[:MAX_ENTRIES]]
+
+
+def _ignored(where: str, names: list[str]) -> set[str]:
+    try:
+        # -- and ./ : a name may begin with a dash or a colon
+        listed = git(where, "check-ignore", "-z", "--stdin", stdin="\0".join(f"./{n}" for n in names).encode(), good=(0, 1))
+    except ValueError:
+        return set()
+    return {n.removeprefix("./") for n in listed.decode("utf-8", "replace").split("\0")}
 
 
 def find(root: str, query: str) -> list[str]:
@@ -70,7 +127,7 @@ def _names(root: str) -> list[str]:
 def _from_git(root: str) -> list[str] | None:
     """What git knows or would add, so nothing that it ignores."""
     try:
-        listed = worktrees._git(root, "ls-files", "-co", "--exclude-standard", "--deduplicate", "-z")
+        listed = git(root, "ls-files", "-co", "--exclude-standard", "--deduplicate", "-z")
     except ValueError:
         return None
     names = listed.decode("utf-8", "replace").split("\0")

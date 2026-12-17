@@ -45,7 +45,8 @@ def test_config_defaults(monkeypatch):
 
     c = Config.from_env()
     assert c.model == "gpt-5.5"
-    assert c.max_tokens == 4096
+    assert c.max_tokens == 32_000 and c.larger_output == 64_000
+    assert c.max_context_tokens == 512_000
     assert c.temperature == 0.0
 
 
@@ -75,17 +76,6 @@ def test_estimate_tokens_tiered_by_content():
     assert _approx_tokens(cjk) > 150
 
 
-def test_context_snip():
-    ctx = ContextManager(max_tokens=3000)
-    msgs = [
-        {"role": "tool", "tool_call_id": "t1", "content": "x\n" * 1000},
-    ]
-    before = estimate_tokens(msgs)
-    ctx._snip_tool_outputs(msgs)
-    after = estimate_tokens(msgs)
-    assert after < before
-
-
 def test_context_compress():
     ctx = ContextManager(max_tokens=2000)
     msgs = []
@@ -99,27 +89,13 @@ def test_context_compress():
     assert len(msgs) < 40  # should be compressed
 
 
-def test_safe_split_never_orphans_a_tool_message():
-    """The kept tail must not begin with a 'tool' message - it would be severed
-    from the assistant tool_calls that produced it, which the API rejects."""
-    ctx = ContextManager(max_tokens=1000)
-    messages = [
-        {"role": "user", "content": "do it"},
-        {"role": "assistant", "content": None, "tool_calls": [{"id": "c1"}]},
-        {"role": "tool", "tool_call_id": "c1", "content": "result"},
-        {"role": "tool", "tool_call_id": "c2", "content": "result2"},
-    ]
-    split = ctx._safe_split(messages, keep_recent=1)
-    assert messages[split].get("role") != "tool"
-
-
 def test_compress_never_leaves_an_orphan_tool_reply():
     """After summarisation every tool reply must still follow its tool_calls."""
     ctx = ContextManager(max_tokens=2000)
     msgs = []
     for i in range(20):
         msgs.append({"role": "user", "content": f"msg {i} " + "a" * 200})
-        msgs.append({"role": "assistant", "content": None, "tool_calls": [{"id": f"c{i}"}]})
+        msgs.append({"role": "assistant", "content": None, "tool_calls": [{"id": f"c{i}", "function": {"name": "bash", "arguments": "{}"}}]})
         msgs.append({"role": "tool", "tool_call_id": f"c{i}", "content": "b" * 800})
     ctx.maybe_compress(msgs, None)
     for i, m in enumerate(msgs):
@@ -247,9 +223,8 @@ def test_write_tracks_changed_files(tmp_path):
 
 # --- Agent tool execution ---
 
-def test_parallel_bash_calls_inherit_and_merge_session_cwd(tmp_path):
-    """Pool workers must start from the session cwd, not the launch dir, and a
-    cd inside the batch moves the session cwd afterwards."""
+def test_bash_calls_of_a_batch_share_the_session_cwd(tmp_path):
+    """They start from the session cwd, not the launch dir, and a cd holds for the next one."""
     from minicoder.tools.bash import get_tracked_cwd, set_tracked_cwd
 
     def norm_dir(s: str) -> str:
@@ -276,15 +251,13 @@ def test_parallel_bash_calls_inherit_and_merge_session_cwd(tmp_path):
     prev = get_tracked_cwd()
     set_tracked_cwd(str(tmp_path))
     try:
-        results = agent._exec_tools_parallel([_TC(1, "pwd"), _TC(2, "ls marker.txt")])
+        results = agent._exec_tools([_TC(1, "pwd"), _TC(2, "ls marker.txt")])
         assert norm_dir(str(tmp_path)) in norm_dir(results[0])
         assert "marker.txt" in results[1]
 
-        # a cd in the batch lands on the session afterwards; siblings in the
-        # same batch still start from the pre-batch cwd (parallel, not serial)
-        results = agent._exec_tools_parallel([_TC(3, f"cd {target}"), _TC(4, "pwd")])
+        results = agent._exec_tools([_TC(3, f"cd {target}"), _TC(4, "pwd")])
         assert get_tracked_cwd() == str(target)
-        assert norm_dir(str(tmp_path)) in norm_dir(results[1])
+        assert norm_dir(results[1]).endswith(norm_dir(str(target)).rsplit("/", 1)[-1])
     finally:
         set_tracked_cwd(prev)
 
@@ -301,7 +274,7 @@ def test_parallel_edits_to_one_file_both_land(tmp_path):
             self.name, self.id = "edit_file", str(i)
             self.arguments = {"file_path": str(f), "old_string": old, "new_string": new}
 
-    results = agent._exec_tools_parallel([_TC(1, "one", "1"), _TC(2, "three", "3")])
+    results = agent._exec_tools([_TC(1, "one", "1"), _TC(2, "three", "3")])
     assert all(r.startswith("Edited") for r in results)
     assert f.read_text() == "1\ntwo\n3\n"
 
@@ -333,16 +306,16 @@ def test_sub_agent_cwd_does_not_leak_into_parent(tmp_path, monkeypatch):
 
 
 def test_reset_clears_todo_list():
-    """/reset must drop the dead conversation's checklist from the system prompt."""
+    """/reset must drop the dead conversation's checklist."""
     from minicoder.tools.todo import TodoWriteTool
 
     todo = TodoWriteTool()
     agent = Agent(llm=LLM.__new__(LLM), tools=[todo])
     todo.execute(tasks=[{"content": "fix parser bug", "status": "in_progress"}])
-    assert "fix parser bug" in agent._full_messages()[0]["content"]
     agent.reset()
     assert todo._tasks == []
-    assert "# Current task list" not in agent._full_messages()[0]["content"]
+    agent._tell_news()
+    assert agent.messages == []
 
 
 def test_agent_tool_scope_is_per_instance():
@@ -405,41 +378,27 @@ def test_interrupt_backfills_missing_tool_replies():
 
 # --- Task list injection ---
 
-def test_todo_list_is_injected_into_system_context():
-    """After a todo_write call, the next request must carry the list in the system message."""
+def test_a_forgotten_task_list_comes_up_again():
+    """todo_write shows it. After ten model calls without one it is shown once more, and not again right away."""
     from minicoder.tools.todo import TodoWriteTool
     todo = TodoWriteTool()
     agent = Agent(llm=LLM.__new__(LLM), tools=[todo])
+    tasks = [{"content": "fix the bug", "status": "in_progress"}, {"content": "add a test", "status": "pending"}]
+    todo.execute(tasks=tasks)
+    call = {"id": "1", "type": "function", "function": {"name": "todo_write", "arguments": json.dumps({"tasks": tasks})}}
+    agent.messages += [{"role": "assistant", "content": None, "tool_calls": [call]}, {"role": "tool", "tool_call_id": "1", "content": "ok"}]
 
-    todo.execute(tasks=[
-        {"content": "fix the bug", "status": "in_progress"},
-        {"content": "add a test", "status": "pending"},
-    ])
-    system = agent._full_messages()[0]["content"]
-    assert "# Current task list" in system
-    assert "1. [in_progress] fix the bug" in system
-    assert "2. [pending] add a test" in system
+    def after(calls):
+        agent.messages += [{"role": "assistant", "content": "x"}] * calls
+        agent._tell_news()
+        return [m["content"] for m in agent.messages if "Your task list" in str(m["content"])]
 
-
-def test_todo_injection_tracks_updates():
-    """The injection is rebuilt every round: updates show, an empty list injects nothing."""
-    from minicoder.tools.todo import TodoWriteTool
-    todo = TodoWriteTool()
-    agent = Agent(llm=LLM.__new__(LLM), tools=[todo])
-
-    todo.execute(tasks=[{"content": "only task", "status": "in_progress"}])
-    todo.execute(tasks=[{"content": "only task", "status": "done"}])
-    system = agent._full_messages()[0]["content"]
-    assert "[done] only task" in system
-    assert "[in_progress] only task" not in system
-
-    todo.execute(tasks=[])
-    assert "# Current task list" not in agent._full_messages()[0]["content"]
-
-
-def test_agent_without_todo_tool_injects_nothing():
-    agent = Agent(llm=LLM.__new__(LLM), tools=[get_tool("read_file")])
-    assert "# Current task list" not in agent._full_messages()[0]["content"]
+    assert after(9) == []
+    assert "1. [in_progress] fix the bug\n2. [pending] add a test" in after(1)[0]
+    assert len(after(9)) == 1
+    assert len(after(1)) == 2
+    todo.execute(tasks=[{**t, "status": "done"} for t in tasks])
+    assert len(after(20)) == 2  # nothing is left to do
 
 
 # ---------------------------------------------------------------------------
@@ -620,8 +579,8 @@ class TestReasoningPassthrough:
         )
         assert reasoning_parts == ["think ", "hard"]
         assert result.content == "answer"
-        # reasoning must not leak into the history message
-        assert "think" not in str(result.message)
+        # it is not a part of the answer, but goes back to the service, see LLMResponse.message
+        assert result.message == {"role": "assistant", "content": "answer", "reasoning_content": "think hard"}
         assert llm.total_prompt_tokens == 5
         assert llm.total_completion_tokens == 3
 

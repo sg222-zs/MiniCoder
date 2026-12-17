@@ -1,3 +1,4 @@
+import { t } from "../i18n.ts";
 import { useMemo, useRef, useState } from "react";
 import { rows, sameRow, type Comment, type Row } from "../diff.ts";
 
@@ -18,7 +19,7 @@ export function Diff({ text, commenting }: { text: string; commenting?: Commenti
         return (
           <div key={i}>
             {commenting
-              ? <button type="button" className={`line ${row.kind}`} title="点一下，对这一行写评论" onClick={() => setWriting(i)}>{line}</button>
+              ? <button type="button" className={`line ${row.kind}`} title={t`点一下，对这一行写评论`} onClick={() => setWriting(i)}>{line}</button>
               : <div className={`line ${row.kind}`}>{line}</div>}
             {commenting && (writing === i || comment) && (
               <Remark row={row} comment={comment} commenting={commenting} writing={writing === i} onDone={() => setWriting(null)} onEdit={() => setWriting(i)} />
@@ -44,15 +45,15 @@ function Remark({ row, comment, commenting, writing, onDone, onEdit }: {
   if (!writing) {
     return (
       <div className="remark">
-        <button type="button" className="said" title="修改" onClick={onEdit}>{comment!.text}</button>
-        <button type="button" className="quiet" onClick={() => onChange(others)}>删除</button>
+        <button type="button" className="said" title={t`修改`} onClick={onEdit}>{comment!.text}</button>
+        <button type="button" className="quiet" onClick={() => onChange(others)}>{t`删除`}</button>
       </div>
     );
   }
   return (
     <div className="remark">
       <textarea
-        ref={field} autoFocus rows={2} defaultValue={comment?.text} aria-label="对这一行的评论" placeholder="想让它怎么改？"
+        ref={field} autoFocus rows={2} defaultValue={comment?.text} aria-label={t`对这一行的评论`} placeholder={t`想让它怎么改？`}
         onKeyDown={(e) => {
           if (e.nativeEvent.isComposing || e.keyCode === 229) return;
           if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); save(); }
@@ -60,8 +61,8 @@ function Remark({ row, comment, commenting, writing, onDone, onEdit }: {
         }}
       />
       <div className="row">
-        <button type="button" className="main" onClick={save}>加上评论</button>
-        <button type="button" className="quiet" onClick={onDone}>取消</button>
+        <button type="button" className="main" onClick={save}>{t`加上评论`}</button>
+        <button type="button" className="quiet" onClick={onDone}>{t`取消`}</button>
       </div>
     </div>
   );

@@ -1,4 +1,5 @@
 // Above the first message: in which folder the conversation works, and on which branch.
+import { t } from "../i18n.ts";
 import { useEffect, useState } from "react";
 import { app, useApp } from "../store.ts";
 import { Icon, useMenu } from "./bits.tsx";
@@ -27,12 +28,12 @@ function ProjectMenu({ current }: { current: string | null }) {
   const all = [...others, ...listed], shown = all.filter((p) => p.path.toLowerCase().includes(search.trim().toLowerCase()));
   return (
     <div className="menu" ref={ref} onKeyDown={onKeyDown}>
-      <button type="button" className="quiet" aria-haspopup="menu" aria-expanded={open} aria-label={`项目：${current ? nameOf(current) : "没有选择"}`} title={current ?? "选择项目"} onClick={() => { setSearch(""); setOpen(!open); }}>
-        <Icon name="folder" /><span>{current ? all.find((p) => p.path === current)?.name : "选择文件夹"}</span><Icon name="down" />
+      <button type="button" className="quiet" aria-haspopup="menu" aria-expanded={open} aria-label={t`项目：${current ? nameOf(current) : t`没有选择`}`} title={current ?? t`选择项目`} onClick={() => { setSearch(""); setOpen(!open); }}>
+        <Icon name="folder" /><span>{current ? all.find((p) => p.path === current)?.name : t`选择文件夹`}</span><Icon name="down" />
       </button>
       {open && (
-        <div role="menu" aria-label="项目">
-          {all.length > MANY && <input data-first value={search} placeholder="搜索项目" aria-label="搜索项目" onChange={(e) => setSearch(e.target.value)}
+        <div role="menu" aria-label={t`项目`}>
+          {all.length > MANY && <input data-first value={search} placeholder={t`搜索项目`} aria-label={t`搜索项目`} onChange={(e) => setSearch(e.target.value)}
             onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); if (e.keyCode !== 229) ref.current!.querySelector<HTMLElement>("[role=menuitemradio]")?.click(); } }} />}
           <div className="list">
             {shown.map((p) => (
@@ -41,7 +42,7 @@ function ProjectMenu({ current }: { current: string | null }) {
               </button>
             ))}
           </div>
-          <button type="button" role="menuitem" className="manage" onClick={() => { setOpen(false); void app.openFolder(); }}><Icon name="folderplus" /><span>打开文件夹…</span></button>
+          <button type="button" role="menuitem" className="manage" onClick={() => { setOpen(false); void app.openFolder(); }}><Icon name="folderplus" /><span>{t`打开文件夹…`}</span></button>
         </div>
       )}
     </div>
@@ -62,16 +63,16 @@ function CopyMenu({ project, git }: { project: string; git: boolean }) {
   const choose = (worktree: boolean) => { setOpen(false); app.set({ fresh: { ...fresh, worktree } }); };
   return (
     <div className="menu" ref={ref} onKeyDown={onKeyDown}>
-      <button type="button" className="quiet" aria-haspopup="menu" aria-expanded={open} aria-label="在哪里改" title="在哪里改" onClick={() => setOpen(!open)}>
-        <Icon name="branch" /><span>{fresh.worktree ? "独立副本" : branch ?? "当前文件夹"}</span><Icon name="down" />
+      <button type="button" className="quiet" aria-haspopup="menu" aria-expanded={open} aria-label={t`在哪里改`} title={t`在哪里改`} onClick={() => setOpen(!open)}>
+        <Icon name="branch" /><span>{fresh.worktree ? t`独立副本` : branch ?? t`当前文件夹`}</span><Icon name="down" />
       </button>
       {open && (
-        <div role="menu" aria-label="在哪里改">
+        <div role="menu" aria-label={t`在哪里改`}>
           <button type="button" role="menuitemradio" aria-checked={!fresh.worktree} onClick={() => choose(false)}>
-            <Icon name="folder" /><span><strong>直接在文件夹里改</strong><small>{branch ? `在当前分支 ${branch} 上` : "在当前分支上"}</small></span>{!fresh.worktree && <Icon name="check" />}
+            <Icon name="folder" /><span><strong>{t`直接在文件夹里改`}</strong><small>{branch ? t`在当前分支 ${branch} 上` : t`在当前分支上`}</small></span>{!fresh.worktree && <Icon name="check" />}
           </button>
           <button type="button" role="menuitemradio" aria-checked={fresh.worktree} onClick={() => choose(true)}>
-            <Icon name="branch" /><span><strong>用独立副本</strong><small>从最近一次提交开始，在自己的分支上改，不影响原来的文件夹</small></span>{fresh.worktree && <Icon name="check" />}
+            <Icon name="branch" /><span><strong>{t`用独立副本`}</strong><small>{t`从最近一次提交开始，在自己的分支上改，不影响原来的文件夹`}</small></span>{fresh.worktree && <Icon name="check" />}
           </button>
         </div>
       )}

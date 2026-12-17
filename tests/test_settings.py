@@ -1,13 +1,15 @@
 """What the settings page can change, and what the window adds to the pipe (改造 R)."""
 
+import json
 import os
+import re
 import stat
 import time
 from pathlib import Path
 
 import pytest
 
-from minicoder import project_doc
+from minicoder import permissions, project_doc
 from minicoder.config import Config
 from minicoder.host import pipe, providers, settings, worktrees
 from minicoder.host.changes import position, session_changes
@@ -15,7 +17,7 @@ from minicoder.host.engine import engine_env
 
 from .test_host import edit, home, repo, script, window  # noqa: F401 -- fixtures
 
-KEYS = (*providers.KEY_NAMES, "MINICODER_BASE_URL", "OPENAI_BASE_URL", "MINICODER_MODEL", "MINICODER_MODE", *settings.SWITCHES.values())
+KEYS = (*providers.KEY_NAMES, "MINICODER_BASE_URL", "OPENAI_BASE_URL", "MINICODER_MODEL", *settings.VARIABLES.values())
 
 
 @pytest.fixture
@@ -43,6 +45,9 @@ def test_settings_reach_the_engine(clean, tmp_path):
     assert (used().mode, used().web, used().memory) == ("auto", True, False)
     settings.save({"web": False})  # the others stay
     assert (used().mode, used().web) == ("auto", False)
+    assert (used().max_context_tokens, used().browser_check) == (512_000, True)
+    settings.save({"max_context": 128_000, "browser_check": False})
+    assert (used().max_context_tokens, used().browser_check) == (128_000, False)
 
 
 def test_a_variable_wins_and_the_page_hears_of_it(clean, tmp_path):
@@ -53,9 +58,12 @@ def test_a_variable_wins_and_the_page_hears_of_it(clean, tmp_path):
     shown = settings.describe()
     assert shown["values"]["web"] is False
     assert shown["fixed"] == {"web": "MINICODER_WEB"}
+    clean.setenv("MINICODER_MAX_CONTEXT", "200000")
+    clean.setenv("MINICODER_BROWSER_CHECK", "")  # only 0 turns it off
+    assert settings.describe()["values"] | {"max_context": 200_000, "browser_check": True} == settings.describe()["values"]
 
 
-@pytest.mark.parametrize("bad", [{"mode": "full"}, {"web": "yes"}, {"api_key": "x"}, {"unknown": 1}, "nope"])
+@pytest.mark.parametrize("bad", [{"mode": "full"}, {"web": "yes"}, {"api_key": "x"}, {"unknown": 1}, "nope", {"max_context": 5}, {"max_context": True}])
 def test_nonsense_is_not_saved(clean, bad):
     with pytest.raises(ValueError):
         settings.save(bad)
@@ -99,6 +107,42 @@ def test_a_link_out_of_the_project_is_not_followed(tmp_path):
     (project / "AGENTS.md").symlink_to("CLAUDE.md")
     settings.save_instructions("new", str(project))
     assert (project / "AGENTS.md").is_symlink() and (project / "CLAUDE.md").read_text() == "new"
+
+
+# -- permission rules --------------------------------------------------------------------------
+
+
+def test_rules_can_be_seen_and_taken_back():
+    store = settings.RULES
+    assert settings.rules()["rules"] == {"allow": [], "ask": [], "deny": []}
+    store.parent.mkdir()
+    store.write_text(json.dumps({"always": ["glob"], "allow": ["bash:git status", " web_fetch : a.com"], "deny": ["read_file:.env"]}))
+    running = permissions.Permission(persist_path=store)
+    assert running.check("web_fetch", {"url": "https://a.com"}) is None
+    assert settings.rules()["rules"] == {"allow": ["bash:git status", "web_fetch:a.com", "glob"], "ask": [], "deny": ["read_file:.env"]}
+    settings.remove_rule("allow", "web_fetch:a.com")
+    settings.remove_rule("allow", "glob")
+    settings.remove_rule("deny", "read_file:.env")
+    assert settings.rules()["rules"] == {"allow": ["bash:git status"], "ask": [], "deny": []}
+    assert running.check("web_fetch", {"url": "https://a.com"}) is not None  # at once
+    assert "forbids" in running.check("read_file", {"file_path": ".env"})  # a conversation that runs keeps this one
+    store.write_text('{"allow": ["nonsense"]}')
+    assert "nonsense" in settings.rules()["problem"]
+    with pytest.raises(ValueError, match="nonsense"):
+        settings.remove_rule("allow", "nonsense")
+
+
+def test_the_window_lets_the_page_ask_for_everything_it_needs():
+    """desktop/src/host.rs has a list of its own, and what is missing there fails only in the window."""
+    root = Path(__file__).parent.parent
+    rust, types = (root / "desktop/src/host.rs").read_text(encoding="utf-8"), (root / "ui/src/protocol.ts").read_text(encoding="utf-8")
+
+    def names(begin, end, pattern, text):
+        return set(re.findall(pattern, text.split(begin)[1].split(end)[0], re.MULTILINE))
+
+    asked = names("export interface Methods {", "\n}", r"^  (\w+):", types)
+    assert asked - names("const METHODS", "];", r'"(\w+)"', rust) == {"save_provider", "remove_provider"}  # these have commands of their own
+    assert names("export type Command", ");", r'type: "(\w+)"', types) <= names("const COMMANDS", "];", r'"(\w+)"', rust)
 
 
 # -- through the pipe ------------------------------------------------------------------------
