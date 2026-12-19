@@ -184,7 +184,7 @@ class Permission:
     def confined(self, outside_sandbox=False) -> bool:
         """Does a bash call with this argument run in the sandbox? BashTool asks
         the same question, so what was not approved never runs outside."""
-        return self.sandboxed and self.mode != "full" and not outside_sandbox
+        return (self.sandboxed or self.sandbox.get("sandbox") == "MXC") and self.mode != "full" and not outside_sandbox
 
     def _needs_no_question(self, tool_name: str, arguments: dict) -> bool:
         """The default of the current mode, for a call that no rule covers."""
@@ -192,7 +192,7 @@ class Permission:
             return not self.outside(tool_name, arguments) and not _holds_secrets(tool_name, arguments)
         if tool_name == "bash":
             # the sandbox lets a command write in the working directory, so also delete all of it
-            return self.confined(arguments.get("outside_sandbox")) and not _deletes_everything(arguments.get("command"))
+            return self.sandboxed and self.confined(arguments.get("outside_sandbox")) and not _deletes_everything(arguments.get("command"))
         if tool_name in ("browser_open", "browser_act"):
             return is_local(self._host(tool_name, arguments))  # the user's own projects
         if self.mode != "auto":
@@ -232,7 +232,8 @@ class Permission:
         if self._stopped_by("ask", tool_name, arguments) is None:
             if self._needs_no_question(tool_name, arguments):
                 return None
-            if any(self._allows(rule, tool_name, arguments) and not self._too_broad(rule) for rule in self.rules["allow"]):
+            if not (tool_name == "bash" and self.sandbox.get("sandbox") == "MXC") and any(
+                    self._allows(rule, tool_name, arguments) and not self._too_broad(rule) for rule in self.rules["allow"]):
                 return None
             if self._reviews() and not self._only_the_user(tool_name, arguments):
                 if tool_name == "bash" and self.only_looks(arguments.get("command")):
@@ -339,6 +340,8 @@ class Permission:
     def only_looks(self, command) -> bool:
         """Is it obvious that a command changes nothing and stays in the working
         directory? Doubtful ones are not: then somebody has a look at it."""
+        if self.sandbox.get("sandbox") == "MXC":
+            return False  # POSIX shortcuts do not describe PowerShell
         if not isinstance(command, str) or self.workspace is None or re.search(r"[<>`$\\\r\n(){}*?\[\]#!]|(?<!&)&(?!&)", command) \
                 or any(rule.tool in FILE_READERS for rule in (*self.rules["deny"], *self.rules["ask"])):
             return False  # with a rule for files, what it reads is not our guess to make
@@ -376,7 +379,7 @@ class Permission:
                 reason = "would read a file that is there for its secrets"
             elif tool_name in self.READ_ONLY:
                 reason = "needs the user's approval"
-            elif tool_name == "bash" and self.sandboxed and arguments.get("outside_sandbox"):
+            elif tool_name == "bash" and self.confined() and arguments.get("outside_sandbox"):
                 reason = "would leave the sandbox"
             else:
                 reason = "mutates state"

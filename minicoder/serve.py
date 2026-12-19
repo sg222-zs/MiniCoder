@@ -323,7 +323,7 @@ class Server:
                              always=permission.always_rule(name, arguments),
                              outside=permission.outside(name, arguments),
                              # does bash leave a sandbox? False also if there is none to leave
-                             leaves_sandbox=permission.sandboxed and (name == "preview_server" or (
+                             leaves_sandbox=permission.confined() and (name == "preview_server" or (
                                  name == "bash" and not permission.confined(arguments.get("outside_sandbox")))),
                              # auto mode gives up after several refusals: why the last one was refused
                              blocked=permission.blocked, **permission.about(name, arguments))

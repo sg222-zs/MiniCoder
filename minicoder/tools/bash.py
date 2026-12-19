@@ -197,7 +197,7 @@ def _update_cwd(command: str, current_cwd: str):
     running = current_cwd
     changed = False
     for words in _split_statements(scrubbed):
-        if words and words[0] == "cd":
+        if words and (words[0] == "cd" or (os.name == "nt" and words[0].lower() == "set-location")):
             target = words[1] if len(words) > 1 else "~"
             new_dir = os.path.normpath(os.path.join(running, os.path.expanduser(target)))
             if os.path.isdir(new_dir):

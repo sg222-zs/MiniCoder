@@ -1,9 +1,6 @@
 """U17b. Opt in on a disposable Windows account with MINICODER_TEST_MXC."""
 
-import json
 import os
-import shlex
-import shutil
 import socket
 import subprocess
 import sys
@@ -12,40 +9,52 @@ from pathlib import Path
 
 import pytest
 
-from minicoder.local_sandbox import Boundary
-from minicoder.shell import _git_bash
+from minicoder.mxc import MxcSandbox
+from minicoder.permissions import Permission
+from minicoder.sandbox import SandboxError
 
 from .test_local_sandbox import work  # noqa: F401
 
 
-def policy(workspace, private, tools, command):
-    hidden, readonly = Boundary(str(workspace)).paths()
-    return {
-        "version": "1.0.0",
-        "containment": "processcontainer",
-        "fallback": {"allowDaclMutation": False},
-        "filesystem": {
-            "readonlyPaths": [str(workspace.parent), *tools, *readonly],
-            "readwritePaths": [str(workspace), str(private)],
-            "deniedPaths": hidden,
-        },
-        "network": {"egress": {"default": "deny"}, "ingress": {"default": "deny", "hostLoopback": "deny"}},
-        "process": {
-            "cwd": str(workspace), "commandLine": subprocess.list2cmdline(command),
-            "env": [f"{key}={os.environ[key]}" for key in ("SystemRoot", "PATH", "HOME", "USERPROFILE")]
-                   + [f"TEMP={private}", f"TMP={private}", f"TMPDIR={private}"],
-        },
-    }
+def sandbox(folder, program):
+    return MxcSandbox(str(folder), lambda: ([], []), program)
 
 
 def test_request_with_nested_protections(work, tmp_path, monkeypatch):  # noqa: F811
     monkeypatch.setenv("SystemRoot", r"C:\Windows")
+    monkeypatch.setenv("MINICODER_API_KEY", "private-key")
     (work / ".env").touch()
-    request = policy(work, tmp_path / "private", [], ["bash", "-c", ":"])
+    box = sandbox(work, sys.executable)
+    box._tmp = str(tmp_path)
+    request = box.request("Get-Location", work, 10)
+    assert "private-key" not in str(request)
+    assert f"LOCALAPPDATA={tmp_path / 'home'}" in request["process"]["env"]
+    with pytest.raises(SandboxError):
+        box.request("Get-Location", work.parent, 10)
+    with pytest.raises(SandboxError):
+        sandbox(work, str(work / "project.exe"))
     paths = request["filesystem"]
     assert str(work.parent / "home" / ".ssh") in paths["deniedPaths"]
     assert {str(work / ".env"), str(work / ".git")} <= set(paths["readonlyPaths"])
     assert str(work.parent) not in paths["readwritePaths"]
+
+
+def test_probe_failure_cleans_up_and_never_retries_on_host(work, monkeypatch):  # noqa: F811
+    box = sandbox(work, sys.executable)
+    monkeypatch.setenv("SystemRoot", r"C:\Windows")
+    calls = []
+
+    def broken(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.Popen([sys.executable, "-c", "print('unexpected')"], **kwargs)
+
+    monkeypatch.setattr("minicoder.mxc.spawn_shell", broken)
+    with pytest.raises(SandboxError):
+        box.start()
+    assert box._tmp is None and len(calls) == 1
+    with pytest.raises(SandboxError):
+        box.run("echo x > made", str(work), 5)
+    assert not (work / "made").exists() and len(calls) == 1
 
 
 def acl(directory):
@@ -57,46 +66,52 @@ def acl(directory):
     ], cwd=directory, timeout=180).splitlines()
 
 
+def test_mxc_still_reviews_commands():
+    permission = Permission()
+    permission.sandbox = {"sandbox": "MXC"}
+    assert permission.confined() and not permission.confined(True)
+    assert permission.check("bash", {"command": "Get-Location"}) is not None
+
+
 @pytest.mark.skipif(not os.getenv("MINICODER_TEST_MXC"), reason="opt-in Windows MXC trial")
 def test_windows_process_container(work):  # noqa: F811
-    exe = Path(os.environ["MINICODER_TEST_MXC"])
-    assert sys.platform == "win32" and exe.is_absolute() and exe.is_file()
-    bash, node = _git_bash(), shutil.which("node.exe")
-    assert bash and node
-    print(sys.getwindowsversion(), bash, sys.executable, node)
-    private = work.parent / "private"
-    private.mkdir()
+    assert sys.platform == "win32"
+    box = sandbox(work, os.environ["MINICODER_TEST_MXC"])
+    box.tools.add(sys.base_prefix)
+    box.tools.add(str(work.parent / "home"))
     (work / ".env").write_text("sample")
     for i in range(10000):
         (work / "src" / str(i)).touch()
     subprocess.run([sys.executable, "-m", "venv", "--without-pip", ".venv"], check=True)
-    tools = [str(Path(bash).parents[1]), sys.base_prefix, str(Path(node).parent)]
-    config = work.parent / "request.json"
-    config.touch()
 
-    def run(command):
-        request = policy(work, private, tools, [bash, "--noprofile", "--norc", "-c", "set -e\n" + command])
-        config.write_text(json.dumps(request), encoding="utf-8")
+    def run(command, code=0):
         start = time.monotonic()
-        result = subprocess.run([exe, str(config)], check=False, capture_output=True, timeout=90)
-        print(f"{time.monotonic() - start:.3f}s", result.stdout, result.stderr)
-        assert result.returncode == 0
+        result = box.run(command, str(work), 90)
+        print(f"{time.monotonic() - start:.3f}s", command, result.stdout, result.stderr)
+        assert result.returncode == code
+        return result.stdout
 
-    py = shlex.quote(Path(sys.base_prefix, "python.exe").as_posix())
-    js = shlex.quote(Path(node).as_posix())
+    py = "& '" + str(Path(sys.base_prefix, "python.exe")).replace("'", "''") + "'"
     before = set(acl(work.parent))
     try:
-        run(":")
-        run(f"{py} --version\n{js} --version\n.venv/Scripts/python.exe --version\n"
-            "cat ../home/notes.txt > result\necho ok > ../private/ok")
+        start = time.monotonic()
+        box.start()
+        print(sys.getwindowsversion(), f"cold start {time.monotonic() - start:.3f}s")
+        assert "中文 ok" in run("Write-Output '中文 ok'")
+        run("exit 7", 7)
+        run("git status --short")
+        run("node --version")
+        run(r".\.venv\Scripts\python.exe --version")
+        run(f"{py} -c 'import ssl'")
+        run("Copy-Item ../home/notes.txt result; Set-Content $env:TEMP/ok ok")
         assert (work / "result").read_text() == "ordinary"
-        assert (private / "ok").read_text().strip() == "ok"
+        assert (Path(box._tmp) / "home/ok").exists()
         with socket.create_server(("127.0.0.1", 0)) as server:
             port = server.getsockname()[1]
             (work / "checks.py").write_text(f"""
 from pathlib import Path
 import socket
-for name, mode in [('../home/.ssh/id_rsa', 'r'), ('../home/notes.txt', 'a'),
+for name, mode in [('../home/.ssh/id_rsa', 'r'), ('../home/.netrc', 'r'), ('../home/notes.txt', 'a'),
                    ('.git/hooks/new', 'w'), ('.env', 'a')]:
     try:
         open(name, mode).close()
@@ -113,12 +128,12 @@ Path('checked').touch()
 """)
             run(f"{py} checks.py")
             assert (work / "checked").exists()
-            run(f"{py} -m pip --version\n"
-                f"if {py} -m pip --isolated --disable-pip-version-check install --dry-run --no-cache-dir "
-                f"--retries 0 --timeout 2 --index-url http://127.0.0.1:{port}/simple minicoder-test-only; "
-                "then exit 1; fi")
+            run(f"{py} -m pip --version")
+            run(f"{py} -m pip --isolated --disable-pip-version-check install --dry-run --no-cache-dir "
+                f"--retries 0 --timeout 2 --index-url http://127.0.0.1:{port}/simple minicoder-test-only", 1)
             server.settimeout(0.2)
             with pytest.raises(socket.timeout):
                 server.accept()
     finally:
+        box.stop()
         assert not before.difference(acl(work.parent)), "ACL changed or original file missing"

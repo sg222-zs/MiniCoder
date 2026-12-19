@@ -237,8 +237,9 @@ def test_one_shot_with_yes_is_what_it_was_before(monkeypatch):
 
 
 def test_windows_without_isolation(monkeypatch):
+    monkeypatch.delenv("MINICODER_MXC", raising=False)
     permission = Permission()
-    monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.setattr(cli.sys, "platform", "win32")
     assert _start_local_sandbox(permission) is None
     assert "Windows" in permission.sandbox["sandbox_problem"]
     for background in (False, True):

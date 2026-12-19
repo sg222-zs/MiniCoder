@@ -430,7 +430,7 @@ def main():
     elif not args.prompt:
         permission.ask = lambda name, arguments: _ask_permission(
             name, arguments, permission.always_rule(name, arguments), permission.outside(name, arguments),
-            leaves_sandbox=permission.sandboxed and not permission.confined(arguments.get("outside_sandbox")))
+            leaves_sandbox=permission.confined() and not permission.confined(arguments.get("outside_sandbox")))
     # start the sandbox before anything else spawns processes: if Docker was
     # asked for and cannot start, stop here rather than run bash on the host
     # with nobody to leave full mode later, the light one would never be used
@@ -598,16 +598,23 @@ def _web_tools(config: Config) -> list:
 def _start_local_sandbox(permission: Permission) -> LocalSandbox | None:
     """What the operating system offers. Without it every command asks first,
     so nothing runs on the host that the user has not seen."""
-    if os.name == "nt":
-        permission.sandbox = {"sandbox_problem": "This build has no Windows sandbox. Commands run on the host."}
-        return None
-    runner = LocalSandbox(os.getcwd(), permission.protected)
+    windows = sys.platform == "win32"
     try:
+        if windows:
+            from .mxc import MxcSandbox
+            if not (program := os.getenv("MINICODER_MXC")):
+                raise SandboxError("Windows MXC is not configured. Commands run on the host.")
+            runner = MxcSandbox(os.getcwd(), permission.protected, program)
+        else:
+            runner = LocalSandbox(os.getcwd(), permission.protected)
         runner.start()
     except SandboxError as e:
         permission.sandbox = {"sandbox_problem": str(e)}
         return None
-    permission.sandboxed, permission.sandbox = True, {"sandbox": runner.name}
+    permission.sandbox = {"sandbox": runner.name}
+    if windows:
+        permission.sandbox["sandbox_problem"] = "Experimental PowerShell sandbox. Commands still require review."
+    permission.sandboxed = not windows
     # like for Docker below: a `kill` must not leave the private /tmp behind
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     return runner

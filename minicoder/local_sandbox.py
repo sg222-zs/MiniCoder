@@ -162,6 +162,9 @@ class LocalSandbox:
 
     # -- lifecycle -----------------------------------------------------------------
 
+    probe = ":"
+    expected_output: str | None = None
+
     def start(self) -> None:
         """Try it. That the program exists proves little: the system may forbid
         user namespaces, or keep a sandbox-exec that no longer works."""
@@ -173,16 +176,16 @@ class LocalSandbox:
         self._tmp = os.path.realpath(tempfile.mkdtemp(prefix="minicoder-tmp-"))
         atexit.register(self.stop)
         try:
-            proc = self.run(":", self.workspace, timeout=10)
+            proc = self.run(self.probe, self.workspace, timeout=10)
         except (OSError, subprocess.TimeoutExpired) as e:
             self.stop()
             raise SandboxError(f"{self.name} does not work here: {e}") from e
         except SandboxError:
             self.stop()
             raise
-        if proc.returncode != 0:
+        if proc.returncode != 0 or (self.expected_output and self.expected_output not in proc.stdout):
             self.stop()
-            raise SandboxError(f"{self.name} does not work here: {_first_line(proc.stderr)}")
+            raise SandboxError(f"{self.name} does not work here: {_first_line(proc.stderr or proc.stdout)}")
 
     def stop(self) -> None:
         """Safe to call more than once."""

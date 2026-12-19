@@ -14,7 +14,7 @@ API_KEYS = ("MINICODER_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY")
 # what a .env may set: settings and keys of model services, not LD_PRELOAD or PATH
 _DOTENV_NAMES = re.compile(r"(MINICODER|OPENAI)_|\w+_API_")
 # ... and of those, not the one that decides what needs the user's approval
-_DOTENV_REFUSED = {"MINICODER_MODE"}
+_DOTENV_REFUSED = {"MINICODER_MODE", "MINICODER_MXC"}
 
 
 def _load_dotenv():

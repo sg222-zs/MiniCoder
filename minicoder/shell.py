@@ -62,11 +62,13 @@ def run_shell(command: str, check: bool = False, **kwargs) -> subprocess.Complet
     return subprocess.run(command, shell=True, check=check, **kwargs)
 
 
-def spawn_shell(command: str, **kwargs) -> subprocess.Popen:
+def spawn_shell(command: str | list[str], **kwargs) -> subprocess.Popen:
     """Like run_shell, but return the running process, in its own process
     group so kill_tree can end the command together with its children."""
     if os.name != "nt":
         kwargs["start_new_session"] = True
+    if isinstance(command, list):
+        return subprocess.Popen(command, **kwargs)
     bash = _git_bash()
     if bash is not None:
         return subprocess.Popen([bash, "-c", _posixify_drive_paths(command)], shell=False, **kwargs)
