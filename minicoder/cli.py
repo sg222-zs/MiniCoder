@@ -599,6 +599,7 @@ def _start_local_sandbox(permission: Permission) -> LocalSandbox | None:
     """What the operating system offers. Without it every command asks first,
     so nothing runs on the host that the user has not seen."""
     if os.name == "nt":
+        permission.sandbox = {"sandbox_problem": "This build has no Windows sandbox. Commands run on the host."}
         return None
     runner = LocalSandbox(os.getcwd(), permission.protected)
     try:

@@ -217,7 +217,10 @@ class LocalSandbox:
         return proc, lambda: kill_tree(proc)
 
     def env(self) -> dict[str, str]:
-        kept = {k: v for k, v in os.environ.items() if not SECRET_NAMES.search(k)}
+        # SECRET_NAMES removes GIT_CONFIG_KEY_n. Git rejects an orphaned
+        # count, and the accompanying values may themselves be sensitive.
+        kept = {k: v for k, v in os.environ.items()
+                if not SECRET_NAMES.search(k) and not k.startswith(("GIT_CONFIG_COUNT", "GIT_CONFIG_VALUE_"))}
         return {**kept, "TMPDIR": self._tmp if self._mac else "/tmp"}
 
     def argv(self, command: str, cwd: str) -> list[str]:

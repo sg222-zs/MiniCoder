@@ -8,6 +8,7 @@ import sys
 import pytest
 
 from minicoder import Agent, Config, cli
+from minicoder.cli import _start_local_sandbox
 from minicoder.demo import ScriptedLLM
 from minicoder.llm import LLMResponse, ToolCall
 from minicoder.permissions import Permission
@@ -175,7 +176,7 @@ def test_process_confines_commands_or_asks(process, tmp_path):  # noqa: F811
         assert not any(e["type"] == "approval_requested" for e in client.events)
         assert (tmp_path / "made").exists() and not (tmp_path.parent / "escaped").exists()
     else:
-        assert os.name == "nt" or ready["sandbox_problem"]
+        assert ready["sandbox_problem"]
         assert client.wait("review_finished")["reason"] == "writes elsewhere"  # a model decides, not the user
         client.wait("turn_finished")
         assert not any(e["type"] == "approval_requested" for e in client.events)
@@ -233,6 +234,15 @@ def test_one_shot_with_yes_is_what_it_was_before(monkeypatch):
     agent, started = _main(monkeypatch, ["-p", "x", "--yes"], MINICODER_MODE="review")
     assert (started, agent.permission.mode) == ([], "full")
     assert next(t for t in agent.tools if t.name == "bash") in ALL_TOOLS
+
+
+def test_windows_without_isolation(monkeypatch):
+    permission = Permission()
+    monkeypatch.setattr(os, "name", "nt")
+    assert _start_local_sandbox(permission) is None
+    assert "Windows" in permission.sandbox["sandbox_problem"]
+    for background in (False, True):
+        assert permission.check("bash", {"command": "echo test", "run_in_background": background}) is not None
 
 
 def test_no_sandbox_means_asking(monkeypatch):
