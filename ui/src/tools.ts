@@ -25,6 +25,7 @@ const ACTS: Record<string, string> = {
 
 /** A step of browser_act. element: what its ref means, as `button 'Save'` */
 export function act(args: Arguments, element?: string): string {
+  if (Array.isArray(args.fields)) return t`填写 ${args.fields.length} 个字段`;
   const name = element?.match(/'(.*)'|"(.*)"/)?.slice(1).find(Boolean) ?? element ?? (typeof args.ref === "string" ? args.ref : "");
   const text = typeof args.text === "string" ? (args.action === "type" ? t`“${args.text}”` : args.text) : "";
   return [t(ACTS[String(args.action)] ?? String(args.action)), text, name && (text ? t`（${name}）` : t`“${name}”`)].filter(Boolean).join(" ");
@@ -32,6 +33,7 @@ export function act(args: Arguments, element?: string): string {
 
 export function describe(args: Arguments): string {
   if (typeof args.command === "string") return `$ ${args.command}${args.outside_sandbox ? t`\n（申请在沙箱外运行）` : ""}`;
+  if (Array.isArray(args.args)) return `$ git ${args.args.map((a) => (/^[\w./:=@-]+$/.test(String(a)) ? a : JSON.stringify(a))).join(" ")}`;
   return Object.entries(args).map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`).join("\n");
 }
 
@@ -133,7 +135,7 @@ export function ago(at: number, now = Date.now()): string {
 
 const VERBS: Record<string, string> = {
   read_file: "查看", read_document: "阅读", grep: "搜索", glob: "查找", search_code: "检索代码", edit_file: "修改", write_file: "写入",
-  bash: "运行", web_fetch: "打开网页", web_search: "联网搜索", agent: "子任务", todo_write: "更新计划", load_skill: "使用技能",
+  bash: "运行", git: "Git 操作", web_fetch: "打开网页", web_search: "联网搜索", agent: "子任务", todo_write: "更新计划", load_skill: "使用技能",
   browser_open: "浏览器打开", browser_read: "读取页面", browser_act: "操作页面", browser_screenshot: "页面截图", browser_console: "查看控制台", preview_server: "本地服务",
 };
 export const verb = (name: string) => t(VERBS[name] ?? name);

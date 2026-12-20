@@ -4,6 +4,7 @@ import concurrent.futures
 import threading
 import time
 from types import SimpleNamespace
+from typing import ClassVar
 
 from examples.multi_agent_demo import run_demo
 from minicoder.agent import Agent
@@ -63,7 +64,7 @@ def test_single_sub_agent_keeps_its_existing_contract(monkeypatch):
     assert parent_todo.render() == "1. [pending] parent task"
 
 
-def test_named_sub_agents_overlap_and_report_in_input_order(monkeypatch):
+def test_named_research_agents_overlap_and_report_in_input_order(monkeypatch):
     parent, tool, parent_todo = parent_agent()
     barrier = threading.Barrier(3)
     completed = {role: threading.Event() for role in ("researcher", "implementer", "reviewer")}
@@ -93,7 +94,7 @@ def test_named_sub_agents_overlap_and_report_in_input_order(monkeypatch):
         {"name": "implementer", "task": "fix"},
         {"name": "reviewer", "task": "check"},
     ]
-    result = tool.execute(tasks=tasks)
+    result = tool.execute(tasks=tasks, mode="research")  # coder workers take turns, see test_correctness.py
 
     assert events == ["reviewer", "implementer", "researcher"]
     assert result.index("### researcher") < result.index("### implementer") < result.index("### reviewer")
@@ -340,3 +341,35 @@ def test_agent_mode_schema_and_validation(monkeypatch):
     _, tool, _ = parent_agent()
     assert tool.execute(task="inspect", mode="writer").startswith("Error:")
     assert tool.execute(tasks=[{"task": "inspect", "mode": "writer"}]).startswith("Error:")
+
+
+def test_what_a_sub_agent_does_is_shown_beside_the_conversation():
+    from minicoder.demo import ScriptedLLM
+    from minicoder.events import EventStream
+    from minicoder.llm import LLMResponse, ToolCall
+    from minicoder.tools.base import Tool
+
+    class Look(Tool):
+        name, description = "look", "Look."
+        parameters: ClassVar[dict] = {"type": "object", "properties": {"at": {"type": "string"}}}
+
+        def execute(self, at=""):
+            return f"saw {at}"
+
+    def call(name, **arguments):
+        return LLMResponse(tool_calls=[ToolCall(id=f"c_{name}", name=name, arguments=arguments)])
+
+    llm = ScriptedLLM([call("agent", tasks=[{"name": "scout", "task": "find the parser"}]),
+                       call("look", at="src"), LLMResponse(content="it is in src"), LLMResponse(content="done")])
+    events = []
+    parent = Agent(llm=llm, tools=[AgentTool(), Look()], permission=Permission(mode="full"))
+    parent.events = EventStream(events.append)
+    parent.chat("go")
+    sub = [{k: v for k, v in e.items() if k != "seq"} for e in events if e["type"].startswith("subagent_")]
+    assert [e["type"] for e in sub] == ["subagent_started", "subagent_tool_started", "subagent_tool_finished",
+                                        "subagent_text", "subagent_finished"]
+    assert sub[0] == {"type": "subagent_started", "id": sub[0]["id"], "name": "scout", "task": "find the parser", "mode": "coder"}
+    assert sub[2]["result"] == "saw src" and sub[3]["text"] == "it is in src"
+    assert (sub[4]["status"], sub[4]["report"]) == ("done", "it is in src")
+    # the worker's steps are not steps of the parent's turn
+    assert [e["name"] for e in events if e["type"] == "tool_started"] == ["agent"]

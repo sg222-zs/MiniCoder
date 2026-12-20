@@ -1,6 +1,9 @@
-"""Run after installing the built wheel, not an editable checkout."""
+"""Run after installing the built wheel, not an editable checkout.
 
-import hashlib
+The wheel is what desktop/build_runtime.py puts into the desktop program. Since
+U14 it has no command line and no page of its own: the window brings its page,
+and it starts the Host, which starts the engines."""
+
 import json
 import os
 import shutil
@@ -21,280 +24,32 @@ def main():
     assert not package.is_relative_to(checkout / "minicoder"), "checkout shadows the installed wheel"
     assert minicoder.__version__ == metadata.version("minicoder")
     with zipfile.ZipFile(wheel) as archive:
-        sources = [name for name in archive.namelist() if name.startswith("minicoder/") and name.endswith(".py")]
+        names = archive.namelist()
+        sources = [name for name in names if name.startswith("minicoder/") and name.endswith(".py")]
         expected = {path.relative_to(checkout).as_posix() for path in (checkout / "minicoder").rglob("*.py")}
         assert set(sources) == expected and len(sources) == len(expected), "wheel source inventory differs"
-        page = [name for name in archive.namelist() if name.startswith("minicoder/web/static/")]
-        assert "minicoder/web/static/index.html" in page and any(name.endswith(".js") for name in page), \
-            "the page is missing: run `npm ci && npm run build` in ui/ before building the wheel"
+        assert not any(name.startswith(("minicoder/web/", "minicoder/cli")) for name in names), "an old entry is still packed"
         for name in sources:
             relative = PurePosixPath(name)
             assert ".." not in relative.parts
             assert (checkout / relative).read_bytes() == archive.read(name), name
             assert (package.parent / relative).read_bytes() == archive.read(name), name
-    with tempfile.TemporaryDirectory(prefix="minicoder-wheel-") as work:
-        cli = shutil.which("minicoder")
-        assert cli, "installed console entry point is missing"
-        help_result = subprocess.run([cli, "--help"], cwd=work, capture_output=True, text=True, check=True)
-        assert "minicoder" in help_result.stdout.lower()
-        env = os.environ.copy()
-        for key in ("OPENAI_API_KEY", "DEEPSEEK_API_KEY", "MINICODER_API_KEY", "PYTHONPATH"):
-            env.pop(key, None)
-        env.update(HOME=work, USERPROFILE=work)
-        sessions = Path(work) / ".minicoder" / "sessions"
-        sessions.mkdir(parents=True)
-        original = sessions / "wheel-session.json"
-        prefix = [
-            {"role": "user", "content": "saved before the restart"},
-            {"role": "assistant", "content": "first answer"},
-        ]
-        original.write_text(json.dumps({
-            "id": "wheel-session",
-            "model": "fixture-model",
-            "saved_at": "2026-01-01 12:00:00",
-            "messages": [*prefix, {"role": "user", "content": "try another approach"}],
-        }), encoding="utf-8")
-        before = original.read_bytes()
-        (sessions / "corrupt-session.json").write_text('{"model": "m", "messages": null}', encoding="utf-8")
-        catalog = subprocess.run([cli, "--list-sessions"], cwd=work, env=env,
-                                 capture_output=True, text=True, check=True)
-        assert "wheel-session" in catalog.stdout and "saved before the restart" in " ".join(catalog.stdout.split())
-        assert "corrupt-session" not in catalog.stdout
-        filtered = subprocess.run(
-            [cli, "--list-sessions", "BEFORE THE RESTART"], cwd=work, env=env, capture_output=True, text=True, check=True, timeout=20
-        )
-        assert "wheel-session" in filtered.stdout and not filtered.stderr
-        as_json = subprocess.run(
-            [cli, "--list-sessions", "BEFORE THE RESTART", "--json"], cwd=work, env=env,
-            capture_output=True, text=True, check=True, timeout=20,
-        )
-        assert not as_json.stderr
-        assert json.loads(as_json.stdout) == [{
-            "id": "wheel-session", "model": "fixture-model", "saved_at": "2026-01-01 12:00:00",
-            "preview": "saved before the restart",
-        }]
-        assert original.read_bytes() == before
-        project = Path(work) / "project"
-        project.mkdir()
-        (sessions / "project-session.json").write_text(json.dumps({
-            "model": "fixture-model", "cwd": str(project.resolve()), "messages": [],
-        }), encoding="utf-8")
-        here_args = [cli, "--list-sessions", "--here", "--json"]
-        here = subprocess.run(here_args, cwd=project, env=env, capture_output=True, text=True, check=True, timeout=20)
-        elsewhere = subprocess.run(here_args, cwd=work, env=env, capture_output=True, text=True, check=True, timeout=20)
-        assert not here.stderr and not elsewhere.stderr
-        assert json.loads(here.stdout) == [{"id": "project-session", "model": "fixture-model", "saved_at": "?", "preview": ""}]
-        assert json.loads(elsewhere.stdout) == []
-        renamed = subprocess.run(
-            [cli, "--rename-session", "project-session", "--title", "Wheel release"], cwd=work, env=env,
-            capture_output=True, text=True, check=True, timeout=20,
-        )
-        assert "Renamed session: project-session" in renamed.stdout and not renamed.stderr
-        titled_catalog = subprocess.run(
-            [cli, "--list-sessions", "WHEEL RELEASE", "--json"], cwd=work, env=env,
-            capture_output=True, text=True, check=True, timeout=20,
-        )
-        assert json.loads(titled_catalog.stdout) == [{
-            "id": "project-session", "title": "Wheel release", "model": "fixture-model",
-            "saved_at": json.loads((sessions / "project-session.json").read_text(encoding="utf-8"))["saved_at"],
-            "preview": "",
-        }]
-        titled_inspect = subprocess.run(
-            [cli, "--inspect-session", "project-session", "--json"], cwd=work, env=env,
-            capture_output=True, text=True, check=True, timeout=20,
-        )
-        assert json.loads(titled_inspect.stdout)["title"] == "Wheel release"
-        cleared = subprocess.run(
-            [cli, "--rename-session", "project-session", "--title", ""], cwd=work, env=env,
-            capture_output=True, text=True, check=True, timeout=20,
-        )
-        assert "Removed session title: project-session" in cleared.stdout and not cleared.stderr
-        assert "title" not in json.loads((sessions / "project-session.json").read_text(encoding="utf-8"))
-        inspected = subprocess.run([cli, "--inspect-session", "wheel-session"], cwd=work, env=env,
-                                   capture_output=True, text=True, check=True)
-        assert "Session: wheel-session" in inspected.stdout and "Model: fixture-model" in inspected.stdout
-        assert "Messages: 3" in inspected.stdout and "Retained turns: 2" in inspected.stdout
-        assert prefix[0]["content"] not in inspected.stdout
-        inspected_json = subprocess.run(
-            [cli, "--inspect-session", original.stem, "--json"], cwd=work, env=env,
-            capture_output=True, text=True, check=True, timeout=20,
-        )
-        assert not inspected_json.stderr
-        assert json.loads(inspected_json.stdout) == {
-            "id": "wheel-session", "model": "fixture-model", "saved_at": "2026-01-01 12:00:00",
-            "stored_messages": 3, "retained_turns": 2,
-        }
-        assert original.read_bytes() == before
-        (sessions / "activity-session.json").write_text(json.dumps({
-            "model": "fixture-model",
-            "messages": [
-                {"role": "user", "content": "touch files"},
-                {"role": "assistant", "content": None, "tool_calls": [
-                    {"id": "r1", "type": "function", "function": {"name": "read_file", "arguments": json.dumps({"file_path": "src/app.py"})}},
-                    {"id": "w1", "type": "function", "function": {"name": "write_file", "arguments": json.dumps({"file_path": "out.txt"})}},
-                    {"id": "b1", "type": "function", "function": {"name": "bash", "arguments": json.dumps({"command": "ls"})}},
-                ]},
-                {"role": "tool", "tool_call_id": "r1", "content": "file body"},
-                {"role": "tool", "tool_call_id": "b1", "content": "listing"},
-            ],
-        }), encoding="utf-8")
-        activity = subprocess.run(
-            [cli, "--inspect-session", "activity-session", "--file-activity", "--json"], cwd=work, env=env,
-            capture_output=True, text=True, check=True, timeout=20,
-        )
-        assert not activity.stderr
-        report = json.loads(activity.stdout)
-        assert report["file_activity"] == [
-            {"file_path": "out.txt", "tool": "write_file", "requests": 1, "recorded_replies": 0},
-            {"file_path": "src/app.py", "tool": "read_file", "requests": 1, "recorded_replies": 1},
-        ]
-        assert "file body" not in activity.stdout
-        tool_activity = subprocess.run(
-            [cli, "--inspect-session", "activity-session", "--tool-activity", "--json"], cwd=work, env=env,
-            capture_output=True, text=True, check=True, timeout=20,
-        )
-        assert not tool_activity.stderr
-        report = json.loads(tool_activity.stdout)
-        assert report["tool_activity"] == [
-            {"tool": "bash", "requests": 1, "recorded_replies": 1},
-            {"tool": "read_file", "requests": 1, "recorded_replies": 1},
-            {"tool": "write_file", "requests": 1, "recorded_replies": 0},
-        ]
-        assert "listing" not in tool_activity.stdout and "file body" not in tool_activity.stdout
-        pinned_fixture = sessions / "pinned-session.json"
-        pinned_fixture.write_text(json.dumps({"model": "fixture-model", "messages": []}), encoding="utf-8")
-        pin = subprocess.run([cli, "--pin-session", "pinned-session"], cwd=work, env=env,
-                             capture_output=True, text=True, check=True, timeout=20)
-        assert pin.stdout.strip() == "Pinned session: pinned-session" and not pin.stderr
-        pinned_catalog = subprocess.run(
-            [cli, "--list-sessions", "--pinned", "--json"], cwd=work, env=env,
-            capture_output=True, text=True, check=True, timeout=20,
-        )
-        assert json.loads(pinned_catalog.stdout) == [
-            {
-                "id": "pinned-session", "model": "fixture-model",
-                "saved_at": json.loads(pinned_fixture.read_text(encoding="utf-8"))["saved_at"],
-                "preview": "",
-            },
-        ]
-        unpin = subprocess.run([cli, "--unpin-session", "pinned-session"], cwd=work, env=env,
-                               capture_output=True, text=True, check=True, timeout=20)
-        assert unpin.stdout.strip() == "Unpinned session: pinned-session" and not unpin.stderr
-        empty_pins = subprocess.run(
-            [cli, "--list-sessions", "--pinned", "--json"], cwd=work, env=env,
-            capture_output=True, text=True, check=True, timeout=20,
-        )
-        assert json.loads(empty_pins.stdout) == []
-        assert "pinned_at" not in json.loads(pinned_fixture.read_text(encoding="utf-8"))
-        forked = subprocess.run([cli, "--fork-session", "wheel-session", "--before-turn", "2"], cwd=work, env=env,
-                                 capture_output=True, text=True, check=True, timeout=20)
-        assert forked.stdout.startswith("Forked session: ") and not forked.stderr
-        fork_id = forked.stdout.strip().removeprefix("Forked session: ")
-        assert fork_id != original.stem and original.read_bytes() == before
-        child = json.loads((sessions / f"{fork_id}.json").read_text(encoding="utf-8"))
-        assert child["id"] == fork_id and child["model"] == "fixture-model" and child["messages"] == prefix
-        fork_inspected = subprocess.run([cli, "--inspect-session", fork_id], cwd=work, env=env,
-                                        capture_output=True, text=True, check=True, timeout=20)
-        assert "Messages: 2" in fork_inspected.stdout and "Retained turns: 1" in fork_inspected.stdout
-        assert prefix[0]["content"] not in fork_inspected.stdout
-        archives = {path.name: path.read_bytes() for path in sessions.iterdir()}
-        compared = subprocess.run([cli, "--compare-sessions", original.stem, fork_id], cwd=work, env=env,
-                                  capture_output=True, text=True, check=True, timeout=20)
-        assert "Shared stored messages: 2" in compared.stdout
-        assert "Remaining messages: 1 left, 0 right" in compared.stdout
-        assert prefix[0]["content"] not in compared.stdout and not compared.stderr
-        assert {path.name: path.read_bytes() for path in sessions.iterdir()} == archives
-        transcript = sessions / "dialogue.json"
-        transcript.write_text(json.dumps({"model": "fixture-model", "messages": [
-            {"role": "user", "content": "请继续"},
-            {"role": "assistant", "content": "Visible answer", "reasoning_content": "private reasoning",
-             "tool_calls": [{"id": "fixture", "function": {"name": "synthetic", "arguments": "{}"}}]},
-            {"role": "tool", "content": "private tool output"},
-            {"role": "user", "content": [{"type": "text", "text": "private structured body"}]},
-        ]}, ensure_ascii=False), encoding="utf-8")
-        original_transcript = transcript.read_bytes()
-        exported = subprocess.run(
-            [cli, "--export-session", transcript.stem], cwd=work, env=env | {"PYTHONIOENCODING": "ascii"},
-            capture_output=True, check=True, timeout=20,
-        )
-        expected_transcript = "# Session dialogue\n\n## User\n\n请继续\n\n## Assistant\n\nVisible answer\n"
-        assert exported.stdout == expected_transcript.encode("utf-8")
-        assert not exported.stderr and transcript.read_bytes() == original_transcript
-        content_search = subprocess.run(
-            [cli, "--list-sessions", "visible ANSWER", "--search-content", "--json"],
-            cwd=work, env=env, capture_output=True, encoding="utf-8", check=True, timeout=20,
-        )
-        assert json.loads(content_search.stdout) == [
-            {"id": "dialogue", "model": "fixture-model", "saved_at": "?", "preview": "请继续"},
-        ]
-        assert not content_search.stderr and transcript.read_bytes() == original_transcript
-        context = subprocess.run(
-            [cli, "--inspect-session", transcript.stem, "--context", "--json"],
-            cwd=work, env=env, capture_output=True, encoding="utf-8", check=True, timeout=20,
-        )
-        usage = json.loads(context.stdout)["context"]
-        assert usage["unestimated_content_messages"] == 1
-        assert usage["by_component"]["tool_calls"] > 0 and usage["by_component"]["tool_results"] > 0
-        assert usage["estimated_tokens"] == sum(usage["by_component"].values())
-        assert "private" not in context.stdout and not context.stderr
-        assert transcript.read_bytes() == original_transcript
-        backup = Path(work) / "backup"
-        exported_all = subprocess.run(
-            [cli, "--export-all-sessions", str(backup)], cwd=work, env=env,
-            capture_output=True, text=True, check=True, timeout=20,
-        )
-        index = json.loads((backup / "index.json").read_text(encoding="utf-8"))
-        assert {row["id"] for row in index} == {
-            "wheel-session", "project-session", "dialogue", "pinned-session", "activity-session", fork_id,
-        }
-        assert all((backup / row["file"]).is_file() for row in index)
-        assert "Visible answer" in (backup / "dialogue.md").read_text(encoding="utf-8")
-        assert "private" not in (backup / "dialogue.md").read_text(encoding="utf-8")
-        assert "Exported 6 sessions" in exported_all.stdout and not exported_all.stderr
-        assert original.read_bytes() == before and transcript.read_bytes() == original_transcript
-        version = subprocess.run([cli, "--version"], cwd=work, env=env, capture_output=True, text=True, check=True)
-        assert version.stdout.strip() == f"minicoder {minicoder.__version__}"
-        invalid = subprocess.run([cli, "--resume", "corrupt-session"], cwd=work, env=env,
-                                 capture_output=True, text=True, check=False)
-        assert invalid.returncode == 1 and "invalid session file" in invalid.stderr.lower(), invalid
-        # The package is already imported from site-packages; this path is only for test fixtures.
-        sys.path.insert(0, str(checkout))
-        import pytest
+    assert shutil.which("minicoder") is None and shutil.which("minicoder-web") is None, "the old commands are installed"
+    assert shutil.which("minicoder-host"), "the Host's command is missing"
 
-        result = int(
-            pytest.main(
-                [
-                    "-q",
-                    "--import-mode=importlib",
-                    str(checkout / "tests/test_mcp_resources.py"),
-                    str(checkout / "tests/test_budget.py"),
-                    str(checkout / "tests/test_multi_agent.py"),
-                    str(checkout / "tests/test_session.py") + "::test_failed_save_preserves_the_last_complete_session",
-                    str(checkout / "tests/test_session.py") + "::test_successful_save_replaces_the_complete_session",
-                    "--basetemp=" + str(Path(work) / "pytest"),
-                    "-o",
-                    "cache_dir=" + str(Path(work) / "cache"),
-                ]
-            )
-        )
-        loaded = {name: Path(module.__file__).resolve() for name, module in list(sys.modules.items())
-                  if (name == "minicoder" or name.startswith("minicoder.")) and getattr(module, "__file__", None)}
-        assert all(path.is_relative_to(package) for path in loaded.values()), loaded
-    print(json.dumps({"version": minicoder.__version__, "wheelSha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
-                      "packageRoot": str(package), "matchingPythonFiles": len(sources),
-                      "consoleExit": help_result.returncode, "sessionCatalogExit": catalog.returncode,
-                      "sessionFilterExit": filtered.returncode, "sessionHereExit": here.returncode,
-                      "sessionInspectExit": inspected.returncode, "sessionInspectJsonExit": inspected_json.returncode,
-                      "sessionRenameExit": renamed.returncode, "sessionTitleCatalogExit": titled_catalog.returncode,
-                      "sessionTitleInspectExit": titled_inspect.returncode, "sessionTitleClearExit": cleared.returncode,
-                      "sessionPinExit": pin.returncode, "sessionPinnedCatalogExit": pinned_catalog.returncode,
-                      "sessionUnpinExit": unpin.returncode, "sessionEmptyPinsExit": empty_pins.returncode,
-                      "invalidSessionExit": invalid.returncode,
-                      "sessionForkExit": forked.returncode, "forkInspectExit": fork_inspected.returncode,
-                      "sessionCompareExit": compared.returncode, "sessionExportExit": exported.returncode,
-                      "sessionContentExit": content_search.returncode, "sessionContextExit": context.returncode,
-                      "sessionExportAllExit": exported_all.returncode, "resourceTestsExit": result}, indent=2))
-    raise SystemExit(result)
+    with tempfile.TemporaryDirectory(prefix="minicoder-wheel-") as work:
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("MINICODER_", "OPENAI_"))} | {"MINICODER_BROWSER_WINDOW": "0"}
+        env |= {"HOME": work, "USERPROFILE": work, "OPENAI_API_KEY": "test", "MINICODER_SANDBOX": "off"}
+        # the engine, as the Host starts it: it says that it is ready, and ends with its input
+        engine = subprocess.run([sys.executable, "-I", "-c", "from minicoder.start import main; main()"], cwd=work, env=env,
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=False)
+        assert engine.returncode == 0, engine.stderr
+        assert json.loads(engine.stdout.splitlines()[0])["type"] == "ready"
+        # the Host, as the window starts it
+        host = subprocess.run(["minicoder-host"], cwd=work, env=env, input="", capture_output=True, text=True, timeout=60, check=False)
+        assert host.returncode == 0, host.stderr
+        assert json.loads(host.stdout.splitlines()[0])["type"] == "connected"
+    print("installed wheel OK:", wheel.name)
 
 
 if __name__ == "__main__":

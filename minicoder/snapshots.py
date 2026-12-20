@@ -11,6 +11,10 @@ their branches change, and the copies have a folder of their own,
 quiet: how many turns came after it that have changed nothing. So the list also says what the last
 three turns did, which is needed to go back in the conversation (rewind).
 
+While a turn runs, the list ends with {"open": "begun" | "changing", ...}: if the program stops in the
+turn, the next one finds it there, and finishes the record with recover() (U6c). Otherwise the files
+it has changed could not be taken back, and the turns would be counted wrong.
+
 What it cannot bring back: files that git ignores, and those outside the working directory.
 A file that somebody has changed after the turn is left as it is. Without a git repository
 there is only the undo of the edit tools, see checkpoints.py.
@@ -77,9 +81,12 @@ def take(path: str, objects: str | None = None) -> str:
 class Turns:
     """The turns of one conversation that can be undone."""
 
-    def __init__(self, session_id: str, cwd: str):
+    def __init__(self, session_id: str, cwd: str, offline: bool = False):
+        """offline: for another process than the conversation's own, the Host when it branches the
+        conversation (U7b). It reads the conversation's own record of edits, not this process's."""
         self.cwd = os.path.realpath(cwd)
         self.folder = FOLDER / session_id
+        self._session, self._offline = session_id, offline
         self.problem: str | None = None  # why commands of the last turn cannot be undone
         self.last: dict | None = None  # for the event: can the last turn be undone, and its commands too?
         self._before: dict | None = None  # the turn that is running, if it has begun to change something
@@ -92,6 +99,7 @@ class Turns:
     def begin(self) -> None:
         self.last = None
         self._before, self._edits = None, checkpoints.pending()
+        self._write([*self._read(), {"open": "begun", "edits": self._edits}])
 
     def changing(self) -> None:
         """Something is about to be changed. Does nothing after the first time in a turn."""
@@ -105,9 +113,21 @@ class Turns:
             self._before["before"] = take(self.cwd, self.objects)
         except (OSError, ValueError) as e:
             self.problem = "no git repository" if "not a git repository" in str(e) else str(e)
+        self._write([*self._read(), {"open": "changing", **self._before}])
 
     def end(self) -> None:
         turn, self._before = self._before, None
+        self._settle(turn)
+
+    def recover(self) -> None:
+        """The program has stopped in a turn: finish its record, with the files as they are now."""
+        found = self._raw()
+        if found and "open" in found[-1]:
+            last = found[-1]
+            self._settle({"before": last.get("before"), "edits": last.get("edits", 0)} if last["open"] == "changing" else None)
+
+    def _settle(self, turn: dict | None) -> None:
+        """The record of a turn that has ended, in the place of its open one."""
         if turn is None:
             self._changed_nothing()
             return
@@ -122,7 +142,8 @@ class Turns:
             self._changed_nothing()
 
     def _changed_nothing(self) -> None:
-        if turns := self._read():
+        turns = self._read()
+        if turns or self._raw():  # also to drop the open one
             self._write(_silent(turns, 1))
 
     def _check_size(self) -> None:
@@ -181,6 +202,37 @@ class Turns:
         turns = self._last(count)
         if not turns:
             return {"files": [], "kept": [], "commands": True, "known": turns is not None}
+        restored, kept, outside, now = self._going_back(turns)
+        counted = {p: n for tree in set(restored.values()) for p, n in self._count(now, tree).items() if restored.get(p) == tree}
+        files = [{"path": p, **counted[p]} for p in sorted(restored) if p in counted]  # the others are as before already
+        return {"files": [*files, *({"path": p, "add": None, "del": None} for p in outside)], "kept": sorted(kept - set(restored)),
+                "commands": all(t["before"] and t.get("after") for t in turns), "known": True}
+
+    def bring_back(self, count: int) -> dict:
+        """The files as they were before the last `count` turns, without taking the turns back: for a
+        branch of the conversation (U7b). Only where all of them have snapshots. Raises ValueError."""
+        turns = self._last(count)
+        if turns is None or not all(t["before"] and t.get("after") for t in turns):
+            raise ValueError("what these turns have changed is not known")
+        if not turns:
+            return {"files": [], "kept": []}
+        restored, kept, _, _ = self._going_back(turns)
+        for tree in set(restored.values()):
+            self._restore(tree, [p for p, t in restored.items() if t == tree])
+        return {"files": sorted(restored), "kept": sorted(kept - set(restored))}
+
+    def state_at(self, count: int) -> tuple[str, bool]:
+        """The files as they were before the last `count` turns, as a tree: (tree, exact). Not exact:
+        that is not known any more, and the tree is the files as they are now. Raises ValueError, OSError."""
+        turns = self._last(count) if count else []
+        if turns and turns[-1]["before"]:
+            return turns[-1]["before"], all(t["before"] and t.get("after") for t in turns)
+        (self.folder / "objects").mkdir(parents=True, exist_ok=True, mode=0o700)
+        return take(self.cwd, self.objects), turns is not None and not turns
+
+    def _going_back(self, turns: list[dict]) -> tuple[dict[str, str], set[str], dict[str, None], str | None]:
+        """For going back before these turns, the latest first: (file -> the tree that has it as it will
+        be, files changed since that stay, files edited where there is no snapshot, the files now)."""
         # as undo() would go through them, but only in mind. Files are named by their content
         content: dict[str, str] = {}
         restored: dict[str, str] = {}  # file -> the tree that has it as it will be
@@ -199,10 +251,7 @@ class Turns:
                     content[path], restored[path] = was, before
                 elif current != was:
                     kept.add(path)
-        counted = {p: n for tree in set(restored.values()) for p, n in self._count(now, tree).items() if restored.get(p) == tree}
-        files = [{"path": p, **counted[p]} for p in sorted(restored) if p in counted]  # the others are as before already
-        return {"files": [*files, *({"path": p, "add": None, "del": None} for p in outside)], "kept": sorted(kept - set(restored)),
-                "commands": all(t["before"] and t.get("after") for t in turns), "known": True}
+        return restored, kept, outside, now
 
     def rewind(self, count: int, files: bool) -> dict:
         """The last turns have never been. files: nor what they have changed."""
@@ -264,18 +313,33 @@ class Turns:
                 git(self.cwd, "checkout-index", "--force", "-z", "--stdin", index=index, objects=self.objects, stdin=b"\0".join(back))
 
     def _edited(self, turn: dict) -> list[str]:
+        if self._offline:
+            return list(dict.fromkeys(checkpoints.changed_files(self._session, turn["edits"])))
         return list(dict.fromkeys(checkpoints.paths(turn["edits"])))
+
+    def _pending(self) -> int:
+        return checkpoints.recorded(self._session) if self._offline else checkpoints.pending()
 
     # -- on disk -----------------------------------------------------------------------------
 
-    def _read(self) -> list[dict]:
+    def _raw(self) -> list[dict]:
+        """As it is on disk, the turn that runs included."""
         try:
             turns = json.loads((self.folder / "turns.json").read_text(encoding="utf-8"))
+            return turns if isinstance(turns, list) else []
+        except (OSError, ValueError):
+            return []
+
+    def _read(self) -> list[dict]:
+        """The turns that have ended."""
+        try:
             known = []
-            for t in turns:  # one whose edits were undone one by one has nothing left
-                known = [*known, t] if t["edits"] <= checkpoints.pending() else _dropped(known, t)
+            for t in self._raw():  # one whose edits were undone one by one has nothing left
+                if "open" in t:
+                    continue
+                known = [*known, t] if t["edits"] <= self._pending() else _dropped(known, t)
             return known
-        except (OSError, ValueError, KeyError, TypeError):
+        except (KeyError, TypeError):
             return []
 
     def _write(self, turns: list[dict]) -> None:
@@ -294,6 +358,11 @@ def _silent(turns: list[dict], count: int) -> list[dict]:
 def _dropped(turns: list[dict], turn: dict) -> list[dict]:
     """Without this last one, which then counts as one that has changed nothing."""
     return _silent(turns, turn.get("quiet", 0) + 1)
+
+
+def session_paths(session_id: str) -> list[Path]:
+    """What goes when the conversation is deleted, see session.delete_session()."""
+    return [FOLDER / session_id]
 
 
 def forget_old() -> None:

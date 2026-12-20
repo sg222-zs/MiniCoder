@@ -1,16 +1,17 @@
 import { setLanguage, t } from "../i18n.ts";
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { app, NEW, NO_FILES, useApp, useSession, type Prefs } from "../store.ts";
+import { app, NEW, NO_FILES, useApp, useSession, type Prefs, type Question as Asked } from "../store.ts";
 import type { Session } from "../state.ts";
 import { Aside } from "./Aside.tsx";
 import { Dialog, Icon, type IconName } from "./bits.tsx";
 import { Composer } from "./Composer.tsx";
 import { Divider } from "./Divider.tsx";
-import { Folders } from "./Folders.tsx";
-import { Approvals, Log } from "./Log.tsx";
+import { Approvals, Log, Waiting } from "./Log.tsx";
 import { Overview } from "./Overview.tsx";
 import { Panel, Tabs } from "./Panel.tsx";
 import { Place } from "./Place.tsx";
+import { Branch } from "./Branch.tsx";
+import { CreateProject, ProjectSettings } from "./Project.tsx";
 import { Rewind } from "./Rewind.tsx";
 import { Settings } from "./Settings.tsx";
 import { Sidebar } from "./Sidebar.tsx";
@@ -93,8 +94,10 @@ function Frame() {
         </div>
       </div>
       {dialog === "settings" && <Settings />}
-      {dialog === "folders" && <Folders />}
       <Rewind />
+      <Branch />
+      <CreateProject />
+      <ProjectSettings />
       <Confirm />
       <Toast />
     </>
@@ -114,8 +117,8 @@ function look({ dataset, style }: HTMLElement, { theme, contrast, tint, size, fo
   }
 }
 
-/** In the desktop window this bar is the title bar too. macOS keeps its own. */
-const framed = () => app.shell !== null && !/Mac/.test(navigator.platform);
+/** In the desktop window this bar is the title bar too. */
+const framed = () => app.shell !== null;
 
 function moveWindow(e: React.MouseEvent): void {
   if (!framed() || e.button !== 0 || (e.target as Element).closest("button")) return;
@@ -145,9 +148,12 @@ function Heading({ session }: { session: Session }) {
 
 function Conversation({ session }: { session: Session | undefined }) {
   const aside = useApp((s) => s.aside);
+  const view = useApp((s) => s.view), pending = useApp((s) => Boolean(s.outbox[s.view]));
   return (
     <>
-      {session ? <Log session={session} /> : <div className="scroll"><p className="status working opening">{t`正在打开…`}</p></div>}
+      {session ? <Log session={session} /> : pending ? (
+        <div className="scroll"><div className="log" role="log" aria-label={t`对话`}><Waiting id={view} running={false} /></div></div>
+      ) : <div className="scroll"><p className="status working opening">{t`正在打开…`}</p></div>}
       <div className="bottom">
         <Notices />
         {session && aside && <Aside session={session} />}
@@ -167,7 +173,8 @@ const IDEAS: [IconName, string, string][] = [
 ];
 
 function NewChat() {
-  const settings = useApp((s) => s.settings);
+  const settings = useApp((s) => s.settings), pending = useApp((s) => Boolean(s.outbox[NEW]));
+  if (pending) return <Conversation session={undefined} />;
   return (
     <>
       <div className="fresh">
@@ -192,11 +199,9 @@ const Mark = () => <svg className="mark-large" viewBox="0 0 16 16" aria-hidden="
 
 function Notices() {
   const connection = useApp((s) => s.connection), notice = useApp((s) => s.notice), session = useSession();
+  const sending = useApp((s) => Boolean(session && s.outbox[session.id]?.length));
   const settings = () => app.openSettings("models");
   switch (connection.state) {
-    case "lost": return <Notice text={t`和本地服务的连接断开了，正在重连。如果它已经退出，请在终端里重新运行 minicoder-web。`} />;
-    case "refused": return <Notice text={t`访问令牌无效。请使用终端里 minicoder-web 打印的完整地址重新打开。`} />;
-    case "no-token": return <Notice text={t`缺少访问令牌。请使用终端里 minicoder-web 打印的完整地址打开。`} />;
     case "ended":
       return (
         <Notice text={t`后台退出了${connection.code === null ? "" : t`（退出码 ${connection.code}）`}。${connection.stderr && `\n${connection.stderr}`}`}>
@@ -215,6 +220,13 @@ function Notices() {
       </Notice>
     );
   }
+  if (session?.unfinished && session.up && !session.running && !sending) {
+    return (
+      <Notice text={session.unfinished === "closed" ? t`上次关闭时这一轮还没做完。可以让它继续，也可以直接说别的。` : t`上一轮没有做完（程序意外退出）。可以让它继续，也可以直接说别的。`}>
+        <button type="button" onClick={() => void app.resume(session.id)}>{t`继续`}</button>
+      </Notice>
+    );
+  }
   return notice && <Notice text={notice.text} />;
 }
 
@@ -225,27 +237,49 @@ function Notice({ text, children }: { text: string; children?: React.ReactNode }
 function Confirm() {
   const question = useApp((s) => s.confirm);
   if (!question) return null;
+  return <Question key={question.text + (question.input ?? "")} question={question} />;
+}
+
+function Question({ question }: { question: Asked }) {
+  const [checked, setChecked] = useState(false), [input, setInput] = useState(question.input ?? "");
+  const answer = (choice: "yes" | "other") => app.answer({ choice, checked, input });
+  const typing = question.input !== undefined;
   return (
-    <Dialog key={question.text} className="confirm" onClose={() => app.answer(false)}>
-      <p>{question.text}</p>
+    <Dialog className="confirm" onClose={() => app.answer(false)}>
+      {typing ? (
+        <form onSubmit={(e) => { e.preventDefault(); answer("yes"); }}>
+          <label>{question.text}<input value={input} maxLength={120} data-first onFocus={(e) => e.currentTarget.select()} onChange={(e) => setInput(e.target.value)} /></label>
+        </form>
+      ) : <p>{question.text}</p>}
+      {question.check && (
+        <label className="check"><input type="checkbox" checked={checked} onChange={(e) => setChecked(e.target.checked)} /><span>{question.check}</span></label>
+      )}
       <div className="row">
-        <button type="button" onClick={() => app.answer(true)}>{question.yes}</button>
+        <button type="button" className={question.danger || checked ? "danger" : ""} onClick={() => answer("yes")}>{question.yes}</button>
+        {question.other && <button type="button" className="quiet" onClick={() => answer("other")}>{question.other}</button>}
         {/* Enter must not be enough for the choice that cannot be taken back */}
-        <button type="button" className="quiet" data-first onClick={() => app.answer(false)}>{question.no}</button>
+        <button type="button" className="quiet" {...(!typing && { "data-first": true })} onClick={() => app.answer(false)}>{question.no}</button>
       </div>
     </Dialog>
   );
 }
 
 function Toast() {
-  const toast = useApp((s) => s.toast);
+  const toast = useApp((s) => s.toast), [held, setHeld] = useState(false);
   useEffect(() => {
-    if (!toast) return;
-    const timer = setTimeout(() => app.set({ toast: null }), 4000 + toast.text.length * 40);
+    if (!toast || held) return;
+    // one that can be taken back stays long enough to find the button, and while the pointer is on it
+    const timer = setTimeout(() => app.set({ toast: null }), (toast.undo ? 10_000 : 4000) + toast.text.length * 40);
     return () => clearTimeout(timer);
-  }, [toast]);
+  }, [toast, held]);
   // in the top layer, or an open dialog would cover it
-  return <div ref={(node) => { if (node && !node.matches(":popover-open")) node.showPopover(); }} key={toast?.key} popover="manual" className="toast" role="status" hidden={!toast}>{toast?.text}</div>;
+  return (
+    <div ref={(node) => { if (node && !node.matches(":popover-open")) node.showPopover(); }} key={toast?.key} popover="manual" className="toast" role="status" hidden={!toast}
+      onMouseEnter={() => setHeld(true)} onMouseLeave={() => setHeld(false)}>
+      {toast?.text}
+      {toast?.undo && <button type="button" className="quiet" onClick={() => { toast.undo!(); app.set({ toast: null }); }}>{t`撤销`}</button>}
+    </div>
+  );
 }
 
 // -- the window as a whole ---------------------------------------------------------------------
@@ -300,7 +334,7 @@ function useShortcuts(actions: { togglePanel: () => void; toggleSidebar: () => v
   useEffect(() => {
     const pressed = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229 || document.querySelector("dialog[open]")) return;
-      const key = e.key.toLowerCase(), command = (e.ctrlKey || e.metaKey) && !e.altKey;
+      const key = e.key.toLowerCase(), command = e.ctrlKey && !e.altKey;
       const action = command && e.shiftKey && key === "o" ? () => app.newChat()
         : command && !e.shiftKey && key === "n" ? () => app.newChat() // a browser keeps this one for itself
         : command && !e.shiftKey && key === "k" ? actions.search

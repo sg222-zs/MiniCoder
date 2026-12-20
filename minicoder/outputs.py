@@ -20,7 +20,7 @@ _numbers = itertools.count(1)
 
 
 def folder() -> Path | None:
-    """Where the files are, None before the first one. The model may read there, see cli.py."""
+    """Where the files are, None before the first one. The model may read there, see start.py."""
     return _folder
 
 

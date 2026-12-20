@@ -5,7 +5,7 @@ import { afterEach, expect, test } from "vitest";
 import { apart, withComments, withMarks } from "../src/diff.ts";
 import { EN, HOST } from "../src/en.ts";
 import { fromHost, setLanguage, t } from "../src/i18n.ts";
-import { ago } from "../src/tools.ts";
+import { act, ago, describe } from "../src/tools.ts";
 
 const ZH = /[一-鿿]/;
 afterEach(() => setLanguage("zh"));
@@ -79,4 +79,15 @@ test("remarks in a message are recognized, whatever language they were written i
     setLanguage(language === "en" ? "zh" : "en"); // switched since
     expect(apart(message)).toMatchObject({ remarks: [expect.stringContaining("larger"), expect.stringContaining("why")], text: "please" });
   }
+});
+
+test("a fill names how many fields it types into", () => {
+  const fields = [{ ref: "e1", text: "a" }, { ref: "e2", text: "b" }];
+  expect(act({ action: "fill", fields })).toBe("填写 2 个字段");
+  setLanguage("en");
+  expect(act({ action: "fill", fields })).toBe("Fill 2 fields");
+});
+
+test("a git call reads like the command", () => {
+  expect(describe({ args: ["commit", "-m", "Fix the rounding"] })).toBe('$ git commit -m "Fix the rounding"');
 });

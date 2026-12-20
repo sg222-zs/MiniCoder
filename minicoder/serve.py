@@ -1,14 +1,29 @@
-"""minicoder --serve: the agent as a child process that speaks JSON lines.
+"""The engine of one conversation as a child process that speaks JSON lines.
 
 One command per line on stdin, one event per line on stdout (events.py lists
-the events of a turn). The web UI, tests and scripts all drive the same
-engine this way; `echo '{"type": "user_message", "text": "hi"}' | minicoder
---serve` is already a complete client.
+the events of a turn). The desktop's Host, the tests and the evaluations all
+drive it this way, see start.py for how it is started.
 
-    {"type": "user_message", "text": "..."}        queued, one turn after another. Also
+    {"type": "user_message", "text": "...", "id": "m1"}   queued. Also
         "attachments": [{"id": "...", "name": "..."}], files in the directory that
         `ready` names as `uploads` (their ids are their file names, attachments.py).
-        A picture with "optional": true is left out if the model cannot see
+        A picture with "optional": true is left out if the model cannot see.
+        id: the client's name for it, or one is made up. Where it ends up:
+        - nothing runs: it begins a turn, turn_started has it as message_id
+        - a turn runs: it joins that turn after the tools that run now, before the next
+          call of the model (event message_added: id, text, attachments). If the model
+          is only writing its answer, it begins the next turn instead
+        - it cannot go along (a picture for a model that does not see): message_refused
+          (id, text, attachments, reason, model)
+        follow_up=true keeps the message for a new turn. task={timeout_s, max_tokens,
+        acceptance, check_command, unattended} starts a managed turn. resume_task selects a paused task by ID.
+        Explicit task commands always wait for their own turn. Commands queued
+        before them (compact, undo, rewind) are carried out first.
+    {"type": "check_version", "id": "..."} recheck the verified workspace without a model request
+    {"type": "finish_task", "id": "..."} mark the latest task ended, without executing a model request
+    {"type": "withdraw_message", "id": "m1"}       take it back while it waits. Event: message_withdrawn (id,
+        text, attachments). Nothing, if it is on its way already: one of the events above follows
+    {"type": "send_now"}                           stop the running turn, so that the messages that wait begin the next
     {"type": "side_question", "text": "..."}       at once, also mid-turn: answered beside the conversation, without
         tools. Events: side_started (id, text), side_delta (id, text), side_finished (id, error or null, usage)
     {"type": "approval_response", "request_id": "...", "decision": "once|always|deny"}
@@ -22,11 +37,18 @@ engine this way; `echo '{"type": "user_message", "text": "hi"}' | minicoder
         the event browser_request (method, arguments), if MINICODER_HOST_BROWSER says that the client has the browser
     {"type": "set_effort", "effort": "high"}       how long the model thinks, from the next call on: low, medium, high or xhigh. Event:
         effort_changed (chosen, used, levels), see effort.py. ready and model_changed say the same as `effort`
+    {"type": "remember", "text": "..."}            keep this in the memory, at once and beside a turn that runs (/remember).
+        Event: memory_saved (name, kind, store, file, description, body), which also follows when a turn has
+        found something worth keeping. Or error, if memory is off or the note cannot be kept
+    {"type": "mcp_reconnect", "name": "fs"}       start that MCP server again. Event: mcp_changed (servers), as `mcp` in ready
     {"type": "stop_task", "id": "bg_1"}            a command in the background
+    {"type": "to_background", "id": "bg_2"}        the bash call stops waiting for it
     {"type": "compact"}                            replace all but the end of the conversation by a summary, after the
         turns queued before it. interrupt stops it. Events: compact_started, compact_finished
     {"type": "undo"}                               after the turns queued before it
     {"type": "undo_turn", "preview": true}         the same for all that the last turn has changed. preview: only say what that is
+    {"type": "file_reverted", "path": "/abs/a.txt"}   the Host has put the file back as it was before the conversation
+        (U6f): undo leaves it alone from now on, and the model is told. Event: file_reverted (path)
     {"type": "rewind", "turns": 2, "text": "...", "files": true, "preview": false}   forget the last two messages of the
         user and all that followed. text: the first of them, files: take back what was changed as well.
         Events: rewind_planned (turns, files with the lines that change, kept, commands, known), rewound (turns, files, kept)
@@ -35,6 +57,10 @@ engine this way; `echo '{"type": "user_message", "text": "hi"}' | minicoder
 The end of stdin means "no more commands": queued turns still run, approvals
 are denied since nobody can answer them any more, then the process exits.
 With --stop-at-eof it means that the client is gone, the same as shutdown.
+
+`ready` has `unfinished` when the last turn of a resumed conversation did not end (U6c):
+{"reason": "crashed" | "closed", "calls": the calls that did not finish}, else null. The
+client offers to go on; the next message, whatever it says, brings the model a note of it.
 
 The agent loop is synchronous, so it runs on the main thread while a second
 thread reads stdin. Stopping a turn has to reach three kinds of waiting:
@@ -53,15 +79,21 @@ import signal
 import sys
 import threading
 import time
+import uuid
+from collections import deque
 from pathlib import Path
 
-from . import attachments
+from . import attachments, constraints
 from .browser.chrome import BrowserError
+from .browser.manager import HAND_OVER
 from .checkpoints import pending, undo
 from .effort import LEVELS
 from .events import EventStream
+from .llm import purpose
 from .permissions import MODES
+from .runs import Run, summary
 from .tools.edit import unified_diff
+from .verification import Verification, invalidate
 
 PROTOCOL_VERSION = 1
 DECISIONS = ("once", "always", "deny")
@@ -103,7 +135,11 @@ class Server:
         self.events = EventStream(self._write, on_unshield=self._raise_if_due)
         self._reader, self._writer = reader, writer
         self._stop_at_eof = stop_at_eof
-        self._commands: queue.SimpleQueue = queue.SimpleQueue()  # for the main thread; None ends it
+        # for the main thread, in the order they came; None ends it. A list, not a queue: a
+        # message that waits may be taken back, or join the running turn (see _take)
+        self._commands: deque = deque()
+        self._arrived = threading.Condition()  # guards _commands
+        self._task_ids = deque(maxlen=128)
         self._approvals: dict[str, queue.SimpleQueue] = {}  # request_id -> where ask() waits
         self._approval_ids = itertools.count(1)
         self._browsing: dict[str, queue.SimpleQueue] = {}  # request_id -> where browse() waits
@@ -113,6 +149,7 @@ class Server:
         self._requested = False  # someone asked to interrupt the current turn
         self._cancelled = False  # the same, once the main thread has its signal
         self._armed = False  # the main thread is in a turn and may be interrupted
+        self._active = False  # a turn or a compaction runs, see send_now
         self._eof = self._closing = self._gone = False
         self._exit_code = 0
         self._agent, self._runners = None, ()
@@ -123,13 +160,26 @@ class Server:
     def run(self, agent, *runners, save=None, uploads: Path | None = None, **info) -> int:
         """Serve until shutdown or the end of stdin. Returns the exit code.
         runners: the InterruptibleRunners that commands may be running on.
-        save() runs after every turn and returns the session ID if it worked.
+        save() runs after every turn and returns the session ID if it worked. save(unfinished="closed"):
+        the turn was stopped because the program is closing, so it can be continued when it opens again.
         uploads: the directory of files that messages may bring along."""
         self._uploads = uploads
         self._agent, self._runners = agent, [r for r in runners if r is not None]
         agent.check_interrupt = self.check
+        agent.incoming = self._take
         if agent.background is not None:
-            agent.background.on_change = lambda tasks: self.events.emit("tasks_changed", tasks=tasks)
+            agent.background.on_change = self._tasks_changed
+        if pins := constraints.current(agent.messages):
+            info["pins"] = list(pins.values())
+        if agent.task:
+            if agent.task["status"] == "running" and not agent.resumed:
+                agent.task["status"] = "attention"
+            if invalidate(agent.task) and save and not agent.resumed:
+                save()
+            self._task_ids.extend(agent.task.get("request_ids", ()))
+            info["task"] = summary(agent.task)
+            if agent.resumed:
+                info["task"]["status"] = "attention"
         if agent.permission is not None and agent.permission.reviewer is not None:
             agent.permission.reviewer.check_interrupt = self.check
             agent.permission.on_review = self._reviewed
@@ -141,19 +191,30 @@ class Server:
             self.events.emit("ready", protocol=PROTOCOL_VERSION, model=agent.llm.model, cwd=os.getcwd(),
                              plan_mode=agent.plan_mode, mode=agent.permission.mode if agent.permission else "full",
                              messages=len(agent.messages), uploads=str(uploads) if uploads else None, effort=self._effort(), **info)
+            if getattr(agent, "start_mcp", None):
+                agent.start_mcp()
             threading.Thread(target=self._read_loop, name="stdin", daemon=True).start()
-            while (command := _wait(self._commands)) is not None and not self._closing:
-                if command["type"] == "undo":
-                    self.events.emit("undo_finished", message=undo(), remaining=pending())
+            while (command := self._next()) is not None and not self._closing:
+                if command["type"] in ("finish_task", "check_version"):
+                    if agent.task and agent.task["id"] == command["id"] and not agent.resumed:
+                        stale = invalidate(agent.task)
+                        close = command["type"] == "finish_task" and not stale
+                        if close:
+                            agent.task["status"] = "ended"
+                        self.events.emit("task_closed" if close else "task_updated", task=summary(agent.task))
+                        if save and (stale or close):
+                            self._saved(save)
                     continue
-                if command["type"] == "undo_turn":
-                    self._undo_turn(command["preview"])
+                if command["type"] in ("undo", "undo_turn", "rewind"):
+                    self._restore(command, save)
+                    continue
+                if command["type"] == "file_reverted":
+                    self._agent.file_reverted(command["path"])
+                    self.events.emit("file_reverted", path=command["path"])
+                    if invalidate(agent.task):
+                        self.events.emit("task_updated", task=summary(agent.task))
                     if save is not None:
                         save()
-                    continue
-                if command["type"] == "rewind":
-                    if self._rewind(command) and save is not None:
-                        self._saved(save)
                     continue
                 if command["type"] == "compact":
                     self._compact()
@@ -161,11 +222,11 @@ class Server:
                         self._saved(save)
                     continue
                 before = self._effort()
-                self._turn(command["text"], command["attachments"])
+                closed = self._turn(command)
                 if self._effort() != before:  # the service has said what it can do
                     self.events.emit("effort_changed", effort=self._effort())
                 if save is not None:
-                    self._saved(save)
+                    self._saved(save, **({"unfinished": "closed"} if closed else {}))
         except KeyboardInterrupt:
             self._exit_code = 130  # Ctrl+C in a terminal, with no turn to stop
         finally:
@@ -177,10 +238,33 @@ class Server:
         state = getattr(self._agent.llm, "effort_state", None)
         return state() if state is not None else None
 
-    def _saved(self, save) -> None:
-        if session_id := save():
+    def _saved(self, save, **how) -> None:
+        if session_id := save(**how):
             background = self._agent.background
             self.events.emit("session_saved", session_id=session_id, tasks=len(background.running()) if background is not None else 0)
+
+    def _restore(self, command, save):
+        agent = self._agent
+        writer = agent.writer if not command.get("preview") or command["type"] == "undo" else None
+        if writer and ((agent.background and agent.background.running()) or not writer.acquire()):
+            self.events.emit("error", message="Workspace busy. Wait for running commands and writers to finish.")
+            return
+        try:
+            if command["type"] == "undo":
+                self.events.emit("undo_finished", message=undo(), remaining=pending())
+            elif command["type"] == "undo_turn":
+                self._undo_turn(command["preview"])
+            elif self._rewind(command) and save:
+                self._saved(save)
+            if not command.get("preview") and invalidate(agent.task):
+                self.events.emit("task_updated", task=summary(agent.task))
+                if save:
+                    save()
+            elif command["type"] == "undo_turn" and save:
+                save()
+        finally:
+            if writer:
+                writer.release()
 
     def _rewind(self, command: dict) -> bool:
         """True: the conversation is another one now."""
@@ -205,29 +289,118 @@ class Server:
             return
         self.events.emit("turn_undo_planned" if preview else "turn_undone", **done)
 
-    def _turn(self, text: str, files: list[dict]) -> None:
-        pictures = attachments.images({"attachments": files})
-        problem = "interrupted" if pictures else None
-        if problem:
+    def _next(self) -> dict | None:
+        """The next command for the main thread. Waits in short steps, see _wait."""
+        with self._arrived:
+            while not self._commands:
+                self._arrived.wait(0.5)
+            command = self._commands.popleft()
+        if command is not None and command["type"] in ("user_message", "compact"):
+            with self._lock:
+                self._active = True
+        return command
+
+    def _put(self, command: dict | None) -> None:
+        with self._arrived:
+            self._commands.append(command)
+            self._arrived.notify()
+
+    def _tasks_changed(self, tasks):
+        self.events.emit("tasks_changed", tasks=tasks)
+        with self._lock:
+            if not self._active:
+                self._release_writer()
+
+    def _release_writer(self):
+        agent = self._agent
+        if agent.writer and not (agent.background and agent.background.running()):
+            agent.writer.release()
+
+    def _prepare_run(self, command):
+        agent = self._agent
+        prior = agent.task if agent.resumed and "task" not in command else None
+        if "resume_task" in command:
+            if (not agent.task or agent.task["id"] != command["resume_task"] or agent.task["status"] != "attention"
+                    or "task" in command):
+                raise ValueError("This task cannot be resumed")
+            prior = agent.task
+        if prior and prior.get("status") == "ended":
+            prior = None
+        if "task" not in command and not prior:
+            return None
+        if agent.background and agent.background.running():
+            raise ValueError("Finish background commands before starting a managed task")
+        request_id = command.get("request_id")
+        if request_id and request_id in self._task_ids:
+            raise ValueError("Duplicate task request. No action was repeated.")
+        run = Run(command.get("task"), command["text"], agent._models(), prior)
+        if run.unattended and (not agent.permission or agent.permission.allow_all):
+            raise ValueError("Unattended tasks cannot use full permissions")
+        if run.settings["acceptance"] or run.settings.get("check_command"):
+            goal = agent.new_goal(run.settings["acceptance"] or "The required check must succeed and the task must be complete.")
+            run.verification = Verification(run, goal)
+        return run
+
+    def _turn(self, command: dict) -> bool:
+        """True: it was stopped because the program is closing, not because the user wanted it."""
+        def blind():
             with contextlib.suppress(KeyboardInterrupt):
-                problem = self._blind()
-        if problem and problem != "interrupted" and all(a.get("optional") for a in pictures):
-            files, problem = [a for a in files if a not in pictures], None
-        if problem:
-            # not a turn: the message stays out of the conversation
-            self.events.emit("message_refused", text=text, attachments=attachments.public(files), reason=problem,
-                             model=self._agent.llm.model)
-        else:
-            # whatever goes wrong, turn_finished has told the client
-            with contextlib.suppress(KeyboardInterrupt, Exception):
-                try:
-                    self._armed = True
-                    self._agent.chat(text, attachments=files)
-                finally:
-                    self._armed = False
+                return self._blind()
+            return "interrupted"
+
+        agent, timer, stopped = self._agent, None, False
+        try:
+            if action := constraints.change(command["text"], command["id"]):
+                constraints.apply(agent.messages, {}, action)  # validate before changing the active task
+            run = self._prepare_run(command)
+        except (TypeError, ValueError, KeyError) as exc:
+            self.events.emit("message_refused", id=command["id"], text=command["text"], attachments=attachments.public(command["attachments"]),
+                             reason=str(exc), model=agent.llm.model)
+            self._settle()
+            return bool(agent.resumed)
+        files = self._admit(command, blind)
+        if files is not None:
+            if run:
+                if command.get("request_id"):
+                    self._task_ids.append(command["request_id"])
+                run.data["request_ids"] = list(self._task_ids)
+            agent.run = run
+            agent.task = run.data if run else None
+            if run:
+                if agent.permission:
+                    agent.permission.unattended = run.unattended or run.unknown
+                for model in run.models:
+                    model.task_budget = run
+                seconds = max(0, run.settings["timeout_s"] - run.elapsed)
+                timer = threading.Timer(seconds, self.interrupt, args=(run,))
+                timer.daemon = True
+                timer.start()
+            try:
+                self._armed = True
+                agent.chat(command["text"], attachments=files, message_id=command["id"])
+            except KeyboardInterrupt:
+                stopped = True
+            except Exception:  # noqa: BLE001, S110 -- chat already emitted the error
+                pass
+            finally:
+                self._armed = False
+                if timer:
+                    timer.cancel()
+                    timer.join()
+                if run:
+                    if agent.background and agent.background.running():
+                        agent.background.cancel_all()
+                    for model in run.models:
+                        model.task_budget = None
+                    if agent.permission:
+                        agent.permission.unattended = False
+                    agent.run = None
         self._settle()
+        with self._lock:
+            self._release_writer()
         # normally chat() has done this; not if the interrupt hit its last lines
         self.events.end_turn("interrupted")
+        return (stopped and self._closing) or (files is None and bool(agent.resumed))
 
     def _compact(self) -> None:
         with contextlib.suppress(KeyboardInterrupt, Exception):  # compact_finished has told the client
@@ -239,10 +412,75 @@ class Server:
         self._settle()
         self.events.emit("usage", **self._agent._usage())
 
+    def _admit(self, command: dict, sight) -> list[dict] | None:
+        """The attachments that go along with the message, or None if it cannot: then the
+        client hears why, and it stays out of the conversation. sight() says why the model
+        cannot see pictures, if it cannot."""
+        files = command["attachments"]
+        pictures = attachments.images({"attachments": files})
+        problem = sight() if pictures else None
+        if problem and problem != "interrupted" and all(a.get("optional") for a in pictures):
+            files, problem = [a for a in files if a not in pictures], None
+        if problem:
+            self.events.emit("message_refused", id=command["id"], text=command["text"], attachments=attachments.public(files),
+                             reason=problem, model=self._agent.llm.model)
+            return None
+        return files
+
+    def _take(self) -> list[dict]:
+        """Agent.incoming: the messages that wait at the front of the queue join the running turn.
+        Not those behind a compaction or an undo, which come first; none once the turn is to stop.
+        The agent calls this shielded from interrupts (EventStream.uninterrupted), so that a
+        message, once taken, is never lost."""
+        with self._lock:
+            if self._requested or self._closing:
+                return []
+        with self._arrived:
+            taken = []
+            # A follow-up waits for a new turn. A later correction can still
+            # reach this turn, but never jump a pending rewind or compaction.
+            for cmd in self._commands:
+                if cmd is None or cmd["type"] != "user_message":
+                    break
+                if not cmd.get("follow_up"):
+                    taken.append(cmd)
+            for cmd in taken:
+                self._commands.remove(cmd)
+        if not taken:
+            return []
+        with self._lock:
+            self._unfinished -= len(taken)  # they are part of the turn that runs, which counts already
+        found = []
+        for command in taken:
+            files = self._admit(command, self._sight)
+            if files is not None:
+                found.append({**command, "attachments": files})
+        return found
+
+    def _withdraw(self, id) -> None:
+        with self._arrived:
+            found = next((c for c in self._commands if c is not None and c["type"] == "user_message" and c["id"] == id), None)
+            if found is not None:
+                self._commands.remove(found)
+        if found is None:
+            return  # too late: turn_started, message_added or message_refused tells where it went
+        with self._lock:
+            self._unfinished -= 1
+        self.events.emit("message_withdrawn", id=id, text=found["text"], attachments=attachments.public(found["attachments"]))
+
+    def _send_now(self) -> None:
+        with self._arrived:
+            waiting = any(c is not None and c["type"] == "user_message" for c in self._commands)
+        with self._lock:
+            active = self._active
+        if waiting and active:  # not when nothing runs: interrupt() would stop the message that is about to begin
+            self.interrupt()
+
     def _settle(self) -> None:
         """What could be interrupted is over."""
         with self._lock:  # an interrupt() halfway through completes first
             self._unfinished -= 1
+            self._active = False
             self._requested = self._cancelled = False
             for runner in self._runners:
                 runner.resume()
@@ -252,11 +490,15 @@ class Server:
         takes a few seconds the first time, so this can be interrupted."""
         try:
             self._armed = True
+            return self._sight()
+        finally:
+            self._armed = False
+
+    def _sight(self) -> str | None:
+        try:
             return None if self._agent.llm.can_see() else "blind"
         except Exception as e:  # noqa: BLE001 -- no connection, no budget: the client has to hear it
             return str(e) or type(e).__name__
-        finally:
-            self._armed = False
 
     def _raise_if_due(self) -> None:
         """Raise in the main thread, unless it is shielded (see EventStream), and
@@ -287,9 +529,13 @@ class Server:
         if self._cancelled and threading.current_thread() is not threading.main_thread():
             raise KeyboardInterrupt
 
-    def interrupt(self) -> None:
+    def interrupt(self, expired=None) -> None:
         """Stop the current turn, or the next one if it is queued but not started."""
         with self._lock:
+            if expired is not None:
+                if self._agent.run is not expired or not self._active:
+                    return
+                expired.expired = True
             if not self._unfinished or self._requested:
                 return
             self._requested = True
@@ -308,7 +554,18 @@ class Server:
     def shutdown(self) -> None:
         self._closing = True
         self.interrupt()
-        self._commands.put(None)
+        self._put(None)
+
+    def _reconnect_mcp(self, name: str) -> None:
+        """On a thread of its own: a handshake may take seconds, and the turn goes on meanwhile."""
+        from . import mcp
+
+        try:
+            servers = mcp.reconnect(name)
+        except ValueError as e:
+            self.events.emit("error", message=str(e))
+            return
+        self.events.emit("mcp_changed", servers=servers)
 
     def ask(self, name: str, arguments: dict) -> str:
         """Permission.ask: send the request, wait for the client's answer.
@@ -323,7 +580,7 @@ class Server:
                              always=permission.always_rule(name, arguments),
                              outside=permission.outside(name, arguments),
                              # does bash leave a sandbox? False also if there is none to leave
-                             leaves_sandbox=permission.sandboxed and (name == "preview_server" or (
+                             leaves_sandbox=permission.confined() and (name == "preview_server" or (
                                  name == "bash" and not permission.confined(arguments.get("outside_sandbox")))),
                              # auto mode gives up after several refusals: why the last one was refused
                              blocked=permission.blocked, **permission.about(name, arguments))
@@ -339,13 +596,18 @@ class Server:
             del self._approvals[request_id]
             self.events.emit("approval_resolved", request_id=request_id, decision=decision or "interrupted")
 
-    def browse(self, method: str, arguments: dict) -> dict:
+    def history_search(self, query, limit):
+        return self.browse("history_search", {"query": query, "limit": limit}, history=True)["rows"]
+
+    def browse(self, method: str, arguments: dict, *, search=False, history=False):
         """Let the client do something in its browser."""
         request_id = f"browser_{next(self._approval_ids)}"
         answer = self._browsing[request_id] = queue.SimpleQueue()
         try:
-            self.events.emit("browser_request", request_id=request_id, method=method, arguments=arguments)
-            end = time.monotonic() + BROWSER_TIMEOUT
+            kind = "history_request" if history else "search_request" if search else "browser_request"
+            self.events.emit(kind, request_id=request_id, method=method, arguments=arguments)
+            # the user may take a while to log in
+            end = time.monotonic() + (HAND_OVER + 60 if arguments.get("action") == "handoff" else BROWSER_TIMEOUT)
             while time.monotonic() < end and not self._eof:
                 self.check()
                 with contextlib.suppress(queue.Empty):
@@ -367,6 +629,15 @@ class Server:
         except Exception as e:  # noqa: BLE001 -- whatever it is, the client waits for an end
             error = str(e) or type(e).__name__
         self.events.emit("side_finished", id=id, error=error, usage=usage)
+
+    def _remember(self, text: str) -> None:
+        try:
+            with purpose("memory"):
+                kept = self._agent.memory.remember(text, self._agent.llm)  # memory_saved tells the client
+        except Exception as e:  # noqa: BLE001 -- a disk error, say
+            kept, text = None, f"{text}: {e}"
+        if kept is None:
+            self.events.emit("error", message=f"could not remember {text[:80]!r}: not kept (a secret, or that kind of memory is off)")
 
     def _reviewed(self, name: str, arguments: dict, verdict) -> None:
         """Permission.on_review. One at a time: it holds a lock meanwhile."""
@@ -404,7 +675,7 @@ class Server:
             self.shutdown()
         for answer in list(self._approvals.values()):
             answer.put("deny")
-        self._commands.put(None)
+        self._put(None)
 
     def _handle(self, line: bytes) -> str | None:
         """Carry out or queue one command. Returns what is wrong with it, if anything."""
@@ -416,16 +687,41 @@ class Server:
             return "a command must be a JSON object"
         kind = command.get("type")
         if kind == "user_message":
-            text = command.get("text", "")
+            text, id = command.get("text", ""), command.get("id")
+            if not isinstance(id, str) or not id:
+                id = uuid.uuid4().hex
             try:
                 files = attachments.resolve(command.get("attachments", []), self._uploads)
+                if not isinstance(text, str) or not (text.strip() or files):
+                    raise ValueError("user_message needs a non-empty 'text' string")
             except ValueError as e:
-                return str(e)
-            if not isinstance(text, str) or not (text.strip() or files):
-                return "user_message needs a non-empty 'text' string"
+                # with its id, so that the client knows which one it gets back
+                self.events.emit("message_refused", id=id, text=text if isinstance(text, str) else "", attachments=[],
+                                 reason=str(e), model=self._agent.llm.model)
+                return None
             with self._lock:
                 self._unfinished += 1
-            self._commands.put({"type": kind, "text": text, "attachments": files})
+            self._put({"type": kind, "id": id, "text": text, "attachments": files,
+                       "request_id": id if command.get("id") == id else None,
+                       "follow_up": command.get("follow_up") is True or "task" in command or "resume_task" in command,
+                       **({"resume_task": command["resume_task"]} if "resume_task" in command else {}),
+                       **({"task": command["task"]} if "task" in command else {})})
+        elif self._agent.run and (self._agent.run.unattended or self._agent.run.unknown) and kind in (
+                "set_mode", "set_model", "mcp_reconnect", "remember", "side_question", "set_plan_mode"):
+            return "Stop the unattended task before changing services, permissions or starting other actions"
+        elif kind in ("finish_task", "check_version"):
+            self._put({"type": kind, "id": command.get("id")})
+        elif kind == "withdraw_message":
+            self._withdraw(command.get("id"))
+        elif kind == "send_now":
+            self._send_now()
+        elif kind == "remember":
+            text = command.get("text")
+            if not isinstance(text, str) or not text.strip():
+                return "remember needs a non-empty 'text' string"
+            if self._agent.memory is None:
+                return "memory is off for this project"
+            threading.Thread(target=self._remember, args=(text,), daemon=True).start()
         elif kind == "side_question":
             text = command.get("text")
             if not isinstance(text, str) or not text.strip():
@@ -472,6 +768,8 @@ class Server:
                     return "set_model: this 'service' cannot be used"
                 try:
                     self._agent.llm.connect(**service)
+                    if self._agent.judge is not None:
+                        self._agent.judge.connect(**service)
                 except (TypeError, ValueError) as e:
                     return f"set_model: {type(e).__name__}"  # not its text, which may contain the key
             self._agent.llm.model = model.strip()
@@ -481,22 +779,31 @@ class Server:
                 return f"set_effort needs an 'effort': {', '.join(LEVELS)}"
             self._agent.llm.effort = command["effort"]
             self.events.emit("effort_changed", effort=self._effort())
+        elif kind == "mcp_reconnect":
+            threading.Thread(target=self._reconnect_mcp, args=(str(command.get("name")),), daemon=True).start()
         elif kind == "stop_task":
             if self._agent.background is None or not self._agent.background.stop(str(command.get("id"))):
                 return "this command does not run any more"
+        elif kind == "to_background":
+            if self._agent.background is None or not self._agent.background.to_background(str(command.get("id"))):
+                return "this command does not run in the foreground any more"
         elif kind == "undo_turn":
-            self._commands.put({"type": kind, "preview": command.get("preview") is True})
+            self._put({"type": kind, "preview": command.get("preview") is True})
+        elif kind == "file_reverted":
+            if not isinstance(command.get("path"), str) or not os.path.isabs(command["path"]):
+                return "file_reverted needs an absolute 'path'"
+            self._put({"type": kind, "path": command["path"]})
         elif kind == "rewind":
             if type(command.get("turns")) is not int or not isinstance(command.get("text"), str):
                 return "rewind needs a number 'turns' and a string 'text'"
-            self._commands.put({"type": kind, "turns": command["turns"], "text": command["text"],
+            self._put({"type": kind, "turns": command["turns"], "text": command["text"],
                                 "files": command.get("files") is not False, "preview": command.get("preview") is True})
         elif kind == "compact":
             with self._lock:
                 self._unfinished += 1
-            self._commands.put({"type": kind})
+            self._put({"type": kind})
         elif kind == "undo":
-            self._commands.put({"type": kind})
+            self._put({"type": kind})
         elif kind == "shutdown":
             self.shutdown()
         else:

@@ -14,6 +14,7 @@ tauri-build = { version = "2", features = [] }
 keyring = "4"
 notify-rust = "4"
 open = "5"
+portable-pty = "0.9" # the terminal in the panel, also ConPTY on Windows
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = [] }

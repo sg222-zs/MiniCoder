@@ -26,7 +26,7 @@ CALLS_PER_TURN = 15
 class Scripted:
     """Reads a file in most calls and updates its task list in every fourth."""
 
-    model, estimated_cost = "scripted", None
+    model = "scripted"
     total_prompt_tokens = total_completion_tokens = 0
 
     def __init__(self, file: Path):

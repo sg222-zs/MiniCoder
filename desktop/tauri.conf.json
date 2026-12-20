@@ -4,13 +4,13 @@
   "mainBinaryName": "minicoder-desktop",
   "identifier": "io.github.sg222-zs.minicoder",
   "build": {
-    "frontendDist": "../minicoder/web/static"
+    "frontendDist": "../ui/dist"
   },
   "app": {
     "windows": [],
     "security": {
       "capabilities": [],
-      "csp": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost; base-uri 'none'; form-action 'none'"
+      "csp": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src ipc: http://ipc.localhost; base-uri 'none'; form-action 'none'"
     }
   },
   "bundle": {

@@ -14,7 +14,7 @@ from openai import APIConnectionError, BadRequestError
 
 from minicoder import Agent, attachments, session, vision
 from minicoder.attachments import MAX_IMAGE, MAX_IMAGES_SENT, TooLarge, resolve, store, to_api, typed_text, user_message
-from minicoder.context import IMAGE_TOKENS, ContextManager, context_usage, estimate_tokens
+from minicoder.context import IMAGE_TOKENS, ContextManager, estimate_tokens
 from minicoder.demo import ScriptedLLM
 from minicoder.llm import LLM, LLMResponse, ToolCall, estimate_request
 from minicoder.tools.read import ReadFileTool
@@ -183,7 +183,6 @@ def test_pictures_count_as_context(shot):
     messages = [user_message("look", [shot, shot])]
     text = estimate_tokens([{"role": "user", "content": messages[0]["content"]}])
     assert estimate_tokens(messages) == text + 2 * IMAGE_TOKENS
-    assert context_usage(messages)["estimated_tokens"] == text + 2 * IMAGE_TOKENS
     # the budget looks at the request, where the pictures are base64
     assert estimate_request({"messages": to_api(messages)[0]})[0] == text + 2 * IMAGE_TOKENS
 
@@ -192,12 +191,15 @@ def test_compaction_keeps_the_name_and_place(shot):
     messages = [user_message("x" * 350 + " fix the login", [shot])]
     messages += [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "y" * 4000}] * 6
     seen = []
-    llm = SimpleNamespace(chat=lambda messages, tools: seen.append(messages[0]["content"]) or LLMResponse(content="summary"))
+    llm = SimpleNamespace(chat=lambda messages, tools, **_: seen.append(messages[0]["content"]) or LLMResponse(content="summary"))
     context = ContextManager(max_tokens=4000)
     assert context.maybe_compress(messages, llm)
     assert shot["path"] in seen[0]
     assert "fix the login" in seen[0]
-    assert to_api(messages)[0] is messages  # no picture is left
+    sent, pictures = to_api(messages)
+    assert not pictures and not any("attachments" in m for m in messages)
+    assert sent == [{"role": "user", "content": messages[0]["content"]}, *messages[1:]]
+    assert "fix the login" in sent[0]["content"] and shot["path"] not in sent[0]["content"]
 
 
 def test_the_session_file_has_the_path_only(shot):
@@ -450,7 +452,7 @@ def test_read_file_without_the_switch_is_unchanged(tmp_path, folder):
     assert "larger than 5 MB" in ReadFileTool(folder).execute(str(tmp_path / "big.png"))
 
 
-# -- --serve ------------------------------------------------------------------------------------
+# -- the engine process ------------------------------------------------------------------------------------
 
 
 class Looking(ScriptedLLM):
@@ -480,9 +482,10 @@ def test_a_message_with_files(folder, shot, monkeypatch):
         client.send("user_message", attachments=public)  # no text
         assert client.wait("turn_started")["text"] == ""
         client.send("user_message", text="", attachments=[])
-        assert "non-empty" in client.wait("error")["message"]
-        client.send("user_message", text="x", attachments=[{"id": "../../etc/passwd"}])
-        assert "no file was uploaded" in client.wait("error")["message"]
+        assert "non-empty" in client.wait("message_refused")["reason"]
+        client.send("user_message", text="x", attachments=[{"id": "../../etc/passwd"}], id="m4")
+        refused = client.wait("message_refused")
+        assert "no file was uploaded" in refused["reason"] and refused["id"] == "m4"
 
     agent, _ = run(Looking([LLMResponse(content="a"), LLMResponse(content="b")]), client_code, folder, monkeypatch)
     assert [m["attachments"] for m in agent.messages if m["role"] == "user"] == [[shot]] * 2

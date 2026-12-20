@@ -6,17 +6,16 @@ build-backend = "hatchling.build"
 [project]
 name = "minicoder"
 version = "0.34.0"
-description = "An AI coding agent that runs locally, with a web page and a command line. Small enough to read."
+description = "The engine of MiniCoder, a desktop AI coding agent. Small enough to read. Not a program of its own: see desktop/."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
 authors = [
     { name = "sg222-zs" },
 ]
-keywords = ["ai", "agent", "coding", "cli", "llm", "claude-code"]
+keywords = ["ai", "agent", "coding", "desktop", "llm", "claude-code"]
 classifiers = [
     "Development Status :: 4 - Beta",
-    "Environment :: Console",
     "Intended Audience :: Developers",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
@@ -26,33 +25,25 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Topic :: Software Development",
     "Topic :: Software Development :: Code Generators",
-    "Topic :: Terminals",
 ]
 dependencies = [
     "openai>=1.0",
-    "rich>=13.0",
-    "prompt_toolkit>=3.0",
     "python-dotenv>=1.0",
 ]
-
-[tool.hatch.build]
-artifacts = ["minicoder/web/static"]  # the page, built from ui/ and not in git
 
 [tool.hatch.build.targets.wheel]
 packages = ["minicoder"]
 
 [tool.hatch.build.targets.sdist]
-exclude = ["ui", "desktop", "evals", ".github"]  # from an sdist nobody has to build the page again
+exclude = ["ui", "desktop", "evals", ".github"]
 
 [project.optional-dependencies]
 litellm = ["litellm>=1.60.0,<2.0.0"]
-web = ["fastapi>=0.110", "uvicorn>=0.29", "websockets>=12.0", "pypdf>=5.0", "openpyxl>=3.1"]  # files can be uploaded
-docs = ["pypdf>=5.0", "openpyxl>=3.1"]
-dev = ["pytest>=7.0", "ruff>=0.9.0", "minicoder[web,docs]"]
+docs = ["pypdf>=5.0", "openpyxl>=3.1"]  # what the desktop program brings, see desktop/build_runtime.py
+dev = ["pytest>=7.0", "ruff>=0.9.0", "minicoder[docs]"]
 
 [project.scripts]
-minicoder = "minicoder.cli:main"
-minicoder-web = "minicoder.web.app:main"
+# for a checkout: the desktop window starts this when it brings no Python of its own, see desktop/src/host.rs
 minicoder-host = "minicoder.host.pipe:main"
 
 [project.urls]

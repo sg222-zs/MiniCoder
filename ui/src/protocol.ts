@@ -31,7 +31,8 @@ export type Sent = Attachment & { optional?: true };
 export interface Usage {
   prompt_tokens: number;
   completion_tokens: number;
-  estimated_cost_usd: number | null;
+  /** of prompt_tokens, what the service had in its cache. null: it does not say. Missing in conversations from before */
+  cached_tokens?: number | null;
   context_ratio: number;
   /** these are missing in conversations from before */
   context_tokens?: number;
@@ -41,17 +42,53 @@ export interface Usage {
   /** null: the service does not say how much came from its cache */
   cache_hit_ratio?: number | null;
   /** "chat" is the conversation itself, the others are calls around it: "review", "memory", "summary", ... */
-  by_purpose?: Record<string, { calls: number; prompt: number; completion: number } | undefined>;
+  by_purpose?: Record<string, { calls: number; prompt: number; completion: number; cached?: number } | undefined>;
 }
 
+export type Unfinished = "crashed" | "closed";
+
+export interface TaskOptions { timeout_s: number; max_tokens: number; acceptance: string; check_command?: string; unattended: boolean }
+export interface Verification {
+  status: "pending" | "checking" | "retry" | "met" | "stale" | "blocked" | "impossible" | "error" | "incomplete";
+  checks: number; reason: string; version?: string; changes?: number;
+  sources: { tool: string; batch: number; ok: boolean; required: boolean; exit_code?: number | null }[];
+}
+export interface TaskInfo {
+  verification?: Verification;
+  id: string; purpose: string; status: "running" | "attention" | "review" | "verified" | "ended"; reason: string;
+  settings: TaskOptions; tokens: number; elapsed: number;
+  evidence?: { tool: string; call_id: string; turn: number; batch: number };
+}
+
+export interface Constraint { name: string; text: string; id: string }
+
 interface Events {
+  pins_changed: { pins: Constraint[] };
+  task_updated: { task: TaskInfo };
+  task_closed: { task: TaskInfo };
   ready: {
+    pins?: Constraint[];
+    task?: TaskInfo;
     protocol: number; model: string; cwd: string; plan_mode: boolean; mode: Mode; messages: number; uploads: string | null;
     session_id: string | null; sandbox: string | null; sandbox_problem?: string; effort?: EffortState | null;
+    /** the last turn did not end: the program stopped in it ("crashed"), or was closed meanwhile. calls: what did not finish */
+    unfinished?: { reason: Unfinished; calls: string[] } | null;
+    /** the MCP servers, as this engine has found them (U6e) */
+    mcp?: McpStatus[];
+    /** skills that are on, and whether only the built-in ones, all on (U6f). null: skills are off */
+    skills?: { count: number; default: boolean } | null;
   };
-  turn_started: { turn_id: string; text: string; attachments?: Attachment[] };
+  /** message_id: of the user_message that began it. Absent in logs of old versions */
+  turn_started: { task?: TaskInfo; turn_id: string; text: string; attachments?: Attachment[]; message_id?: string };
   attachments_read: { attachments: Attachment[] };
-  message_refused: { text: string; attachments: Attachment[]; reason: string; model: string };
+  /** id: absent in logs of old versions */
+  message_refused: { id?: string; text: string; attachments: Attachment[]; reason: string; model: string };
+  /** a message that was sent while the turn ran has joined it, before the next call of the model. id: null if it was read from a saved conversation */
+  message_added: { id: string | null; text: string; attachments?: Attachment[] };
+  /** it waited, and was taken back */
+  message_withdrawn: { id: string; text: string; attachments: Attachment[] };
+  /** something was kept in the memory: after a turn, or on /remember. file: to delete it, see forget_memory */
+  memory_saved: Memory;
   images_hidden: { model: string; reason: string };
   text_delta: { text: string };
   reasoning_delta: { text: string };
@@ -66,11 +103,12 @@ interface Events {
   review_finished: { name: string; arguments: Arguments; decision: Review; reason: string };
   /** after changes the page in the browser was loaded again. errors: those that are new, or "" */
   page_checked: { url: string; errors: string };
-  usage: Usage;
+  usage: Usage & { task?: TaskInfo };
   /** the conversation gets too long, or the user wants it shorter. before, after: tokens. summary: earlier messages are one now */
   compact_started: object;
   compact_finished: { status: "done" | "nothing" | "failed" | "interrupted"; error: string | null; before: number; after: number; summary: boolean };
   turn_finished: {
+    task?: TaskInfo;
     turn_id: string; status: "done" | "max_rounds" | "cut_off" | "circling" | "interrupted" | "error"; duration_ms?: number; usage?: Usage; error?: string;
     /** it has changed files that can be taken back. problem: why not those that commands have changed */
     undo?: { commands: boolean; problem: string | null };
@@ -80,10 +118,18 @@ interface Events {
   /** commands in the background: those that run, and those that have ended and the model has not been told of */
   tasks_changed: { tasks: Task[] };
   session_saved: { session_id: string; tasks: number };
+  /** what a sub-agent does, step by step (minicoder/subagents.py). The model sees only its report */
+  subagent_started: { id: string; name: string | null; task: string; mode: string };
+  subagent_text: { id: string; text: string };
+  subagent_tool_started: { id: string; call_id: string; name: string; arguments: Arguments };
+  subagent_tool_finished: { id: string; call_id: string; name: string; status: ToolStatus; result: string; duration_ms: number };
+  subagent_finished: { id: string; status: string; report: string; duration_ms: number };
   plan_mode_changed: { enabled: boolean };
   mode_changed: { mode: Mode };
   model_changed: { model: string; effort?: EffortState | null };
   effort_changed: { effort: EffortState | null };
+  /** after mcp_reconnect */
+  mcp_changed: { servers: McpStatus[] };
   undo_finished: { message: string; remaining: number };
   /** what undo_turn would do, and what it has done. kept: changed since, so they stay. commands: what commands have changed is included */
   turn_undo_planned: { files: string[]; kept: string[]; commands: boolean };
@@ -91,6 +137,8 @@ interface Events {
   /** what rewind would do, and what it has done: the last `turns` messages of the user and all after them are gone */
   rewind_planned: RewindPlan;
   rewound: { turns: number; files: string[]; kept: string[] };
+  /** after revert_file: the engine has been told */
+  file_reverted: { path: string };
   /** a question beside the conversation. They are in no history */
   side_started: { id: string; text: string };
   side_delta: { id: string; text: string };
@@ -103,6 +151,8 @@ interface Events {
 /** known: false, if nobody can say any more what these turns have changed. add: null, if the lines were not counted */
 export interface RewindPlan {
   turns: number; files: { path: string; add: number | null; del: number | null }[]; kept: string[]; commands: boolean; known: boolean;
+  /** the message was sent while its turn ran: it has no snapshot of its own, so the files stay */
+  added?: boolean;
 }
 
 export interface ApprovalRequest {
@@ -126,8 +176,19 @@ export type EventType = keyof Events;
 export type SessionEvent = { [K in EventType]: { type: K; seq: number } & Events[K] }[EventType];
 
 /** The tabs of a conversation. front: the number of the one that is shown */
-export interface BrowserPages { front: number; tabs: BrowserState[] }
+export interface BrowserPages {
+  present?: number;
+  front: number; tabs: BrowserState[];
+  /** a real Chrome window, which the user can bring up; else it is headless and only in the panel (U9) */
+  window?: boolean;
+  /** the model waits for the user to do this in the browser: log in, get through a check (U9) */
+  manual?: boolean;
+  waiting?: { tab: number; reason: string; auto?: boolean; approval?: string } | null;
+  /** where the files are that the user has downloaded, the latest last */
+  downloaded?: string[];
+}
 export interface BrowserState {
+  generation?: string;
   id: number; url: string; title: string; loading: boolean; crashed: boolean;
   /** one that the user has caused, and has to answer */
   dialog: { type: string; message: string; default: string } | null;
@@ -152,6 +213,7 @@ export interface Picked {
 }
 
 export interface Listing {
+  task?: TaskInfo;
   session_id: string;
   project: string;
   cwd: string;
@@ -170,7 +232,7 @@ export interface Listing {
 export type HostMessage =
   | { type: "connected"; protocol: number; cwd: string | null; last: string | null }
   | { type: "sessions"; sessions: Listing[] }
-  | { type: "reset"; session_id: string; stream: string; cwd: string; project: string; models: string[] }
+  | { type: "reset"; session_id: string; stream: string; cwd: string; project: string }
   | { type: "events"; session_id: string; events: SessionEvent[] }
   | { type: "closed"; session_id: string }
   | BrowserFrame
@@ -181,21 +243,45 @@ export type HostMessage =
 // -- requests -------------------------------------------------------------------------
 
 export interface SavedSession {
+  task?: TaskInfo;
   id: string;
   model?: string; // not while its first turn is running
   saved_at: string;
   preview: string;
   title?: string;
   worktree?: { branch: string; path: string; exists: boolean };
+  /** a branch of another conversation (U7b). messages: how many of the user's it begins with. gone: that one was deleted */
+  forked_from?: { session_id: string; messages: number; title: string; gone?: boolean };
+  /** first in its project */
+  pinned?: boolean;
+  /** off the list, in the project's "archived" (U6d) */
+  archived_at?: string;
 }
+
+/** What branching at a message means. files, kept, commands, known: as for rewind, if the files were taken back.
+ * added: the message joined a running turn. latest: the branch has all of it. running: the other one runs now */
+export interface ForkPlan extends Omit<RewindPlan, "added"> {
+  archived?: boolean; added: boolean; latest: boolean; running: boolean; name: string; git: boolean; worktree: boolean;
+}
+export type ForkFiles = "keep" | "rewind" | "worktree";
+
+/** One thing that is remembered. store: "user", the user's preferences for all projects, or "project" */
+export interface Memory { name: string; kind: string; store: "user" | "project"; file: string; description: string; body: string }
+
+/** What the user has chosen for a project. preferences: the switch "remember my preferences", for all */
+export interface ProjectSettings { name: string; memory: boolean; preferences: boolean; records: Memory[] }
 
 export interface Project {
   path: string;
   name: string;
+  /** do its conversations share a memory? null: not chosen, so the switch for all projects decides (from before U7) */
+  memory: boolean | null;
   exists: boolean;
   used: string;
   git: boolean;
   sessions: SavedSession[];
+  /** all of them, the newest first */
+  archived: SavedSession[];
 }
 
 export interface Change {
@@ -206,20 +292,25 @@ export interface Change {
   changed_since: boolean;
 }
 
+/** A copy with work in it: "ask" refuses then, so that the user chooses to "remove" it or "keep" it with its branch */
+export type KeepCopy = "ask" | "remove" | "keep";
+
 export interface Worktree {
   project: string; repo: string; path: string; branch: string; base: string; left_behind: number;
   exists: boolean; commits: number; uncommitted: number;
 }
 
-export interface Folder { path: string; parent: string | null; folders: string[]; contains_home: boolean }
 
 export interface SettingValues {
+  search?: string;
   mode: "review" | "auto";
-  web: boolean; memory: boolean; skills: boolean; background: boolean; code_search: boolean; browser: boolean; browser_check: boolean;
+  web: boolean; memory: boolean; skills: boolean; background: boolean; code_search: boolean; browser: boolean; browser_check: boolean; browser_window: boolean;
   /** tokens. Or what the model takes, if that is less */
   max_context: number;
   /** what was chosen last for a model, for the next conversation with it */
   efforts: Record<string, Effort>;
+  /** skills the user has turned off (U6e) */
+  disabled_skills: string[];
 }
 
 /** What is allowed, asked about or forbidden for good */
@@ -250,11 +341,14 @@ export interface Provider extends ProviderForm {
   key: boolean;
   /** by model, see EffortState.levels */
   efforts: Record<string, Level[] | null>;
+  /** which web search it brings along (minicoder/searchsource.py). null: not found out yet */
+  search?: "api" | "server" | "none" | "checking" | null;
 }
 /** ID of the service that the environment variables describe. Saved, it becomes a copy with an ID of its own */
 export const ENVIRONMENT = "environment";
 
 export interface Settings {
+  searchAvailable?: string[];
   values: SettingValues;
   /** the environment variable that decides instead of the settings page */
   fixed: Partial<Record<keyof SettingValues, string>>;
@@ -265,10 +359,38 @@ export interface Settings {
   hidden: boolean;
 }
 export type SavedProvider = Settings & { busy: number; saved: string; key_problem?: string };
-export interface Task { id: string; command: string; status: string; seconds: number }
+/** foreground: a bash call waits for it */
+export interface Task { id: string; command: string; status: string; seconds: number; log?: string; foreground?: boolean; /** the page's: when it heard of it */ at?: number }
 /** ignored: git does not keep it */
 export interface Entry { name: string; folder: boolean; ignored: boolean }
-export interface Skill { name: string; description: string; source: "builtin" | "user" | "project" }
+/** enabled, by_model, path: only when asked for all of them, for the settings page */
+export interface Skill { name: string; description: string; source: "builtin" | "user" | "project"; enabled?: boolean; by_model?: boolean; path?: string }
+
+/** A SKILL.md that is not used, and why (U6f). shadowed: one of the same name from `by` wins */
+export interface SkippedSkill {
+  path: string; source: Skill["source"]; name?: string; by?: Skill["source"]; by_path?: string;
+  reason: "unreadable" | "too_large" | "bad_name" | "no_description" | "outside_project" | "shadowed";
+}
+
+/** What an engine has made of an MCP server. tokens: about what a tool's description costs in every request */
+export interface McpStatus {
+  name: string; source: "user" | "project"; transport: "stdio" | "http";
+  status: "connecting" | "connected" | "failed" | "disabled" | "untrusted"; error: string | null; always_load: boolean;
+  /** it was running in this conversation and stopped, so it can be started again; one that never started needs the conversation to start again */
+  restartable: boolean;
+  tools: { name: string; description: string; tokens: number; enabled: boolean }[];
+}
+/** One server as written in mcp.json or .mcp.json */
+export interface McpSpec {
+  command?: string; args?: string[]; env?: Record<string, string>; url?: string; headers?: Record<string, string>;
+  enabled?: boolean; disabled_tools?: string[]; alwaysLoad?: boolean;
+}
+export interface McpConfig {
+  user: { file: string; servers: Record<string, McpSpec> };
+  /** trusted: the user has agreed to this content of the file */
+  project: { file: string; servers: Record<string, McpSpec>; trusted: boolean } | null;
+  problems: string[];
+}
 export interface Probe { endpoint: string; models: string[]; ms: number }
 
 /** A file of the project. Without text there is a problem */
@@ -281,9 +403,30 @@ export interface Methods {
   open_session: [{ session_id: string | null; project?: string; worktree?: boolean; stream?: string; after?: number }, { session_id: string }];
   unwatch: [{ session_id: string }, null];
   projects: [object, Project[]];
-  remove_project: [{ path: string }, null];
-  folders: [{ path: string }, Folder];
+  project_settings: [{ project: string }, ProjectSettings];
+  /** turns: the user's messages from the end that do not go along (0: all go), text: the first of them */
+  fork_preview: [{ session_id: string; turns: number; text?: string }, ForkPlan];
+  fork_session: [{ session_id: string; turns: number; text?: string; name: string; files: ForkFiles; with_draft?: boolean }, { session_id: string; files: string[]; kept: string[] }];
+  /** busy: conversations of it that keep the old setting until they are opened again */
+  save_project: [{ project: string; name?: string; memory?: boolean }, Settings & { busy: number; project: ProjectSettings }];
+  forget_memory: [{ project: string; store: string; file: string }, ProjectSettings];
+  /** all that its conversations have kept. The user's preferences stay */
+  forget_project: [{ project: string }, ProjectSettings];
+  /** the folder stays. delete_sessions: its conversations go, each as with delete_session */
+  remove_project: [{ path: string; delete_sessions?: boolean; worktree?: KeepCopy }, null];
+  restore_project: [{ path: string }, null];
+  /** unsaved: conversations whose copy has work that would be lost */
+  project_preview: [{ path: string }, { sessions: number; running: boolean; unsaved: number }];
+  /** an empty title: back to its first words */
+  rename_session: [{ session_id: string; title: string }, null];
+  pin_session: [{ session_id: string; pinned: boolean }, null];
+  archive_session: [{ session_id: string; archived: boolean }, null];
+  delete_preview: [{ session_id: string }, { running: boolean; worktree: Worktree | null }];
+  /** for ever. worktree: what becomes of its copy, see KeepCopy */
+  delete_session: [{ session_id: string; worktree?: KeepCopy }, null];
   changes: [{ session_id: string; last_turn?: boolean }, Change[]];
+  /** one file back as it was before the conversation (U6f). deleted: the conversation had made it */
+  revert_file: [{ session_id: string; path: string }, { deleted: boolean }];
   branch: [{ session_id: string }, string | null];
   project_branch: [{ project: string }, string | null];
   show_file: [{ session_id: string; path: string }, Shown];
@@ -296,6 +439,11 @@ export interface Methods {
   /** tab, to open an address: also 0, a new one, or none, where it is open already or a new one */
   browser_go: [{ session_id: string; action: "open" | "back" | "forward" | "reload" | "stop"; url?: string; tab?: number }, null];
   browser_show: [{ session_id: string; tab: number }, null];
+  /** the real window of the tab in front of the others (U9) */
+  browser_reveal: [{ session_id: string; tab?: number }, null];
+  /** the user has done what the model handed over */
+  browser_control: [{ session_id: string; manual: boolean }, null];
+  browser_continue: [{ session_id: string; approval?: string; accept?: boolean }, null];
   browser_dialog: [{ session_id: string; tab: number; accept: boolean; text?: string }, null];
   /** what is selected */
   browser_copy: [{ session_id: string; tab: number }, string];
@@ -311,7 +459,18 @@ export interface Methods {
   list_folder: [{ session_id: string; path: string }, Entry[]];
   task_log: [{ session_id: string; task_id: string }, string];
   /** what the user can start with /name */
-  skills: [{ session_id: string } | { project: string }, Skill[]];
+  skills: [({ session_id: string } | { project: string } | object) & { all?: boolean }, Skill[]];
+  skipped_skills: [{ session_id: string } | { project: string } | object, SkippedSkill[]];
+  mcp_config: [{ project?: string }, McpConfig];
+  /** busy: open conversations that are running, and take it up when they are opened next */
+  save_mcp_server: [{ name: string; spec: McpSpec; old_name?: string }, { busy: number }];
+  change_mcp_server: [{ name: string; enabled?: boolean; disabled_tools?: string[]; always_load?: boolean }, { busy: number }];
+  remove_mcp_server: [{ name: string }, { busy: number }];
+  paste_mcp: [{ text: string }, { names: string[]; busy: number }];
+  agree_project_mcp: [{ project: string }, { busy: number }];
+  set_skill: [{ name: string; enabled: boolean }, { busy: number }];
+  new_skill: [{ name: string }, { path: string }];
+  delete_skill: [{ name: string }, { busy: number }];
   /** answers once the server does, and its page is open */
   server_start: [{ session_id: string; name: string; agreed?: boolean }, { command: string; url: string | null; running: boolean }];
   server_log: [{ session_id: string }, string];
@@ -327,23 +486,37 @@ export interface Methods {
   test_provider: [{ provider: ProviderForm; key?: string }, Probe];
   refresh_models: [{ provider_id: string }, Settings];
   restore_environment: [object, Settings & { busy: number }];
+  /** find out again which web search a service has. Answers when it knows */
+  detect_search: [{ provider_id: string }, Settings];
   /** these two only in a browser: the desktop shell has commands of its own for them */
   save_provider: [{ provider: ProviderForm; key?: string; activate: boolean }, SavedProvider];
   remove_provider: [{ provider_id: string }, Settings & { busy: number }];
   instructions: [{ project?: string }, { user: Document; project: Document | null }];
   save_instructions: [{ text: string; project?: string }, null];
+  attach_draft: [{ session_id: string; file: string; name: string }, Attachment];
   upload: [{ session_id: string; name: string; data: string }, Attachment];
   picture: [{ session_id: string; file: string }, { type: string; data: string }];
 }
 export type Method = keyof Methods;
 
 export type Command = { session_id: string } & (
-  | { type: "user_message"; text: string; attachments: Sent[] }
+  /** id: ours, so that it can be taken back while it waits */
+  | { type: "check_version"; id: string }
+  | { type: "finish_task"; id: string }
+  | { type: "user_message"; text: string; attachments: Sent[]; id: string; follow_up?: boolean; resume_task?: string; task?: TaskOptions }
+  | { type: "withdraw_message"; id: string }
+  /** /remember: keep this in the memory */
+  | { type: "remember"; text: string }
+  /** stop the turn, so that the messages that wait begin the next one */
+  | { type: "send_now" }
   | { type: "side_question"; text: string }
   | { type: "approval_response"; request_id: string; decision: Decision }
   | { type: "interrupt" }
   | { type: "compact" }
   | { type: "stop_task"; id: string }
+  | { type: "mcp_reconnect"; name: string }
+  /** a command in the foreground: the bash call stops waiting, its result comes later */
+  | { type: "to_background"; id: string }
   | { type: "undo" }
   | { type: "undo_turn"; preview?: boolean }
   /** text: of the first message that goes */

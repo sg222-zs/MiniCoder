@@ -1,4 +1,4 @@
-"""One conversation: a `minicoder --serve` child and its event log.
+"""One conversation: a child process of minicoder.start and its event log.
 
 The log is the single source for every client. A client only remembers which
 log it reads (`stream`) and how far it got (`seq`). Live updates, a reload and
@@ -6,8 +6,10 @@ a reconnect are then the same operation, "send everything after seq", and no
 event has to be buffered per connection (Client in sessions.py does the sending).
 
 Session files hold the model's view of a conversation, which compaction
-shortens. So finished turns are also appended, as events, to
-~/.minicoder/web/<session>.jsonl: reopening a session shows all of it.
+shortens. So turns are also appended, as events, to
+~/.minicoder/web/<session>.jsonl: reopening a session shows all of it. They are
+written as the turn goes, at its start and at each call, so that a crash keeps
+what the session file keeps too (U6c).
 """
 
 import asyncio
@@ -23,29 +25,35 @@ from collections import deque
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
+from .. import session, websearch
 from ..attachments import public, typed_text
 from ..background import is_notice
 from ..browser.chrome import BrowserError
+from ..config import API_KEYS
 from ..context import ContextManager
 from ..effort import choice
-from ..events import tool_status
+from ..events import STOPPED, tool_status
 from ..session import read_session
+from . import history as recall
 from .changes import position
 
 LOG_DIR = Path.home() / ".minicoder" / "web"
-_COLORS = re.compile(r"\x1b\[[0-9;]*m")  # with FORCE_COLOR set, rich colors even a pipe
+_COLORS = re.compile(r"\x1b\[[0-9;]*m")  # some libraries color even a pipe, with FORCE_COLOR set
 DELTAS = ("text_delta", "reasoning_delta", "side_delta")
 # Not `python -m minicoder`: that looks for modules in the current directory
 # first, so an openai.py in the project would run here, outside the sandbox.
 # -c does the same by putting "" in front of the path, but lets us take it out
 # before the first import. (python -P does this too, from 3.11 on.)
-LAUNCH = "import sys; sys.path[:] = [p for p in sys.path if p]; from minicoder.cli import main; main()"
+LAUNCH = "import sys; sys.path[:] = [p for p in sys.path if p]; from minicoder.start import main; main()"
 
 
 def engine_env(settings: dict[str, str] | None = None) -> dict[str, str]:
     # rules that somebody wrote down should hold without a switch, but 0 turns them off
     env = {"MINICODER_PROJECT_DOC": "1", **os.environ, **(settings or {}), "MINICODER_AUTOSAVE": "1", "MINICODER_UPLOADS": "1",
-           "MINICODER_HOST_BROWSER": "1"}
+           "MINICODER_HOST_BROWSER": "1", "MINICODER_HOST_HISTORY": "1"}
+    # The host is the only process allowed to sign a desktop Tavily request.
+    key = env.pop("TAVILY_API_KEY", None)
+    env["MINICODER_HOST_SEARCH"] = "1" if key and env.get("MINICODER_SEARCH") == "tavily" else "0"
     if "PYTHONPATH" in env:
         # an empty or relative entry means the current directory again, and
         # `PYTHONPATH=$PYTHONPATH:/x` easily makes an empty one
@@ -61,7 +69,8 @@ class Engine:
         # isolated: this is the Python of the desktop program, and what the user has for
         # another one, in PYTHONPATH say, is not for it
         isolated = ["-I"] if sys.flags.isolated else []
-        self._command = command or [sys.executable, *isolated, "-c", LAUNCH, "--serve"]
+        self._standard = command is None
+        self._command = command or [sys.executable, *isolated, "-c", LAUNCH]
         self._on_change = on_change
         self._settings = settings  # variables for the child, see settings.py
         self._used_settings: dict[str, str] = {}  # those that it has been given
@@ -78,6 +87,10 @@ class Engine:
         self._pump: asyncio.Task | None = None
         self._lock = asyncio.Lock()  # one start() or close() at a time
         self._stopping = False  # the child ends because we asked it to
+        self._mode: tuple[str, bool] | None = None  # (mode, plan mode on) as the child says now
+        # what the user has chosen in this conversation: a child that starts again, because the settings
+        # have changed or it has crashed, gets it again instead of the default of the settings
+        self.chosen_mode: tuple[str, bool] | None = None
         self._begin([])
 
     def _begin(self, log: list[dict]) -> None:
@@ -85,12 +98,14 @@ class Engine:
         self.stream = uuid.uuid4().hex  # names this log; a new one means "forget what you have"
         self.preview: str | None = next((e["text"] for e in log if e["type"] == "turn_started"), None)
         self.finished = 0  # seq of the last turn that ended while we ran: news for somebody who was not looking
+        self.task = None
         self.tasks = 0  # commands that run in the background
         self.task_logs: dict[str, str] = {}  # id -> file with the output
         self._up = self._in_turn = self._compacting = False
         self._sent = 0  # messages that the child has not begun with
         self._approvals: set[str] = set()
         self._turn_start = 0  # index in log
+        self._written = 0  # index in log: the events of the turn before it are in the record on disk
         self.before_turn: tuple | None = None  # the position() in the files when the last turn began
 
     @property
@@ -127,17 +142,35 @@ class Engine:
             except FileNotFoundError:  # new, or it ended before its first turn did
                 (LOG_DIR / f"{self.session_id}.jsonl").unlink(missing_ok=True)
                 history, argv = [], ["--session-id", self.session_id]
+            if closing := closing_events(history):  # we have stopped along with it, in a turn
+                await asyncio.to_thread(save_history, self.session_id, closing)
+                history += closing
             self._begin([{**e, "seq": i} for i, e in enumerate(history, 1)])
             self._used_settings = self._settings()
+            env = engine_env(self._used_settings)
+            self._search_enabled = env["MINICODER_HOST_SEARCH"] == "1"
+            key = next((env[k] for k in API_KEYS if env.get(k)), None) if self._standard else None
+            if key:
+                # Pass this once down the private pipe. Do not put it in argv or
+                # the child's initial environment, which procfs can expose.
+                env.update(dict.fromkeys(API_KEYS, ""))
+                argv.append("--host-key")
             self._proc = await asyncio.create_subprocess_exec(
                 # if we are killed, a turn must not go on with nobody looking
                 *self._command, "--stop-at-eof", *argv,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                env=engine_env(self._used_settings), cwd=self.cwd,
+                env={**env, "MINICODER_HOST_PROJECT": self.project}, cwd=self.cwd,
                 # Ctrl+C in our terminal is for us; we then stop the child in order
                 start_new_session=True,
             )
+            if key:
+                self._proc.stdin.write(json.dumps(key).encode() + b"\n")
             self._pump = asyncio.create_task(self._pump_events(self._proc))
+            if self.chosen_mode is not None:  # read after its ready, like anything else that it is sent
+                mode, plan = self.chosen_mode
+                await self.send({"type": "set_mode", "mode": mode})
+                if plan:
+                    await self.send({"type": "set_mode", "mode": "plan"})
             self._on_change()
 
     async def _pump_events(self, proc) -> None:
@@ -151,7 +184,7 @@ class Engine:
         async for line in _lines(proc.stdout):
             with contextlib.suppress(ValueError):
                 event = json.loads(line)
-                if event["type"] == "browser_request":  # for us, not for the log
+                if event["type"] in ("browser_request", "search_request", "history_request"):  # for us, not for the log
                     task = asyncio.create_task(self._browse(proc, event))
                     self._browsing.add(task)
                     task.add_done_callback(self._browsing.discard)
@@ -171,9 +204,21 @@ class Engine:
     async def _browse(self, proc, event: dict) -> None:
         reply = {"type": "browser_response", "request_id": event["request_id"]}
         try:
-            if self._browser is None:
+            if event.get("type") == "history_request":
+                scope = self.task["id"] if self.task else None
+                secrets = [self._used_settings.get(k) or os.getenv(k) for k in (*API_KEYS, "TAVILY_API_KEY")]
+                rows = await asyncio.to_thread(lookup, self.session_id, self.log.copy(), scope, event["arguments"], secrets)
+                reply["result"] = {"rows": rows}
+            elif self.task and self.task["status"] == "running" and self.task["settings"]["unattended"]:
+                raise BrowserError("Browser and search unavailable during unattended tasks")
+            elif event.get("type") == "search_request":
+                if not self._search_enabled or event.get("method") != "tavily":
+                    raise BrowserError("Search is not enabled for this task")
+                reply["result"] = {"hits": await asyncio.to_thread(_search, event["arguments"])}
+            elif self._browser is not None:
+                reply["result"] = await self._browser(event["method"], event["arguments"])
+            else:
                 raise BrowserError("there is no browser here")
-            reply["result"] = await self._browser(event["method"], event["arguments"])
         except BrowserError as e:
             reply["error"] = str(e)
         except Exception as e:  # noqa: BLE001 -- the child waits for an answer
@@ -240,25 +285,40 @@ class Engine:
         # the child counts from 1 on every start; the log goes on counting
         self.log.append({**event, "seq": len(self.log) + 1})
         kind = event["type"]
+        if kind in ("ready", "turn_started", "task_closed", "task_updated") or ("task" in event and kind in ("turn_finished", "usage")):
+            self.task = event.get("task")
+        elif kind == "turn_finished" and self.task:
+            self.task = {**self.task, "status": "attention"}
+        if kind == "rewound":
+            self.task = None
         if kind == "ready":
             self._up = True
+            self._mode = (event.get("mode", "review"), bool(event.get("plan_mode")))
+        elif kind in ("mode_changed", "plan_mode_changed") and self._mode is not None:
+            mode, plan = self._mode
+            self._mode = self.chosen_mode = (event["mode"], plan) if kind == "mode_changed" else (mode, event["enabled"])
         elif kind == "turn_started":
             self._in_turn = True
             self._sent = max(0, self._sent - 1)
-            self._turn_start = len(self.log) - 1
+            self._turn_start = self._written = len(self.log) - 1
             if self.preview is None:
                 self.preview = event["text"]
-        elif kind in ("message_refused", "error"):
+            self._write_turn()
+        elif kind in ("message_refused", "message_added", "message_withdrawn"):  # each one that was sent ends up so once
             self._sent = max(0, self._sent - 1)
+            if kind == "message_added" and self._in_turn:
+                self._write_turn()
         elif kind == "approval_requested":
             self._approvals.add(event["request_id"])
         elif kind == "approval_resolved":
             self._approvals.discard(event["request_id"])
+        elif kind in ("tool_started", "tool_finished") and self._in_turn:
+            self._write_turn()
         elif kind == "turn_finished":
             self._in_turn = False
             self.finished = len(self.log)
             self.used = time.monotonic()
-            save_history(self.session_id, self.log[self._turn_start:])
+            self._write_turn()
         elif kind in ("compact_started", "compact_finished"):
             self._compacting = kind == "compact_started"
             if kind == "compact_finished" and event["status"] == "done" and not self._in_turn:
@@ -269,11 +329,34 @@ class Engine:
             self.tasks = event.get("tasks", 0)
         elif kind == "tasks_changed":
             self.tasks = sum(t["status"] == "running" for t in event["tasks"])
-            self.task_logs = {t["id"]: t["log"] for t in event["tasks"]}
+            # those that have ended stay readable: the page keeps listing them (until the engine ends)
+            self.task_logs |= {t["id"]: t["log"] for t in event["tasks"] if t.get("log")}
         elif kind == "engine_stopped":
+            if self.task and self.task["status"] == "running":
+                self.task = {**self.task, "status": "attention"}
             self._sent = 0
             self._compacting = False
         self._on_change()
+
+    def _write_turn(self) -> None:
+        """What the running turn has added to the log since the last time goes into the record."""
+        save_history(self.session_id, self.log[self._written:])
+        self._written = len(self.log)
+
+
+def _search(arguments):
+    """One fixed service and operation. Never accept a URL, headers or credentials from the engine."""
+    if not isinstance(arguments, dict) or set(arguments) != {"query", "count"}:
+        raise ValueError("Invalid search parameters")
+    query, count = arguments["query"], arguments["count"]
+    key = os.environ.get("TAVILY_API_KEY", "").strip()
+    if not key or type(count) is not int or not 1 <= count <= 20 or not isinstance(query, str) or not 1 <= len(query) <= 4096:
+        raise ValueError("Search unavailable or outside limits")
+    try:
+        hits = websearch.tavily(query, count, key)
+    except Exception:  # noqa: BLE001 -- never forward a provider error containing its key
+        raise ValueError("Search service unavailable") from None
+    return [{k: v.replace(key, "[redacted]") for k, v in vars(hit).items()} for hit in hits[:count]]
 
 
 async def _lines(stream):
@@ -331,6 +414,50 @@ def closing_events(log: list[dict]) -> list[dict]:
 # -- history on disk ---------------------------------------------------------------------
 
 
+def session_paths(session_id: str) -> list[Path]:
+    """What goes when the conversation is deleted, see session.delete_session()."""
+    return [LOG_DIR / f"{session_id}{suffix}" for suffix in (".jsonl", ".service", ".effort", ".past")]
+
+
+session.STORES.append(session_paths)
+
+
+def _past(session_id):
+    path = LOG_DIR / f"{session_id}.past"
+    if path.is_file():
+        with path.open(encoding="utf-8") as stream:
+            for line in stream:
+                yield json.loads(line)
+
+
+def lookup(session_id, events, scope, arguments, secrets=()):
+    return recall.search(events, scope, arguments, _past(session_id), secrets)
+
+
+def inherit_history(saved, new, prefix, archived):
+    """A branch owns its events. Copy pre-summary excerpts only up to a verified boundary."""
+    save_history(new, events_from_messages(prefix))
+    if not ContextManager.has_summary_prefix(saved.messages):
+        return
+    if archived is None:
+        first = next((m for m in saved.messages[2:] if _is_user_text(m)), None)
+        anchor = (first or saved.messages[0]).get("source_id")
+        archived = []
+        if anchor:
+            events = recall.visible(load_history(saved.session_id))
+            matches = [i for i, e in enumerate(events) if e["type"] in recall.INPUTS
+                       and e.get("message_id", e.get("id")) == anchor]
+            if len(matches) == 1:  # never guess from text, which may repeat
+                end = matches[0]
+                if first is None:
+                    end = next((i for i in range(end + 1, len(events)) if events[i]["type"] in recall.INPUTS), len(events))
+                archived = events[:end]
+    rows = recall.records(archived, None)
+    with (LOG_DIR / f"{new}.past").open("x", encoding="utf-8") as stream:
+        for row in itertools.chain(_past(saved.session_id), rows):
+            stream.write(json.dumps({**row, "origin": "ancestor"}, ensure_ascii=False) + "\n")
+
+
 def service_of(session_id: str) -> str | None:
     """The service that the user has chosen for this conversation, not just the one in use."""
     try:
@@ -371,7 +498,8 @@ def save_history(session_id: str, turn: list[dict]) -> None:
 
 def load_history(session_id: str) -> list[dict]:
     """The events of a session: our own record if it is complete, otherwise
-    rebuilt from the messages (sessions that began or went on in the REPL)."""
+    rebuilt from the messages (sessions that began or went on in the old command line,
+    which wrote no events: kept for those that users still have)."""
     messages = read_session(session_id).messages
     events = []
     try:
@@ -380,7 +508,7 @@ def load_history(session_id: str) -> list[dict]:
                 events.append(json.loads(line))
     except (OSError, ValueError):
         events = []
-    known = {e.get("text") for e in events if e["type"] == "turn_started"}
+    known = {e.get("text") for e in events if e["type"] in ("turn_started", "message_added")}
     # a message we have no turn for means the session went on elsewhere. None
     # at all means nothing: compaction may have removed them
     kept = messages[2:] if ContextManager.has_summary_prefix(messages) else messages
@@ -408,14 +536,20 @@ def events_from_messages(messages: list[dict]) -> list[dict]:
             events.append({"type": "turn_finished", "turn_id": f"saved_{turn}", "status": "done"})
 
     if ContextManager.has_summary_prefix(messages):
+        if "pins" in messages[0]:
+            events.append({"type": "pins_changed", "pins": list(messages[0]["pins"].values())})
         events.append({"type": "history_cut"})  # older turns survive only as a summary for the model
         messages = messages[2:]
     for m in messages:
         text = m.get("content") if isinstance(m.get("content"), str) else ""
-        if _is_user_text(m):
+        if _is_user_text(m) and m.get("added") and turn:  # sent while the turn ran, see Agent._deliver_messages
+            events.append({"type": "message_added", "id": m.get("source_id"), "text": typed_text(m), **_attached(m)})
+        elif _is_user_text(m):
             finish()
             turn += 1
-            events.append({"type": "turn_started", "turn_id": f"saved_{turn}", "text": typed_text(m), **_attached(m)})
+            events.append({"type": "turn_started", "turn_id": f"saved_{turn}", "text": typed_text(m), **_attached(m),
+                           **({"message_id": m["source_id"]} if m.get("source_id") else {}),
+                           **({"task_scope": m["task_scope"]} if m.get("task_scope") else {})})
         elif m["role"] == "assistant":
             if text:
                 events.append({"type": "text_delta", "text": text})
@@ -428,8 +562,10 @@ def events_from_messages(messages: list[dict]) -> list[dict]:
                 events.append({"type": "tool_started", "call_id": call.get("id"), "name": name, "arguments": arguments})
         elif m["role"] == "tool" and m.get("tool_call_id") in names:
             name = names[m["tool_call_id"]]
-            status = "interrupted" if text == "[interrupted]" else tool_status(name, text)
+            status = "interrupted" if text in ("[interrupted]", STOPPED) else tool_status(name, text)
             events.append({"type": "tool_finished", "call_id": m["tool_call_id"], "name": name,
                            "status": status, "result": text, "duration_ms": None, **_attached(m)})
+        if "pins" in m and _is_user_text(m):
+            events.append({"type": "pins_changed", "pins": list(m["pins"].values())})
     finish()
     return events

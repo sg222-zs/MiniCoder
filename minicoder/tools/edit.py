@@ -7,6 +7,7 @@ and makes edits safe and reviewable.
 """
 
 import difflib
+import hashlib
 import os
 from pathlib import Path
 from typing import ClassVar
@@ -17,6 +18,29 @@ from .base import Tool
 
 # track files changed this session for /diff
 _changed_files: set[str] = set()
+
+# path -> hash of the content the model last saw: what read_file showed, or what
+# write_file and edit_file left. write_file replaces all of a file, so it must
+# not do that from an old version, see stale()
+_seen: dict[str, str] = {}
+
+
+def digest(path: Path) -> str | None:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def saw(path: Path) -> None:
+    if (found := digest(path)) is not None:
+        _seen[str(path)] = found
+
+
+def stale(path: Path) -> bool:
+    """Changed since the model last saw it, by the user or a command. A file it has never read is not."""
+    known = _seen.get(str(path))
+    return known is not None and digest(path) not in (known, None)
 
 
 def _closest(content: str, wanted: str) -> str:
@@ -107,6 +131,7 @@ class EditFileTool(Tool):
                     f.write(out)
                 _record_write(p, p.read_bytes())
                 _changed_files.add(str(p))
+                saw(p)
 
             # generate a unified diff so the user/LLM can see exactly what changed
             diff = _unified_diff(content, new_content, str(p))

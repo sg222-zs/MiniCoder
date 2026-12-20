@@ -11,7 +11,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod host;
+mod job;
 mod keychain;
+mod pty;
+mod terminal;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -37,6 +40,10 @@ struct Shell {
     busy: AtomicUsize,
     /// The page says so. For the few words that are not on the page
     english: AtomicBool,
+    /// The folder that the user picked last and that is not a project yet: create_project makes it one
+    picked: Mutex<Option<PathBuf>>,
+    /// in the panel, see pty.rs
+    terminals: pty::Terminals,
 }
 
 impl Shell {
@@ -66,7 +73,54 @@ fn pick_folder(shell: State<Shell>, app: AppHandle, window: tauri::WebviewWindow
         return Ok(Value::Null);
     };
     let path = folder.into_path().map_err(|e| e.to_string())?;
-    shell.host.ask("add_project", json!({ "path": path }))
+    let found = shell.host.ask("check_folder", json!({ "path": path }))?;
+    if found["known"] == Value::Bool(true) {
+        // it is a project already: open it, without asking again
+        let opened = shell.host.ask("add_project", json!({ "path": found["path"] }))?;
+        return Ok(json!({ "known": true, "path": opened["path"], "contains_home": opened["contains_home"] }));
+    }
+    // not a project yet: the page asks for its name and memory first, see create_project
+    *shell.picked.lock().map_err(|e| e.to_string())? = Some(PathBuf::from(found["path"].as_str().unwrap_or_default()));
+    Ok(found)
+}
+
+/// Make the folder that pick_folder found a project. The page cannot name another one.
+#[tauri::command(async)]
+fn create_project(shell: State<Shell>, name: String, memory: bool) -> Result<Value, String> {
+    let path = shell.picked.lock().map_err(|e| e.to_string())?.take().ok_or("no folder was picked")?;
+    shell.host.ask("add_project", json!({ "path": path, "name": name, "memory": memory }))
+}
+
+/// U13: a terminal in the panel, in the folder where the conversation works. The host says which
+/// folder that is: the page names neither a folder nor a program, see pty.rs.
+#[tauri::command(async)]
+fn terminal_open(
+    shell: State<Shell>,
+    session_id: String,
+    cols: u16,
+    rows: u16,
+    output: Channel<Response>,
+) -> Result<Value, String> {
+    let found = shell.host.ask("terminal_folder", json!({ "session_id": session_id }))?;
+    let folder = found["path"].as_str().ok_or("no folder")?;
+    let mut opened = shell.terminals.open(Path::new(folder), cols, rows, output)?;
+    opened["cwd"] = json!(folder);
+    Ok(opened)
+}
+
+#[tauri::command]
+fn terminal_write(shell: State<Shell>, id: u32, data: &str) -> Result<(), String> {
+    shell.terminals.write(id, data)
+}
+
+#[tauri::command]
+fn terminal_resize(shell: State<Shell>, id: u32, cols: u16, rows: u16) -> Result<(), String> {
+    shell.terminals.resize(id, cols, rows)
+}
+
+#[tauri::command]
+fn terminal_close(shell: State<Shell>, id: u32) {
+    shell.terminals.close(id);
 }
 
 /// Add or change a model service. The host gets the key through the pipe and writes it
@@ -123,8 +177,6 @@ fn notify(app: AppHandle, title: String, body: String, session_id: String) {
     note.summary(&title).body(&body.replace('&', "&amp;").replace('<', "&lt;")); // may contain markup on Linux
     #[cfg(target_os = "linux")]
     note.appname("MiniCoder").icon("minicoder-desktop").action("default", &app.state::<Shell>().say("打开", "Open"));
-    #[cfg(target_os = "macos")]
-    let _ = notify_rust::set_application(&app.config().identifier);
     #[cfg(windows)]
     note.app_id(&app.config().identifier);
     std::thread::spawn(move || {
@@ -193,7 +245,7 @@ fn show(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
         let _ = window.set_focus();
         // set_focus() gives the time of the last click in this window. If the user has
         // been in another one since, as with a click on a notification, the window
@@ -306,11 +358,18 @@ fn main() {
             dropped: Mutex::default(),
             busy: AtomicUsize::new(0),
             english: AtomicBool::new(false),
+            picked: Mutex::default(),
+            terminals: pty::Terminals::default(),
         })
         .invoke_handler(tauri::generate_handler![
             connect,
             send,
             pick_folder,
+            create_project,
+            terminal_open,
+            terminal_write,
+            terminal_resize,
+            terminal_close,
             save_provider,
             remove_provider,
             attach_dropped,
@@ -330,7 +389,7 @@ fn main() {
                 .title("MiniCoder")
                 .inner_size(1280.0, 820.0)
                 .min_inner_size(400.0, 480.0)
-                .decorations(cfg!(target_os = "macos"))
+                .decorations(false)
                 // a link in a reply must not replace the page, which has no "back"
                 .on_navigation(|to| to.scheme() == "tauri" || to.host_str() == Some("tauri.localhost"))
                 .on_new_window(|_, _| NewWindowResponse::Deny)
@@ -345,6 +404,7 @@ fn main() {
         .expect("cannot create the window");
     app.run(|app, event| {
         if let RunEvent::Exit = event {
+            app.state::<Shell>().terminals.close_all();
             app.state::<Shell>().host.stop();
         }
     });

@@ -1,7 +1,6 @@
 """The light sandbox (改造 N): what a command inside it must not be able to do.
 
-The tests marked needs_sandbox run real commands, with bubblewrap on Linux and
-Seatbelt on macOS. CI sets MINICODER_REQUIRE_SANDBOX, so that a runner on which
+The tests marked needs_sandbox run real commands with bubblewrap. CI sets MINICODER_REQUIRE_SANDBOX, so that a runner on which
 the sandbox stops working fails instead of skipping all of them."""
 
 import json
@@ -27,12 +26,11 @@ from minicoder.tools.bash import BashTool, set_tracked_cwd
 
 from .test_sandbox import needs_docker
 
-posix = pytest.mark.skipif(os.name == "nt", reason="there is no light sandbox on Windows")
-linux = pytest.mark.skipif(sys.platform != "linux", reason="bubblewrap only")
+linux = pytest.mark.skipif(sys.platform != "linux", reason="there is no light sandbox on Windows")
 
 
 def _works() -> bool:
-    if os.name == "nt":
+    if sys.platform != "linux":
         return False
     with tempfile.TemporaryDirectory() as directory:
         sandbox = LocalSandbox(directory)
@@ -45,7 +43,7 @@ def _works() -> bool:
 
 
 needs_sandbox = pytest.mark.skipif(
-    not os.environ.get("MINICODER_REQUIRE_SANDBOX") and not _works(), reason="no working bubblewrap or Seatbelt")
+    not os.environ.get("MINICODER_REQUIRE_SANDBOX") and not _works(), reason="no working bubblewrap")
 
 
 @pytest.fixture
@@ -193,12 +191,8 @@ def test_cannot_reach_the_network(box):
 @needs_sandbox
 @pytest.mark.parametrize("place", ["home", "work", "abstract"])
 def test_cannot_reach_local_sockets(box, work, place):
-    if place == "abstract" and sys.platform != "linux":
-        pytest.skip("Linux only")
     # like docker.sock, which accepts commands from everybody who can open it
-    # (macOS: a short path, since temporary directories have long ones there)
-    elsewhere = work.parent / "home" if sys.platform == "linux" else "/private/tmp"
-    directory = Path(tempfile.mkdtemp(dir=elsewhere)) if place == "home" else work
+    directory = Path(tempfile.mkdtemp(dir=work.parent / "home")) if place == "home" else work
     address = f"\\0minicoder-{os.getpid()}" if place == "abstract" else str(directory / "s")
     if len(address) > 100:
         pytest.skip("the path of a socket must be short")
@@ -291,7 +285,6 @@ def _wait_for(path):
 
 
 @needs_sandbox
-@linux  # Seatbelt has no process namespace: there, what calls setsid survives, as it does without a sandbox
 @pytest.mark.parametrize("ending", ["timeout", "interrupt", "background timeout", "background stop"])
 def test_nothing_survives_its_command(box, work, ending):
     sandbox = box.sandbox
@@ -344,9 +337,9 @@ def test_a_background_task_outlives_the_thread_that_started_it(box, work):
 # -- no sandbox ---------------------------------------------------------------------------
 
 
-@posix
+@linux
 def test_a_missing_or_broken_program_is_noticed_at_the_start(work, monkeypatch):
-    sandbox = LocalSandbox(str(work), platform="linux")
+    sandbox = LocalSandbox(str(work))
     monkeypatch.setattr(shutil, "which", lambda name: None)
     with pytest.raises(SandboxError, match="bwrap is not installed"):
         sandbox.start()
@@ -355,21 +348,21 @@ def test_a_missing_or_broken_program_is_noticed_at_the_start(work, monkeypatch):
     broken = work.parent / "bwrap"
     broken.write_text("#!/bin/sh\necho 'setting up uid map: Permission denied' >&2; exit 1\n")
     broken.chmod(0o755)
-    sandbox = LocalSandbox(str(work), platform="linux")
+    sandbox = LocalSandbox(str(work))
     sandbox._program = str(broken)
     with pytest.raises(SandboxError, match="uid map: Permission denied"):
         sandbox.start()
     assert sandbox._tmp is None
 
 
-@posix
+@linux
 def test_the_home_directory_is_never_the_workspace(work):
     for directory in (work.parent / "home", work.parent):
         with pytest.raises(SandboxError, match="home directory"):
             LocalSandbox(str(directory)).start()
 
 
-@posix
+@linux
 def test_rules_that_cannot_be_translated_mean_no_sandbox(work, monkeypatch):
     with pytest.raises(SandboxError, match="no command can work"):
         _rules(work, "read_file").protected()
@@ -390,25 +383,6 @@ def test_protected_paths(work):
     assert sorted(hidden) == sorted([*real, str(work.parent / "home" / ".ssh")])
     assert readonly == [str(work / "src" / "a.py")]
     assert _rules(work, "edit_file").protected() == ([], [str(work)])
-
-
-@posix
-def test_seatbelt_profile(work):
-    (work / "a" / "b").mkdir(parents=True)
-    (work / "a" / "b" / 'odd"name').write_text("")
-    sandbox = LocalSandbox(str(work), lambda: ([str(work / "a" / "b" / 'odd"name')], []), platform="darwin")
-    sandbox._tmp = "/private/tmp/x"
-    program, flag, profile, *command = sandbox.argv("ls", str(work))
-    assert (program, flag, command) == ("/usr/bin/sandbox-exec", "-p", ["/bin/sh", "-c", "ls"])
-    rules = profile.splitlines()
-    assert rules[:2] == ["(version 1)", "(deny default)"]
-    assert "network" not in profile  # so it stays denied
-    # later rules win: first the workspace is opened, then parts of it are closed again
-    order = [next(i for i, r in enumerate(rules) if r.startswith(start)) for start in (
-        f'(deny file-read* (subpath "{work.parent}/home/.netrc")', f'(allow file-read* file-write* (subpath "{work}")',
-        f'(deny file-write* (subpath "{work}/.git")', f'(deny file-read* file-write* (subpath "{work}/a/b/odd\\"name")',
-        f'(deny file-write-unlink (literal "{work}/a") (literal "{work}/a/b")')]
-    assert order == sorted(order)
 
 
 # -- minicoder's own code ----------------------------------------------------------------------
@@ -435,7 +409,7 @@ def test_cannot_change_the_code_that_runs_outside(box, work, monkeypatch):
 # -- Docker gets the same boundary ------------------------------------------------------------
 
 
-@posix
+@linux
 def test_docker_mounts(work):
     (work / "a" / "secrets").mkdir(parents=True)
     (work / ".env").write_text("")
@@ -500,7 +474,6 @@ def test_bash_points_to_the_way_out_only_when_the_boundary_was_hit(box, work):
 
 
 @needs_sandbox
-@linux
 def test_a_directory_the_sandbox_does_not_have_is_left_again(box, work, tmp_path):
     from minicoder.sandbox import HostRunner
     bash = BashTool(box.sandbox, HostRunner())

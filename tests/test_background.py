@@ -1,14 +1,14 @@
 """Background bash commands (改造 F): background.py and the run_in_background parameter."""
 
-import contextlib
 import os
 import shlex
 import sys
+import threading
 import time
 
 import pytest
 
-from minicoder import Agent, Config, cli
+from minicoder import Agent, Config, start
 from minicoder.background import NOTICE_PREFIX, BackgroundError, BackgroundManager, read_log
 from minicoder.demo import ScriptedLLM
 from minicoder.goal import GoalController
@@ -21,7 +21,7 @@ from minicoder.tools.agent import AgentTool
 from minicoder.tools.background_bash import BackgroundBashTool
 from minicoder.tools.bash import get_tracked_cwd, set_tracked_cwd
 
-from .conftest import repl_with
+from .conftest import build_agent
 
 posix_only = pytest.mark.skipif(os.name == "nt", reason="checks POSIX processes")
 
@@ -226,7 +226,7 @@ def test_result_reaches_the_model_between_two_rounds(manager, tmp_path, monkeypa
     assert agent.messages[-2] == last  # part of the history, not a one-off injection
 
 
-def test_repl_style_turn_ends_without_waiting_and_delivers_next_turn(manager):
+def test_turn_ends_without_waiting_and_delivers_next_turn(manager):
     llm = _RecordingLLM([_bash("sleep 2; echo late"), LLMResponse(content="started"), LLMResponse(content="it passed")])
     agent = Agent(llm=llm, tools=[BackgroundBashTool(manager=manager)])
     assert agent.chat("run it") == "started"
@@ -234,14 +234,6 @@ def test_repl_style_turn_ends_without_waiting_and_delivers_next_turn(manager):
     manager.wait_all()
     assert agent.chat("and?") == "it passed"
     assert llm.seen[2][-2]["content"] == "and?" and NOTICE_PREFIX in llm.seen[2][-1]["content"]
-
-
-def test_one_shot_waits_for_the_result_before_the_final_answer(manager):
-    manager.wait_at_end = True
-    llm = _RecordingLLM([_bash("sleep 0.3; echo 5 passed"), LLMResponse(content="started"), LLMResponse(content="5 passed")])
-    agent = Agent(llm=llm, tools=[BackgroundBashTool(manager=manager)])
-    assert agent.chat("run the tests") == "5 passed"
-    assert "Output:\n5 passed" in llm.seen[2][-1]["content"]
 
 
 def test_goal_is_judged_only_after_background_tasks_end(manager):
@@ -255,9 +247,9 @@ def test_goal_is_judged_only_after_background_tasks_end(manager):
 
 
 def test_plan_mode_does_not_wait(manager, tmp_path):
-    manager.wait_at_end = True
     manager.start("sleep 30", str(tmp_path))
-    agent = Agent(llm=ScriptedLLM([LLMResponse(content="plan")]), tools=[BackgroundBashTool(manager=manager)])
+    agent = Agent(llm=ScriptedLLM([LLMResponse(content="plan")]), tools=[BackgroundBashTool(manager=manager)],
+                  goal=GoalController("tests pass", judge_llm=ScriptedLLM([])))
     agent.plan_mode = True
     assert agent.chat("plan it") == "plan"
 
@@ -289,51 +281,80 @@ def test_notices_are_not_taken_for_the_users_words(manager):
     assert memory.asked == ("second", "first")
 
 
-# --- config, CLI, REPL ----------------------------------------------------------------
+# --- how the engine is put together ----------------------------------------------------
 
-def _run_main(monkeypatch, tmp_path, *argv):
+def test_off_by_default(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("MINICODER_API_KEY", "test-key")
-    monkeypatch.setattr(sys, "argv", ["minicoder", *argv])
-    monkeypatch.setattr(cli, "load_mcp_tools", list)
-    monkeypatch.setattr(cli.signal, "signal", lambda *a: None)
-    captured = {}
-    monkeypatch.setattr(cli, "_run_once", lambda agent, prompt: captured.setdefault("agent", agent))
-    monkeypatch.setattr(cli, "_repl", lambda agent, config: captured.setdefault("agent", agent))
-    cli.main()
-    return captured["agent"]
-
-
-def test_cli_is_off_by_default(monkeypatch, tmp_path):
     assert Config.from_env().background is False
-    agent = _run_main(monkeypatch, tmp_path, "-p", "hi")
-    assert type(agent._tool_by_name["bash"]) is BashTool and agent.background is None
+    agent = build_agent(monkeypatch)
+    bash = agent._tool_by_name["bash"]
+    # the model is not offered run_in_background, but commands still run through the task list,
+    # where the page shows them as they run and the user can move one to the background
+    assert type(bash) is BashTool and "run_in_background" not in bash.parameters["properties"]
+    assert agent.background is bash.manager is not None
 
 
-def test_cli_waits_at_the_end_only_in_one_shot_mode(monkeypatch, tmp_path):
-    monkeypatch.setenv("MINICODER_BACKGROUND", "1")
+def test_no_command_outlives_the_engine(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
     closed = []
-    monkeypatch.setattr(cli.atexit, "register", closed.append)
-    one_shot = _run_main(monkeypatch, tmp_path, "-p", "hi")
-    repl = _run_main(monkeypatch, tmp_path)
-    assert [t.name for t in one_shot.tools] == [t.name for t in ALL_TOOLS]
-    assert (one_shot.background.wait_at_end, repl.background.wait_at_end) == (True, False)
-    assert closed == [one_shot.background.close, repl.background.close]
+    monkeypatch.setattr(start.atexit, "register", closed.append)
+    monkeypatch.setattr(start.signal, "signal", lambda *a: None)
+    agent = build_agent(monkeypatch, MINICODER_BACKGROUND="1")
+    assert [t.name for t in agent.tools] == [t.name for t in ALL_TOOLS]
+    assert agent.background.close in closed
 
 
-def test_repl_tasks_command(monkeypatch, capsys, manager):
-    # the prompt is scripted, and on Windows the real one insists on a console
-    monkeypatch.setattr(cli, "patch_stdout", lambda **kwargs: contextlib.nullcontext())
-    agent = Agent(llm=ScriptedLLM([_bash("sleep 30"), LLMResponse(content="started")]),
-                  tools=[BackgroundBashTool(manager=manager)])
-    repl_with(monkeypatch, agent, ["/tasks", "go", "/tasks", "/tasks stop bg_1", "/tasks stop bg_9", "/tasks huh", "quit"])
-    out = capsys.readouterr().out
-    assert "No background tasks." in out
-    assert "Still running: bg_1" in out
-    assert "bg_1 running: sleep 30" in out
-    assert "Stopped bg_1" in out and "No running task bg_9" in out and "Usage: /tasks" in out
+# --- commands in the foreground, through the task list -----------------------------------
+
+@posix_only
+def test_a_foreground_command_is_listed_while_it_runs_and_answers_its_call(manager, tmp_path):
+    seen = []
+    manager.on_change = seen.append
+    tool = BashTool(manager.runner, manager=manager)
+    set_tracked_cwd(str(tmp_path))
+    try:
+        result = tool.execute("echo one; echo two >&2; exit 3")
+    finally:
+        set_tracked_cwd(None)
+    assert result == "one\ntwo\n\n[exit code: 3]" and result.status == "error"
+    assert seen[0][0]["foreground"] is True and seen[-1] == []  # listed while it ran, gone once answered
+    assert manager.collect() == []  # its result was the call's: no notice
 
 
-def test_repl_tasks_command_when_off(monkeypatch, capsys):
-    repl_with(monkeypatch, Agent(llm=ScriptedLLM([]), tools=[]), ["/tasks", "quit"])
-    assert "Background tasks are off" in capsys.readouterr().out
+@posix_only
+def test_the_page_reads_a_foreground_command_as_it_writes(manager):
+    tool = BashTool(manager.runner, manager=manager)
+    results = []
+    worker = threading.Thread(target=lambda: results.append(tool.execute("echo started; sleep 5; echo late")))
+    worker.start()
+    _wait_for(lambda: manager.tasks() and read_log(manager.tasks()[0].log) == "started")
+    task = manager.tasks()[0]
+    assert manager.stop(task.id)
+    worker.join(10)
+    assert results[0].status == "error" and results[0].startswith("started") and results[0].endswith("[stopped by the user]")
+
+
+@posix_only
+def test_the_user_moves_a_foreground_command_to_the_background(manager):
+    tool = BashTool(manager.runner, manager=manager)
+    results = []
+    worker = threading.Thread(target=lambda: results.append(tool.execute("sleep 0.5; echo finally")))
+    worker.start()
+    _wait_for(lambda: manager.tasks())
+    task = manager.tasks()[0]
+    assert manager.to_background(task.id) and not manager.to_background(task.id)
+    worker.join(10)
+    assert f"moved this command to the background as task {task.id}" in results[0]
+    _wait_for(lambda: manager.finished())
+    notice, = manager.collect()
+    assert notice.startswith(f"{NOTICE_PREFIX}{task.id}: completed") and "finally" in notice
+
+
+@posix_only
+def test_foreground_commands_do_not_count_against_the_background_limit(manager):
+    manager.max_running = 1
+    tool = BashTool(manager.runner, manager=manager)
+    manager.start("sleep 5", os.getcwd())
+    assert tool.execute("echo fine") == "fine"
+    with pytest.raises(BackgroundError):
+        manager.start("sleep 5", os.getcwd())

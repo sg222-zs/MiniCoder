@@ -28,8 +28,6 @@ from pathlib import Path
 VERSION, RELEASE = "3.13.18", "20261215"
 BUILDS = {  # sha256 of cpython-…-install_only_stripped.tar.gz, as GitHub lists them
     "x86_64-unknown-linux-gnu": "ff74eb4cbfedf13968cb04545b4626bbcd1c05bf976f7dbaa625cb5143ef44b7",
-    "aarch64-apple-darwin": "d48c41b0e03bb060c3a87e18b00e4b1947671fb0286fa6c9066e1637f40c82c8",
-    "x86_64-apple-darwin": "f42a1c210e73a27dcbecb5bafc0ef6733b5d9f2606c73fc714ecef3e3428cfc0",
     "x86_64-pc-windows-msvc": "8eeb270d51cc9cd544cb6c314719f170b251859b61016ec7915494d016ef5932",
 }
 HERE = Path(__file__).resolve().parent
@@ -44,7 +42,7 @@ UNUSED_LIBRARIES = ("tcl*", "tk*", "itcl*", "thread*", "libtcl*", "libtk*", "_tk
 
 def target() -> str:
     machine = {"AMD64": "x86_64", "arm64": "aarch64"}.get(platform.machine(), platform.machine())
-    system = {"Linux": "unknown-linux-gnu", "Darwin": "apple-darwin", "Windows": "pc-windows-msvc"}[platform.system()]
+    system = {"Linux": "unknown-linux-gnu", "Windows": "pc-windows-msvc"}[platform.system()]
     return f"{machine}-{system}"
 
 
@@ -110,7 +108,6 @@ def main() -> None:
     for folder, patterns in ((library, UNUSED), (RUNTIME / "DLLs" if windows else RUNTIME / "lib", UNUSED_LIBRARIES)):
         for path in [p for pattern in patterns for p in folder.glob(pattern)]:
             shutil.rmtree(path) if path.is_dir() else path.unlink()
-    shutil.rmtree(library / "site-packages" / "minicoder" / "web")  # this program has no port, and its own copy of the page
     for name in ("include", "share", "tcl", "libs", "Scripts"):
         shutil.rmtree(RUNTIME / name, ignore_errors=True)
     if build.endswith("linux-gnu"):  # the program contains it; the file is for others that embed Python
@@ -123,7 +120,7 @@ def main() -> None:
     # Installed, the files cannot be written to, so they are compiled now. Unchecked:
     # packages do not keep the times by which Python would see that they fit
     subprocess.run([python, "-I", "-m", "compileall", "-q", "-j0", "--invalidation-mode", "unchecked-hash", library], check=True)
-    print(run("-c", "import minicoder.cli, minicoder.host.pipe, openpyxl, pypdf, sys; print(sys.version)").strip())
+    print(run("-c", "import minicoder.start, minicoder.host.pipe, openpyxl, pypdf, sys; print(sys.version)").strip())
     size = sum(f.stat().st_size for f in RUNTIME.rglob("*") if f.is_file())
     print(f"{RUNTIME}: {size / 1e6:.0f} MB")
 

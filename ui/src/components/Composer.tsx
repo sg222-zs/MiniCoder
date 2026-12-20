@@ -2,7 +2,7 @@ import { t } from "../i18n.ts";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { pasted } from "../files.ts";
 import type { Choice, Usage } from "../protocol.ts";
-import { app, frontPage, NEW, NOTHING, useApp, useSession } from "../store.ts";
+import { app, frontPage, isEmpty, NEW, NOTHING, useApp, useSession } from "../store.ts";
 import { short } from "../tools.ts";
 import type { Session } from "../state.ts";
 import { Icon, useMenu, type IconName } from "./bits.tsx";
@@ -46,10 +46,35 @@ export function Composer({ children }: { children?: ReactNode }) {
     if (found.length) await app.addFiles(found);
     field.current?.focus();
   };
-  const submit = () => { if (!running) void app.submit(); };
+  // while it runs, what is written waits, and joins the turn at its next step (see Queued)
+  const task = draft.task, latest = session?.task;
+  const report = latest?.verification;
+  useEffect(() => {
+    if (latest?.status !== "verified" || !up) return;
+    const check = () => app.send({ type: "check_version", id: latest.id, session_id: view });
+    window.addEventListener("focus", check);
+    return () => window.removeEventListener("focus", check);
+  }, [latest?.status, latest?.id, up, view]);
+  const empty = isEmpty(draft), submit = (later = false) => {
+    if (task?.unattended && mode === "full") return app.toast(t`无人值守不能使用完全放行`);
+    if (!empty && field.current?.form?.reportValidity()) void app.submit(later);
+  };
 
   return (
     <form className={`composer${dragging ? " dropping" : ""}`} onSubmit={(e) => { e.preventDefault(); submit(); }}>
+      {session?.pins?.length ? (
+        <details className="constraints" key={view}>
+          <summary>{t`固定约束`} · {session.pins.length}</summary>
+          {session.pins.map(({ name, text }) => (
+            <div key={name}>
+              <span><strong>{name}</strong> · {text}</span>
+              <button type="button" className="quiet" disabled={!empty} onClick={() => {
+                write(`/unpin ${name}`, name.length + 7); field.current?.focus();
+              }}>{t`准备解除`}</button>
+            </div>
+          ))}
+        </details>
+      ) : null}
       {session?.planned && !sending && (
         <div className="plan-ready" role="group" aria-label={t`计划写好了`}>
           <p><Icon name="plan" /><strong>{t`计划写好了，要执行吗？`}</strong></p>
@@ -58,6 +83,47 @@ export function Composer({ children }: { children?: ReactNode }) {
             <button type="button" title={t`每处改动先给你看差异`} onClick={() => app.runPlan("review")}>{t`同意，逐个确认改动`}</button>
             <button type="button" className="quiet" onClick={() => field.current!.focus()}>{t`继续完善计划`}</button>
           </div>
+        </div>
+      )}
+      {latest && !task && latest.status !== "ended" && (
+        <div className="run-status" role="status">
+          <strong className={latest.status === "verified" ? "good" : ""}>
+            {session?.unfinished || latest.status === "attention" ? t`需要处理` : latest.status === "verified" ? t`已验收`
+              : report?.status === "checking" ? t`独立验收中` : latest.status === "running" ? t`运行中` : t`可验收`}
+          </strong>
+          <span title={latest.settings.acceptance || latest.purpose}>{latest.settings.acceptance || latest.purpose}</span>
+          <small>{latest.settings.unattended && t`无人值守`} {latest.tokens.toLocaleString()} / {latest.settings.max_tokens.toLocaleString()} tokens · {Math.round(latest.elapsed)} / {latest.settings.timeout_s} s</small>
+          {!report && latest.evidence && <small>{t`最近证据`} {latest.evidence.tool}</small>}
+          {report && <div className="check-result">
+            {report.status === "stale" ? <b>{t`工作区已变化，需要重新验收。`}</b>
+              : report.reason && report.status !== "checking" && <div>{report.reason}</div>}
+            {latest.settings.check_command && <code>{latest.settings.check_command}</code>}
+            <small>{t`检查 ${report.checks} 次`}{report.version && <> · {t`版本`} {report.version.slice(0, 10)} · {t`变更 ${report.changes} 项`}</>}</small>
+            {report.sources.map((source, i) => <small key={i} className={source.ok ? "good" : "bad"}>
+              {source.ok ? "✓" : "✗"} {source.tool} #{source.batch}{source.exit_code != null && <> · {t`退出码 ${source.exit_code}`}</>}
+            </small>)}
+            {latest.status === "verified" && <button type="button" className="quiet" onClick={() => app.send({ type: "check_version", id: latest.id, session_id: view })}>{t`核对版本`}</button>}
+          </div>}
+          {latest.reason === "unknown" && <small>{t`上次操作结果未知，继续时只读核查。`}</small>}
+          {!running && !sending && !session?.unfinished && latest.status === "attention" && latest.elapsed < latest.settings.timeout_s && latest.tokens < latest.settings.max_tokens && (
+            <button className="quiet" type="button" onClick={() => void app.resume(view, latest.id)}>{t`继续任务`}</button>
+          )}
+          {!running && !session?.unfinished && <button className="quiet" type="button" onClick={() => app.send({ type: "finish_task", id: latest.id, session_id: view })}>{t`标记结束`}</button>}
+        </div>
+      )}
+      {task && (
+        <div className="run-settings" role="group" aria-label={t`任务设置`}>
+          <label>{t`时限（秒）`}<input required type="number" min="1" max="86400" value={task.timeout_s || ""}
+            onChange={e => app.edit(view, { task: { ...task, timeout_s: Number(e.target.value) } })} /></label>
+          <label>{t`总 Token 预算`}<input required type="number" min="1" max="100000000" value={task.max_tokens || ""}
+            onChange={e => app.edit(view, { task: { ...task, max_tokens: Number(e.target.value) } })} /></label>
+          <label><input type="checkbox" checked={task.unattended} onChange={e => app.edit(view, { task: { ...task, unattended: e.target.checked } })} />{t`无人值守`}</label>
+          <label className="acceptance">{t`验收条件`}<input maxLength={2000} value={task.acceptance} placeholder={t`可选，填写后启用独立验收`}
+            onChange={e => app.edit(view, { task: { ...task, acceptance: e.target.value } })} /></label>
+          <label className="acceptance">{t`检查命令`}<input maxLength={1000} value={task.check_command ?? ""} placeholder={t`可选，例如 python -m pytest -q`}
+            onChange={e => app.edit(view, { task: { ...task, check_command: e.target.value } })} /></label>
+          {(task.acceptance.trim() || task.check_command?.trim()) && <small>{t`独立验收与修复共用任务预算。检查命令需在工作目录执行成功，仍受权限限制。`}</small>}
+          {task.unattended && <small>{t`仅限本地操作。命令需要离线沙箱，需要审批的操作会直接拒绝。`}</small>}
         </div>
       )}
       <div className={children ? "outer with" : "outer"}>
@@ -94,7 +160,7 @@ export function Composer({ children }: { children?: ReactNode }) {
         <textarea
           ref={field} rows={1} aria-controls={suggestions.options.length ? "suggestions" : undefined}
           aria-activedescendant={suggestions.options.length ? `suggestion-${suggestions.current}` : undefined} value={draft.text} aria-label={t`消息`}
-          placeholder={t`想让它做什么？@ 提到文件，/ 选择操作`}
+          placeholder={running ? t`可以继续补充，模型做完当前这一步就会看到` : t`想让它做什么？@ 提到文件，/ 选择操作`}
           onChange={(e) => { setAt(e.target.selectionStart); app.edit(view, { text: e.target.value }); }}
           onSelect={(e) => setAt(e.currentTarget.selectionStart)}
           onKeyDown={(e) => {
@@ -110,7 +176,7 @@ export function Composer({ children }: { children?: ReactNode }) {
             // this Enter picks a word in a Chinese input method. WebKitGTK says so only with 229
             if (e.key !== "Enter" || e.shiftKey || picking) return;
             e.preventDefault();
-            submit(); // not the button: Enter must not press "stop"
+            submit(e.altKey && running); // not the button: Enter never stops, Escape does
           }}
           onPaste={(e) => {
             const files = pasted(e.clipboardData);
@@ -127,14 +193,17 @@ export function Composer({ children }: { children?: ReactNode }) {
             void add(files);
           }} />
           <ModelMenu key={view} session={session} disabled={!up} />
+          <button type="button" className="quiet" aria-pressed={Boolean(task)} title={t`任务设置`}
+            onClick={() => app.edit(view, { task: task ? undefined : { timeout_s: 1800, max_tokens: 500000, acceptance: "", unattended: false } })}>{t`任务`}</button>
           <span className="space" />
+          {running && !empty && !task && <button type="button" className="quiet" onClick={() => submit(true)} title="Alt+Enter">{t`下一轮执行`}</button>}
           <ModeMenu mode={mode} session={session} disabled={!up} />
           <UsageRing session={session} />
-          {running
+          {running && empty
             ? <button type="button" className="round" aria-label={t`停止`} title={t`停止（Esc）`} onClick={() => app.interrupt()}><Icon name="stop" /></button>
             : (
-              <button type="submit" className="round main" aria-label={t`发送`} title={!up ? t`启动中` : sending ? t`发送中` : t`发送（Enter）`} disabled={!up || sending}>
-                {!up || sending ? <span className="spinner" /> : <Icon name="send" />}
+              <button type="submit" className="round main" aria-label={t`发送`} title={!up ? t`启动中` : running && task ? t`下一轮执行` : running ? t`发送，模型做完当前这一步就会看到（Enter）` : t`发送（Enter）`} disabled={!up}>
+                <Icon name="send" />
               </button>
             )}
         </div>
@@ -165,7 +234,7 @@ function UsageRing({ session }: { session: Session | undefined }) {
 }
 
 function Spent({ usage, share, onCompact }: { usage: Usage; share: string; onCompact: () => void }) {
-  const { context_tokens: used, context_limit: limit, context_fixed: fixed, cache_hit_ratio: hit, estimated_cost_usd: cost } = usage;
+  const { context_tokens: used, context_limit: limit, context_fixed: fixed, cache_hit_ratio: hit, cached_tokens: cached } = usage;
   const extra = Object.entries(usage.by_purpose ?? {}).filter(([name, n]) => n && name !== "chat");
   const parts: [string, string, number][] = used === undefined || !limit ? [] : fixed === undefined ? [["talk", t`已用`, used]]
     : [["fixed", t`说明和工具`, Math.min(fixed, used)], ["talk", t`对话内容`, Math.max(0, used - fixed)]];
@@ -180,11 +249,12 @@ function Spent({ usage, share, onCompact }: { usage: Usage; share: string; onCom
       </dl>
       <h3>{t`这个对话的用量`}</h3>
       <dl>
-        {/* a service that does not report its cache gets no line, rather than a guess */}
-        <div><dt>{t`输入`}</dt><dd>{typeof hit === "number" && <small>{t`缓存命中 ${Math.round(hit * 100)}%`}</small>}{short(usage.prompt_tokens)}</dd></div>
+        {/* only tokens: prices differ and change, the service's own page has them.
+            A service that does not report its cache gets no line, rather than a guess */}
+        <div><dt>{t`输入`}</dt><dd>{typeof hit === "number" && <small>{t`对话缓存命中 ${Math.round(hit * 100)}%`}</small>}{short(usage.prompt_tokens)}</dd></div>
+        {typeof cached === "number" && <div><dt>{t`其中命中缓存`}</dt><dd>{short(cached)}</dd></div>}
         <div><dt>{t`输出`}</dt><dd>{short(usage.completion_tokens)}</dd></div>
-        {extra.map(([name, n]) => <div key={name}><dt>{t`其中${t(PURPOSES[name] ?? name)}`}</dt><dd><small>{t`${n!.calls} 次`}</small>{short(n!.prompt + n!.completion)}</dd></div>)}
-        {cost !== null && <div><dt>{t`大约花费`}</dt><dd>${cost.toFixed(4)}</dd></div>}
+        {extra.map(([name, n]) => <div key={name}><dt>{t`其中${t(PURPOSES[name] ?? name)}`}</dt><dd><small>{t`${n!.calls} 次`}</small>{t`输入 ${short(n!.prompt)} · 输出 ${short(n!.completion)}`}</dd></div>)}
       </dl>
     </div>
   );

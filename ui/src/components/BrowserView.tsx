@@ -30,14 +30,20 @@ export function BrowserView({ session }: { session: Session }) {
     });
   };
   useEffect(() => { setProblem(""); setMarking(false); }, [page?.id]);
+  const reveal = (tab: number) => {
+    void app.transport.request("browser_reveal", { session_id: session.id, tab }).catch((e) => setProblem(explain(e)));
+  };
+  const decide = (accept: boolean) => void app.transport.request("browser_continue", {
+    session_id: session.id, approval: pages?.waiting?.approval, accept,
+  }).catch((e) => setProblem(explain(e)));
   const working = session.turns.at(-1)?.items.some((i) => i.kind === "tool" && i.status === "running" && i.name.startsWith("browser_")) && session.running;
   useEffect(() => { if (!page) field.current?.focus(); else if (document.activeElement === field.current) field.current!.blur(); }, [page === null]);
   return (
     <>
-      {pages && <Tabs id={session.id} pages={pages.tabs} shown={page?.id ?? null} />}
-      <form className="tools address" onSubmit={(e) => {
+      {pages && !pages.window && <Tabs id={session.id} pages={pages.tabs} shown={page?.id ?? null} />}
+      {(!pages?.window || !page) && <form className="tools address" onSubmit={(e) => {
         e.preventDefault();
-        const wanted = (typed ?? page?.url ?? "").trim();
+        const wanted = field.current!.value.trim();
         if (wanted) go("open", address(wanted));
         setTyped(null);
         field.current!.blur();
@@ -51,7 +57,10 @@ export function BrowserView({ session }: { session: Session }) {
           onKeyDown={(e) => { if (e.key === "Escape") { e.stopPropagation(); e.currentTarget.blur(); } }} />
         <button type="button" className="quiet" aria-label={t`写批注`} aria-pressed={marking} disabled={!page} title={t`点网页上的元素，写下要怎么改`} onClick={() => setMarking(!marking)}><Icon name="pin" /></button>
         <button type="button" className="quiet" aria-label={t`截图`} disabled={!page} title={t`把看到的网页截下来，放进要发的消息`} onClick={() => void app.screenshot(page!.id)}><Icon name="camera" /></button>
-        <button type="button" className="quiet" aria-label={t`用平时的浏览器打开`} disabled={!page?.url} title={t`用平时的浏览器打开`} onClick={() => openOutside(page!.url)}><Icon name="outside" /></button>
+        {page && !pages?.waiting && <button type="button" className="quiet" onClick={() =>
+          void app.transport.request("browser_control", { session_id: session.id, manual: !pages?.manual }).catch((e) => setProblem(explain(e)))}>
+          {pages?.manual ? t`交还 Agent` : t`接管控制`}
+        </button>}
         <button type="button" className="quiet" aria-label={t`网页宽度`} aria-pressed={wide} title={wide ? t`按电脑宽度显示，点一下改成适应面板` : t`适应面板宽度，点一下改成按电脑宽度显示`} onClick={() => app.setPrefs({ desktopPage: !wide })}><Icon name={wide ? "screen" : "fit"} /></button>
         <div className="menu right" onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setMenu(false); }}>
           <button type="button" className="quiet" aria-label={t`浏览器的更多操作`} aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu(!menu)}><Icon name="more" /></button>
@@ -63,15 +72,30 @@ export function BrowserView({ session }: { session: Session }) {
             </div>
           )}
         </div>
-      </form>
+      </form>}
       {page?.loading && <div className="loading" role="progressbar" aria-label={t`正在加载`} />}
       {problem && <p className="status bad strip" role="alert">{problem}</p>}
       {!allowed && <p className="strip">{t`只有你能用这个浏览器，模型还不能。`}<button type="button" onClick={() => void app.saveSettings({ browser: true }).catch((e) => app.toast(explain(e)))}>{t`让模型也能用`}</button></p>}
-      {working && <p className="strip working">{t`模型正在使用浏览器…`}</p>}
+      {pages?.waiting?.approval ? (
+        <Dialog className="confirm" aria-label={t`确认敏感操作`} onClose={() => decide(false)}>
+          <strong>{t`确认敏感操作`}</strong><p>{pages.waiting.reason}</p>
+          <div className="row"><button data-first onClick={() => decide(false)}>{t`取消`}</button>
+            <button className="main" onClick={() => decide(true)}>{t`确认本次操作`}</button></div>
+        </Dialog>
+      ) : pages?.waiting ? (
+        <div className="strip handoff" role="alert">
+          <span><strong>{t`轮到你了：`}</strong>{pages.waiting.reason}<small>{pages.waiting.auto ? t`在下面的网页里完成，完成后会自动继续。` : t`在下面的网页里完成，然后点继续。`}</small></span>
+          {pages.window && <button type="button" onClick={() => reveal(pages.waiting!.tab)}>{t`打开窗口`}</button>}
+          <button type="button" className="main" onClick={() => void app.transport.request("browser_continue", { session_id: session.id }).catch((e) => app.toast(explain(e)))}>{pages.waiting.auto ? t`已经好了` : t`继续`}</button>
+        </div>
+      ) : working && <p className="strip working">{t`模型正在使用浏览器…`}</p>}
       {server && !server.running && <p className="strip bad">{t`本地服务已经退出：${server.command}`}<button type="button" onClick={() => setLog(true)}>{t`看日志`}</button></p>}
       {marking && page && <p className="strip">{t`点一下要改的元素，写下想法。写好的批注会跟着下一条消息发给模型。`}<button type="button" onClick={() => setMarking(false)}>{t`完成`}</button></p>}
       {page ? page.crashed ? <div className="blank"><p>{t`网页崩溃了。`}</p><button type="button" onClick={() => go("open", page.url)}>{t`重新打开`}</button></div>
-        : <Screen key={`${session.id} ${page.id}`} id={session.id} tab={page.id} desktop={wide} marking={marking} url={page.url} />
+        : pages?.window ? <div className="blank"><button type="button" onClick={() => reveal(page.id)}>{t`打开窗口`}</button>
+          <button type="button" onClick={() => void app.transport.request("browser_close", { session_id: session.id, tab: page.id })}>{t`关闭`}</button></div>
+        : !page.url && page.loading ? <div className="blank">{t`正在加载`}</div>
+        : <Screen key={`${session.id} ${page.id} ${page.generation}`} id={session.id} tab={page.id} desktop={wide} marking={marking} url={page.url} />
         : <Start id={session.id} server={server} onLog={() => setLog(true)} />}
       {log && <LogDialog title={t`服务的日志`} load={() => app.transport.request("server_log", { session_id: session.id })} onClose={() => setLog(false)} />}
       {page?.dialog && <PageDialog key={`${page.id} ${page.dialog.message}`} id={session.id} tab={page.id} dialog={page.dialog} />}
@@ -123,18 +147,18 @@ function Start({ id, server, onLog }: { id: string; server: Listing["server"]; o
       <Icon name="globe" />
       {options.length > 0 && (
         <div className="starts">
-          <p>{t`启动这个项目并预览：`}</p>
+          <p>{t`预览项目`}</p>
           {options.map((o) => (
             <button key={o.name} type="button" disabled={starting !== null} onClick={() => void start(o.name)}>
-              {starting === o.name ? <span className="spinner" /> : <Icon name="play" />}<span>{t(o.name)}</span><code>{o.command}</code>
+              {starting === o.name ? <span className="spinner" /> : <Icon name="play" />}<span>{t(o.name)}</span>
             </button>
           ))}
-          <small>{t`命令在沙箱外运行，关闭对话时会停掉。可以在 .minicoder/launch.json 里自己写。`}</small>
+          <small>{t`预览服务在沙箱外运行，关闭对话时停止。`}</small>
         </div>
       )}
       {starting && <p className="working">{t`正在启动，第一次可能要久一点…`}<button type="button" className="quiet" onClick={onLog}>{t`看日志`}</button></p>}
       {problem && <p className="bad" role="alert">{problem}{server && <button type="button" className="quiet" onClick={onLog}>{t`看日志`}</button>}</p>}
-      <p>{t`${options.length ? t`也可以输入网址，` : t`输入网址打开网页，`}或者让模型去打开。`}<br />{t`它用自己的浏览数据，和你平时的浏览器分开。`}</p>
+      <p>{t`${options.length ? t`也可以在上方输入网址，` : t`输入网址打开网页，`}或者让模型去打开。`}<br />{t`浏览数据与日常浏览器隔离。`}</p>
     </div>
   );
 }
@@ -155,11 +179,6 @@ export function LogDialog({ title, load: read, onClose }: { title: string; load:
       <pre ref={box}>{text || t`还没有输出。`}</pre>
     </Dialog>
   );
-}
-
-function openOutside(url: string): void {
-  if (app.shell) app.shell.openLink(url);
-  else window.open(url, "_blank", "noopener");
 }
 
 type Input = { kind: string } & Record<string, unknown>;
@@ -197,23 +216,35 @@ function Screen({ id, tab, desktop, marking, url }: { id: string; tab: number; d
 
   useEffect(() => {
     const element = box.current!;
-    let timer = 0, size = "", clicks = -1;
-    const watch = () => {
+    let timer = 0, idle = 0, size = "", clicks = -1, received = 0, painted = 0;
+    const pause = () => {
+      if (!size) return;
+      size = "";
+      void app.transport.request("browser_watch", { session_id: id, tab, on: false }).catch(console.warn);
+    };
+    const activity = () => {
+      if (!size) return watch();
+      clearTimeout(idle);
+      idle = window.setTimeout(pause, 60000);
+    };
+    const watch = (): void => {
       const width = element.clientWidth, height = element.clientHeight;
-      if (!width || !height) return;
+      if (!width || !height || document.hidden) return pause();
       scale.current = desktop ? Math.min(1, width / DESKTOP) : 1;
       const wanted = { width: Math.round(width / scale.current), height: Math.round(height / scale.current), scale: Math.min(2, devicePixelRatio * scale.current) };
       if (JSON.stringify(wanted) === size) return;
       size = JSON.stringify(wanted);
+      activity();
       app.transport.request("browser_watch", { session_id: id, tab, on: true, ...wanted }).catch(console.warn);
     };
     const show = ({ data, width, height, pointer: [x, y, n] }: BrowserFrame) => {
-      const image = new Image();
+      const image = new Image(), frame = ++received;
       // Chrome takes the next picture only now, so they cannot pile up
       const seen = () => send({ kind: "seen" });
       image.onload = () => {
         const c = canvas.current;
-        if (c) {
+        if (c && frame > painted) {
+          painted = frame;
           if (c.width !== image.naturalWidth || c.height !== image.naturalHeight) [c.width, c.height] = [image.naturalWidth, image.naturalHeight];
           c.style.width = `${width * scale.current}px`;
           c.style.height = `${height * scale.current}px`;
@@ -230,9 +261,14 @@ function Screen({ id, tab, desktop, marking, url }: { id: string; tab: number; d
     watch();
     const resized = new ResizeObserver(() => { clearTimeout(timer); timer = window.setTimeout(watch, 120); });
     resized.observe(element);
+    document.addEventListener("visibilitychange", watch);
+    for (const event of ["pointermove", "pointerdown", "keydown", "wheel"]) element.addEventListener(event, activity);
     return () => {
       clearTimeout(timer);
       resized.disconnect();
+      clearTimeout(idle);
+      document.removeEventListener("visibilitychange", watch);
+      for (const event of ["pointermove", "pointerdown", "keydown", "wheel"]) element.removeEventListener(event, activity);
       app.onBrowser = () => {};
       app.transport.request("browser_watch", { session_id: id, tab, on: false }).catch(() => {});
     };
@@ -242,7 +278,7 @@ function Screen({ id, tab, desktop, marking, url }: { id: string; tab: number; d
     const at = canvas.current!.getBoundingClientRect();
     return { x: (e.clientX - at.left) / scale.current, y: (e.clientY - at.top) / scale.current };
   };
-  const modifiers = (e: React.MouseEvent | React.KeyboardEvent) => (e.altKey ? 1 : 0) + (e.ctrlKey ? 2 : 0) + (e.metaKey ? 4 : 0) + (e.shiftKey ? 8 : 0);
+  const modifiers = (e: React.MouseEvent | React.KeyboardEvent) => (e.altKey ? 1 : 0) + (e.ctrlKey ? 2 : 0) + (e.shiftKey ? 8 : 0);
   const BUTTONS = ["left", "middle", "right"];
   const press = (kind: "down" | "up") => (e: React.PointerEvent) => {
     e.preventDefault(); // or the hidden field would lose the focus
@@ -275,19 +311,28 @@ function Screen({ id, tab, desktop, marking, url }: { id: string; tab: number; d
   };
   useEffect(() => { // React listens passively, and then the panel would scroll as well
     const element = box.current!;
+    let frame = 0, dx = 0, dy = 0, x = 0, y = 0;
     const wheel = (e: WheelEvent) => {
       e.preventDefault();
-      const unit = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 400 : 1, at = canvas.current!.getBoundingClientRect();
-      send({ kind: "wheel", x: (e.clientX - at.left) / scale.current, y: (e.clientY - at.top) / scale.current, dx: e.deltaX * unit, dy: e.deltaY * unit });
+      const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? element.clientHeight : 1;
+      const at = canvas.current!.getBoundingClientRect();
+      x = (e.clientX - at.left) / scale.current;
+      y = (e.clientY - at.top) / scale.current;
+      dx += e.deltaX * unit;
+      dy += e.deltaY * unit;
+      if (!frame) frame = requestAnimationFrame(() => {
+        send({ kind: "wheel", x, y, dx, dy });
+        frame = dx = dy = 0;
+      });
     };
     element.addEventListener("wheel", wheel, { passive: false });
-    return () => element.removeEventListener("wheel", wheel);
+    return () => { element.removeEventListener("wheel", wheel); cancelAnimationFrame(frame); };
   }, [id]);
 
   const key = (e: React.KeyboardEvent, up: boolean) => {
     e.stopPropagation(); // not for the shortcuts of this window
     if (e.nativeEvent.isComposing || e.keyCode === 229 || composing.current) return;
-    const command = e.ctrlKey || e.metaKey, letter = e.key.toLowerCase();
+    const command = e.ctrlKey, letter = e.key.toLowerCase();
     if (command && letter === "v") return; // comes as a paste
     if (command && (letter === "c" || letter === "x")) {
       if (up) return;
@@ -295,7 +340,7 @@ function Screen({ id, tab, desktop, marking, url }: { id: string; tab: number; d
       app.transport.request("browser_copy", { session_id: id, tab }).then(async (text) => {
         if (!text) return;
         await navigator.clipboard.writeText(text);
-        if (letter === "x") send({ kind: "text", text: "" }), send({ kind: "key", key: "Delete", code: "Delete", number: 46 });
+        if (letter === "x") send({ kind: "key", key: "x", code: "KeyX", number: 88, modifiers: 2 });
       }).catch(() => app.toast(t`没能复制。`));
       return;
     }

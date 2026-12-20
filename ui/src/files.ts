@@ -10,7 +10,7 @@ export interface Added {
   /** a small picture of it, as a data: URL */
   preview?: string;
   /** its content, or the number under which the desktop shell knows it */
-  from: { blob: Blob } | { dropped: number } | { sent: Attachment };
+  from: { blob: Blob } | { dropped: number } | { sent: Attachment; fromParent?: boolean };
 }
 
 export const isPicture = (name: string, type: string) =>

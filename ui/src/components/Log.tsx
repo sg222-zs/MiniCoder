@@ -1,9 +1,9 @@
 import { t } from "../i18n.ts";
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { apart } from "../diff.ts";
-import type { Arguments, Change, Decision } from "../protocol.ts";
+import type { Arguments, Change, Decision, Memory } from "../protocol.ts";
 import { app, NO_FILES, useApp, type Prefs } from "../store.ts";
-import type { Item, Session, Tool, Turn } from "../state.ts";
+import type { AddedMessage, Item, Session, Tool, Turn } from "../state.ts";
 import { act, ago, alwaysLabel, changed, describe, duration, edited, finder, segments, short, shorten, spent, summary, verb, what, type Counted, type Segment } from "../tools.ts";
 import { Files, Fold, Icon } from "./bits.tsx";
 import { Count, Diff } from "./Diff.tsx";
@@ -26,6 +26,14 @@ export function Log({ session }: { session: Session }) {
   const [below, setBelow] = useState(false); // there is more further down
   const pinned = useRef(true); // follow the reply, unless the reader has scrolled up
   const count = turns.length, undoable = turns.findLastIndex((t) => t.undo);
+  const from = useApp((s) => s.projects?.flatMap((p) => p.sessions).find((x) => x.id === id)?.forked_from);
+  const forkedAfter = useMemo(() => from ? lastCopied(turns, from.messages) : -1, [turns, from?.messages]);
+  const newest = useApp((s) => s.outbox[id]?.at(-1)?.id);
+  useLayoutEffect(() => {
+    if (!newest || !scroll.current) return;
+    pinned.current = true;
+    scroll.current.scrollTop = scroll.current.scrollHeight;
+  }, [newest]);
   useLayoutEffect(() => { pinned.current = true; }, [stream, count]);
   const left = () => { const s = scroll.current!; return s.scrollHeight - s.scrollTop - s.clientHeight; };
   const look = () => setBelow(left() >= 60);
@@ -49,6 +57,7 @@ export function Log({ session }: { session: Session }) {
   }, [session.compacting]);
   return (
     <>
+    {from && <Origin from={from} />}
     <div
       className="scroll" ref={scroll} tabIndex={-1}
       // what somebody opens must stay where it is, and not be pushed up by what it contains
@@ -70,9 +79,13 @@ export function Log({ session }: { session: Session }) {
       <Finder value={find}>
         <div className="log" ref={content} role="log" aria-label={t`对话`}>
           {turns.map((turn, i) => (
-            <TurnView key={turn.key} turn={turn} running={session.running && i === count - 1} compacting={session.compacting && i === count - 1} id={id} cwd={cwd} names={names} steps={steps}
-              last={i === count - 1} undo={!session.running && !session.compacting && session.up && i === undoable} known={i === count - 1 ? files.turn : undefined} />
+            <Fragment key={turn.key}>
+              <TurnView turn={turn} running={session.running && i === count - 1} compacting={session.compacting && i === count - 1} id={id} cwd={cwd} names={names} steps={steps}
+                last={i === count - 1} undo={!session.running && !session.compacting && session.up && i === undoable} known={i === count - 1 ? files.turn : undefined} />
+              {i === forkedAfter && <ForkedHere />}
+            </Fragment>
           ))}
+          <Waiting id={id} running={session.running} />
         </div>
       </Finder>
       <Quote within={content} />
@@ -149,14 +162,16 @@ const TurnView = memo(({ turn, running, compacting, steps, last, known, undo, ..
   const { remarks, text } = useMemo(() => apart(turn.user?.text ?? ""), [turn.user?.text]);
   // when a turn is over, its answer matters. How it got there is behind one line
   const answer = turn.items.findLastIndex((i) => i.kind === "tool" || i.kind === "thinking") + 1; // a note may stand behind it
-  const worked = steps === "grouped" && !running && turn.user && turn.items.slice(0, answer).some((i) => i.kind === "tool") ? worksteps(turn.items, answer) : null;
+  // what the user said in between stays where it was said, so the work is not folded up then
+  const worked = steps === "grouped" && !running && turn.user && turn.items.slice(0, answer).some((i) => i.kind === "tool") && !turn.items.some((i) => i.kind === "added")
+    ? worksteps(turn.items, answer) : null;
   const shown = worked ? worked.rest : turn.items;
   const list = steps === "all" ? shown.map((item) => ({ type: "item", item }) as const) : segments(shown);
   const row = (s: Segment | { type: "item"; item: Item }, busy: boolean) => (s.type === "item"
-    ? <ItemView key={s.item.key} item={s.item} {...about} />
+    ? s.item.kind === "added" ? <AddedView key={s.item.key} turn={turn} added={s.item} running={running} {...about} /> : <ItemView key={s.item.key} item={s.item} {...about} />
     : (
       <Fold key={s.key} className="steps" summary={<StepsLine tools={s.tools} busy={busy} {...about} />}>
-        {() => <div className="body">{s.items.map((item) => <ItemView key={item.key} item={item} {...about} />)}</div>}
+        {() => <div className="body">{s.items.map((item) => item.kind !== "added" && <ItemView key={item.key} item={item} {...about} />)}</div>}
       </Fold>
     ));
   return (
@@ -181,14 +196,80 @@ const TurnView = memo(({ turn, running, compacting, steps, last, known, undo, ..
   );
 });
 
-/** Below a message of the user */
-function Below({ turn, id }: { turn: Turn; id: string }) {
+/** The turn with the last of the `messages` of the user that a branch took along */
+function lastCopied(turns: Turn[], messages: number): number {
+  if (messages <= 0) return -1;
+  let seen = 0;
+  return turns.findIndex((t) => (seen += (t.user ? 1 : 0) + t.items.filter((i) => i.kind === "added").length) >= messages);
+}
+
+/** Above a branch, as a bar that stays: where it comes from (U7b) */
+function Origin({ from }: { from: { session_id: string; title: string; gone?: boolean } }) {
+  if (from.gone) return <div className="origin"><Icon name="fork" /><span>{t`分支自《${from.title}》，原对话已删除`}</span></div>;
+  return (
+    <div className="origin">
+      <Icon name="fork" /><span>{t`分支自`}</span>
+      <button type="button" className="link" title={t`回到原来的对话`} onClick={() => app.show(from.session_id)}>{from.title}<Icon name="outside" /></button>
+    </div>
+  );
+}
+
+/** Where the branch went its own way: what is above came from the other conversation */
+function ForkedHere() {
+  return <p className="forked-here" role="separator"><Icon name="fork" />{t`从这里分出，上面的内容来自原对话`}</p>;
+}
+
+/** Below a message of the user. added: one that joined the turn while it ran */
+function Below({ turn, id, added }: { turn: Turn; id: string; added?: AddedMessage }) {
   const ready = useApp((s) => Boolean(s.sessions[id]?.up && !s.sessions[id]!.running && !s.sessions[id]!.compacting && !s.outbox[id]));
+  // it has no snapshot of its own: the files stay as they are
+  const label = added ? t`撤销到这里（不恢复文件）` : t`撤销到这里`;
   return (
     <div className="below">
-      <Copy text={turn.user!.text} label={t`复制消息`} />
-      <button type="button" className="quiet" aria-label={t`撤销到这里`} title={t`撤销到这里：这条消息和后面的内容都会消失`} disabled={!ready} onClick={() => app.askRewind(id, turn)}><Icon name="undo" /></button>
+      <Copy text={(added ?? turn.user!).text} label={t`复制消息`} />
+      <button type="button" className="quiet" aria-label={label} title={added ? t`撤销到这里：这条消息和后面的内容都会消失，文件保持现在的样子` : t`撤销到这里：这条消息和后面的内容都会消失`}
+        disabled={!ready} onClick={() => app.askRewind(id, turn, added)}><Icon name="undo" /></button>
     </div>
+  );
+}
+
+/** What the user said while the turn ran, where the model has seen it */
+function AddedView({ turn, added, running, ...about }: { turn: Turn; added: AddedMessage; running: boolean } & About) {
+  const { remarks, text } = useMemo(() => apart(added.text), [added.text]);
+  return (
+    <>
+      <div className="user added">
+        <Files session={about.id} files={added.attachments} />
+        {remarks.length > 0 && <Fold className="remarks" summary={<><Icon name="comment" />{t`${remarks.length} 条批注`}</>}>{() => <ul>{remarks.map((r, i) => <li key={i}>{r}</li>)}</ul>}</Fold>}
+        {text && <span>{text}</span>}
+      </div>
+      {!running && <Below turn={turn} id={about.id} added={added} />}
+    </>
+  );
+}
+
+/** Messages that were sent and wait: for the turn to reach its next step, or to begin.
+ * Grey until the model takes them up; until then they can be written again or taken back. */
+export function Waiting({ id, running }: { id: string; running: boolean }) {
+  const queued = useApp((s) => s.outbox[id]) ?? [];
+  if (!queued.length) return null;
+  return (
+    <section className="waiting" aria-label={t`等待发送的消息`}>
+      {queued.map((q) => (
+        <div key={q.id} className="queued" aria-busy={!q.sent || Boolean(q.taking)}>
+          <div className="user">
+            {q.draft.files.length > 0 && <small>{t`${q.draft.files.length} 个附件`}</small>}
+            {q.draft.text && <span>{q.draft.text}</span>}
+          </div>
+          <div className="below">
+            <small>{running && (q.followUp || q.draft.task) ? t`下一轮执行` : running ? t`做完当前这一步就会看到` : t`等待发送`}</small>
+            {running && <button type="button" className="quiet" title={t`停掉这一轮，马上处理排队的消息。正在运行的命令会被停止`} disabled={!q.sent} onClick={() => app.sendNow(id)}><Icon name="send" />{t`立即发送`}</button>}
+            <button type="button" className="quiet" aria-label={t`编辑`} title={t`收回到输入框，改了再发`} disabled={!q.sent || Boolean(q.taking)} onClick={() => app.withdraw(id, q.id, "edit")}><Icon name="pencil" /></button>
+            <button type="button" className="quiet" aria-label={t`删除`} title={t`收回，不发送`} disabled={!q.sent || Boolean(q.taking)} onClick={() => app.withdraw(id, q.id, "delete")}><Icon name="close" /></button>
+          </div>
+        </div>
+      ))}
+    </section>
   );
 }
 
@@ -208,10 +289,15 @@ function After({ turn, id, cwd, last, known, undo }: { turn: Turn; id: string; c
   const answer = turn.items.slice(turn.items.findLastIndex((i) => i.kind === "tool") + 1).flatMap((i) => (i.kind === "text" ? [i.text] : [])).join("\n\n");
   return (
     <>
+      {turn.checked && <details className="check-record">
+        <summary>{turn.checked.status === "met" ? t`本轮验收通过` : t`本轮未通过验收`} · {turn.checked.version?.slice(0, 10)}</summary>
+        <p>{turn.checked.reason}</p>
+      </details>}
       {files.length > 0 && <Changed files={files} cwd={cwd} scope={last && known?.length ? "turn" : "all"} />}
       {(answer || undo || turn.at !== null) && (
         <div className="after">
           {answer && <Copy text={answer} label={t`复制回复`} />}
+          <button type="button" className="quiet" aria-label={t`从这里分支`} title={t`从这里分支：新对话带着到这条回复为止的内容`} onClick={() => void app.askBranch(id, turn, "after")}><Icon name="fork" /></button>
           {undo && <button type="button" className="quiet" title={t`把这一轮改过的文件恢复原样，命令改的也算。对话保留`} onClick={() => app.send({ type: "undo_turn", session_id: id, preview: true })}><Icon name="undo" />{t`撤销文件改动`}</button>}
           {turn.at !== null && <small title={new Date(turn.at).toLocaleString()}>{ago(turn.at)}</small>}
         </div>
@@ -258,7 +344,7 @@ function StepsLine({ tools, busy, cwd, names }: { tools: Tool[]; busy: boolean }
 
 const OUTCOME: Record<Decision | "interrupted", string> = { once: "已允许", always: "已允许", deny: "已拒绝", interrupted: "已中断" };
 
-const ItemView = memo(({ item, ...about }: { item: Item } & About) => {
+const ItemView = memo(({ item, ...about }: { item: Exclude<Item, AddedMessage> } & About) => {
   switch (item.kind) {
     case "text": return <Markdown text={item.text} />;
     case "tool": return <ToolView tool={item} {...about} />;
@@ -271,6 +357,7 @@ const ItemView = memo(({ item, ...about }: { item: Item } & About) => {
         case "cut_off": return <p className="status">{t`回复连续几次超过了单次输出上限，先停在这里。可以让它分几步写，或者换一个输出上限更大的模型。`}</p>;
         case "circling": return <p className="status">{t`它一直在重复同样的几步，提醒过一次还是这样，所以先停在这里。可以换个说法，或者告诉它下一步做什么。`}</p>;
         case "history_cut": return <p className="status">{t`更早的对话已经压缩成摘要，这里不再显示。`}</p>;
+        case "retry": return <p className="status">{t`验收未通过，继续处理`} · {item.text}</p>;
         case "compacted":
           return <p className="status"><Icon name="compact" />{item.summary ? t` 更早的对话已写成摘要，上下文从 ${short(item.before)} 降到 ${short(item.after)} token。` : t` 已清掉旧的工具结果，上下文从 ${short(item.before)} 降到 ${short(item.after)} token。`}</p>;
         case "error": return <p className="status bad">{t`出错了：${item.text}`}</p>;
@@ -288,17 +375,40 @@ const ItemView = memo(({ item, ...about }: { item: Item } & About) => {
           return <p className="status">{t`自动审查拦下了子任务的操作：${item.name} ${what(item.arguments, about.cwd, about.names)}。${item.reason}`}</p>;
         case "subtask":
           return <p className="status">{t`子任务的操作${t(OUTCOME[item.decision])}：${item.name} ${what(item.arguments, about.cwd, about.names)}`}</p>;
+        case "remembered":
+          return <Remembered memory={item.memory} id={about.id} />;
       }
   }
 }, (a, b) => a.item === b.item && a.id === b.id && a.names === b.names);
 
+/** "Remembered: ...", which can be deleted right there (U7) */
+function Remembered({ memory, id }: { memory: Memory; id: string }) {
+  const project = useApp((s) => s.sessions[id]?.project);
+  const [gone, setGone] = useState(false);
+  return (
+    <Fold className="tool remembered" summary={<span className="words"><Icon name="book" />{gone ? t` 已忘掉：${memory.description}` : t` 已记住：${memory.description}`}</span>}>
+      {() => (
+        <div className="body">
+          <p>{memory.body}</p>
+          <p><small>{memory.store === "user" ? t`你的个人偏好，所有项目都会用上` : t`只用于这个项目`}</small></p>
+          {project && !gone && <button type="button" onClick={() => void app.forgetMemory(project, memory.store, memory.file).then((done) => setGone(done))}><Icon name="close" />{t`忘掉这一条`}</button>}
+        </div>
+      )}
+    </Fold>
+  );
+}
+
 const MARKS = { running: ["•", "运行中"], ok: ["✓", "完成"], error: ["✕", "失败"], denied: ["⊘", "被拒绝"], interrupted: ["–", "已中断"] } as const;
 
-function ToolView({ tool, id, cwd, names }: { tool: Tool } & About) {
+export function ToolView({ tool, id, cwd, names }: { tool: Tool } & About) {
   const { status, name, result } = tool, mark = MARKS[status][0], label = t(MARKS[status][1]);
   const isEdit = name === "edit_file" && status === "ok", counts = edited(tool);
   const path = typeof tool.arguments.file_path === "string" && !names[tool.arguments.file_path.split(/[\\/]/).pop()!] ? tool.arguments.file_path : null;
   const from = Number(tool.arguments.offset) || 1, to = tool.arguments.limit ? from + Number(tool.arguments.limit) - 1 : null;
+  // a command: while it runs, and once it went to the background, its output is in a tab of the panel
+  const command = name === "bash" ? String(tool.arguments.command ?? "") : "";
+  const running = useApp((s) => (command && status === "running" ? s.sessions[id]?.tasks.find((x) => x.foreground && x.command === command)?.id : undefined));
+  const job = running ?? (command ? /(?:Started background task|to the background as task) (bg_\d+)/.exec(result)?.[1] : undefined);
   return (
     <Fold
       className="tool"
@@ -309,6 +419,8 @@ function ToolView({ tool, id, cwd, names }: { tool: Tool } & About) {
           {path ? <span className="what named"><FileLink path={path}>{shorten(path, cwd)}</FileLink>{name === "read_file" && (from > 1 || to) && <small>#L{from}{to && `-${to}`}</small>}{counts && <Count add={counts.add} del={counts.del} />}</span>
             : <span className="what">{name === "todo_write" ? "" : what(tool.arguments, cwd, names).replace(/\s+/g, " ")}</span>}
           {tool.review && <ReviewMark review={tool.review} />}
+          {job && <button type="button" className="quiet job-link" title={t`在右侧打开这条命令的输出`}
+            onClick={(e) => { e.preventDefault(); app.openTab({ job, command }); }}><Icon name="terminal" />{t`输出`}</button>}
           <span className="time">{status === "denied" || status === "interrupted" ? label : duration(tool.duration_ms)}</span>
         </>
       }

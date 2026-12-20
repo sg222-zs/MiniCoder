@@ -17,15 +17,22 @@ is never committed by accident:
         ├── MEMORY.md
         └── uses-pytest.md
 
+Two switches (U7): `user`, "remember my preferences", for all projects, and
+`project`, "this project's conversations share a memory". With only the project
+one, what is learned about the user stays in the project's store too; with only
+the user one, nothing about the project is kept.
+
 Each turn:
-- recall   -- once per user message (not per model call): a small model call
-              picks at most 5 relevant entries from the index, keyword
-              matching if that fails; their bodies, capped in size, are added
-              after the message as background, not as instructions
+- recall   -- once per user message (not per model call). While all memories
+              together are short (ALL_AT), all of them go along and no model
+              is asked. Otherwise a small model call picks at most 5 relevant
+              entries from the index, keyword matching if that fails; their
+              bodies, capped in size, are added after the message as
+              background, not as instructions
 - extract  -- when the turn ends normally (after the goal check, if any): a
               model call proposes candidates with a scope; only "persistent"
               ones that pass the filters (complete, not temporary, not a
-              duplicate, no secrets) are written. Off in one-shot mode.
+              duplicate, no secrets) are written. Memory(extract=False) turns it off.
 - consolidate -- when a store reaches 20 entries the model merges
               duplicates and stale ones; a snapshot restores the old files if
               anything fails
@@ -55,6 +62,7 @@ USER_TYPES = ("user", "feedback")  # cross-project; the rest is per project
 
 MAX_RECALL = 5
 RECALL_CHAR_LIMIT = 4000
+ALL_AT = 4000  # characters of all memories together, up to which they all go along unpicked
 CONSOLIDATE_AT = 20
 MAX_NAME = 60
 MAX_DESCRIPTION = 200
@@ -226,7 +234,7 @@ def _keywords(text: str) -> set[str]:
 
 @contextlib.contextmanager
 def _file_lock(directory: Path):
-    """Exclusive lock across processes (two REPLs on one project)."""
+    """Exclusive lock across processes (two conversations on one project)."""
     directory.mkdir(parents=True, exist_ok=True)
     with open(directory / LOCK, "a+b") as fh:
         try:
@@ -358,12 +366,15 @@ def render(rec: Record) -> str:
 class Memory:
     """User store + project store, and the recall / extract / consolidate steps."""
 
-    def __init__(self, cwd: str, root: Path | None = None, extract: bool = True, on_event=None):
+    def __init__(self, cwd: str, root: Path | None = None, extract: bool = True, on_event=None,
+                 user: bool = True, project: bool = True, on_saved=None):
         root = Path(root) if root is not None else MEMORY_ROOT
         self.user = Store(root / "user", "user")
         self.project = Store(root / "projects" / project_id(cwd), "project")
+        self.use_user, self.use_project = user, project
         self.extract_enabled = extract
         self.on_event = on_event  # callback(str) for one-line status messages
+        self.on_saved = on_saved  # callback(Record) when something new is kept, for the user to see
         self.last_recalled: list[Record] = []
         self._lock = threading.Lock()
 
@@ -371,11 +382,21 @@ class Memory:
         if self.on_event is not None:
             self.on_event(text)
 
-    def store_for(self, mem_type: str) -> Store:
-        return self.user if mem_type in USER_TYPES else self.project
+    def store_for(self, mem_type: str) -> Store | None:
+        """Where a memory of this type goes, None: nowhere, that is switched off."""
+        if mem_type in USER_TYPES and self.use_user:
+            return self.user
+        return self.project if self.use_project else None
 
     def records(self) -> list[Record]:
-        return self.user.records() + self.project.records()
+        return (self.user.records() if self.use_user else []) + (self.project.records() if self.use_project else [])
+
+    def status(self) -> str:
+        """For the model, once per conversation: that it has a memory, and what is in it."""
+        kept = [name for name, on, store in (("your preferences", self.use_user, self.user), ("this project", self.use_project, self.project)) if on]
+        return (f"Memory across conversations is on ({' and '.join(kept)}): {len(self.records())} records are kept. "
+                "Those that matter for a request are added to the conversation as notes of kind memory. Lasting facts and "
+                "wishes of the user are kept after a turn. The user sees and deletes them in the project settings.")
 
     # recall ---------------------------------------------------------------------
 
@@ -386,6 +407,9 @@ class Memory:
         if not records or not query.strip():
             self.last_recalled = []
             return []
+        if sum(len(r.name) + len(r.description) + len(r.body) for r in records) <= ALL_AT:
+            self.last_recalled = records  # cheaper than a call to choose. What went along once is not sent again, see prompt()
+            return records
         try:
             picked = self._select_with_llm(records, query, context, llm)
         except Exception:  # noqa: BLE001 -- any failure falls back to keywords
@@ -474,10 +498,13 @@ class Memory:
         saved = []
         for cand in candidates if isinstance(candidates, list) else []:
             rec = self.accept(cand, existing + saved)
-            if rec is None:
+            store = self.store_for(rec.type) if rec is not None else None
+            if store is None:
                 continue
-            saved.append(self.store_for(rec.type).write(rec))
+            saved.append(store.write(rec))
             self.notify(f"memory saved: {rec.name} ({rec.type})")
+            if self.on_saved is not None:
+                self.on_saved(rec)
         for store in {self.store_for(r.type) for r in saved}:
             self.consolidate(store, llm)
         return saved
@@ -499,7 +526,13 @@ class Memory:
             cand = fallback
         # keep the user's own words rather than the model's paraphrase
         rec = self._accept_explicit(dict(cand, body=note))
-        return self.store_for(rec.type).write(rec) if rec is not None else None
+        store = self.store_for(rec.type) if rec is not None else None
+        if store is None:
+            return None
+        store.write(rec)
+        if self.on_saved is not None:
+            self.on_saved(rec)
+        return rec
 
     def _accept_explicit(self, cand: dict) -> Record | None:
         name, desc, body = (str(cand.get(k, "")).strip() for k in ("name", "description", "body"))
@@ -510,7 +543,7 @@ class Memory:
 
     def forget(self, name: str) -> bool:
         target = slug(name)
-        for store in (self.project, self.user):
+        for store in [s for s, on in ((self.project, self.use_project), (self.user, self.use_user)) if on]:
             for r in store.records():
                 if target in (slug(r.name), slug(r.filename.removesuffix(".md"))):
                     return store.delete(r.filename)
@@ -522,7 +555,8 @@ class Memory:
         records = store.records()
         if len(records) < CONSOLIDATE_AT:
             return False
-        allowed = USER_TYPES if store is self.user else tuple(t for t in TYPES if t not in USER_TYPES)
+        # without the user's store, what is learned about the user is kept with the project
+        allowed = USER_TYPES if store is self.user else tuple(t for t in TYPES if t not in USER_TYPES or not self.use_user)
         listing = "\n\n".join(
             f"## {r.name}\ntype: {r.type}\ndescription: {r.description}\n\n{r.body}" for r in records
         )
@@ -557,7 +591,7 @@ def dialogue_text(messages: list[dict], max_chars: int = 8000) -> str:
     for m in messages:
         role = m.get("role")
         content = m.get("content")
-        if is_notice(m):
+        if is_notice(m) or "pin_change" in m:
             continue  # output of a background command, not the user's words
         if role == "user" and content:
             parts.append(f"USER: {content}")

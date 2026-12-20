@@ -23,6 +23,7 @@ import os
 import uuid
 from pathlib import Path
 
+from .. import session
 from ..snapshots import git as _git
 from ..snapshots import take
 
@@ -61,6 +62,14 @@ def create(project: str, session_id: str) -> dict:
             remove(record)
         raise
     return record
+
+
+def fill(record: dict, tree: str, objects: str) -> None:
+    """The files of the copy as in this tree, a snapshot whose objects are kept apart (snapshots.py).
+    They stay uncommitted, as they were where the tree was taken (U7b). Raises ValueError."""
+    os.makedirs(objects, exist_ok=True)
+    _git(record["path"], "read-tree", "-u", "--reset", tree, objects=objects)
+    _git(record["path"], "reset", "-q")  # changes in the files, not in the index
 
 
 def folder(record: dict) -> str:
@@ -195,6 +204,15 @@ def _has_branch(record: dict) -> bool:
 
 def _record_file(session_id: str) -> Path:
     return RECORDS / f"{session_id}.json"
+
+
+def session_paths(session_id: str) -> list[Path]:
+    """The record, when the conversation is deleted, see session.delete_session(). Its copy is removed before
+    that, or kept on purpose: it may hold work (Host.delete_session)."""
+    return [_record_file(session_id)]
+
+
+session.STORES.append(session_paths)
 
 
 def _read(file: Path) -> dict | None:

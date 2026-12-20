@@ -26,6 +26,9 @@ from pathlib import Path
 
 REPO = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / "evals"))
+
+from info import average, engine, number, run_info
 
 from minicoder import attachments
 
@@ -81,10 +84,9 @@ PROJECT = {
 
 
 def converse(files, messages, work: Path, code: Path, home: Path) -> dict:
-    """Like the web page does it: --serve with uploads, light sandbox, edits approved."""
-    launch = f"import sys; sys.path[:] = [{str(code)!r}, *(p for p in sys.path if p)]; from minicoder.cli import main; main()"
+    """Like the desktop does it: the engine with uploads, light sandbox, edits approved."""
     env = {**os.environ, "HOME": str(home), "MINICODER_UPLOADS": "1", "MINICODER_AUTOSAVE": "1", "MINICODER_MODE": "auto"}
-    proc = subprocess.Popen([sys.executable, "-c", launch, "--serve"], cwd=work, env=env, text=True, encoding="utf-8",
+    proc = subprocess.Popen(engine(code), cwd=work, env=env, text=True, encoding="utf-8",
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     began, events = time.monotonic(), []
 
@@ -115,7 +117,7 @@ def converse(files, messages, work: Path, code: Path, home: Path) -> dict:
         "context": "\n".join(text for m in saved["messages"] if m["role"] in ("user", "tool")
                              for text in (m.get("content") or "", *(a.get("text", "") for a in m.get("attachments") or ()))),
         "calls": [(e["name"], e["arguments"]) for e in events if e["type"] == "tool_started"],
-        "tokens": usage["prompt_tokens"], "cost": usage["estimated_cost_usd"] or 0, "seconds": round(time.monotonic() - began, 1),
+        "tokens": usage["prompt_tokens"], "output tokens": usage["completion_tokens"], "seconds": round(time.monotonic() - began, 1),
     }
 
 
@@ -188,7 +190,6 @@ def main() -> None:
     parser.add_argument("--only", default="")
     args = parser.parse_args()
     names = [n for n in TASKS if not args.only or n in args.only.split(",")]
-    prices = Path.home() / ".minicoder" / "pricing.json"
 
     def run(job) -> dict:
         name, round_ = job
@@ -197,17 +198,16 @@ def main() -> None:
             work, home = Path(base) / "work", Path(base) / "home"
             work.mkdir()
             (home / ".minicoder").mkdir(parents=True)
-            if prices.exists():
-                (home / ".minicoder" / "pricing.json").write_bytes(prices.read_bytes())
             try:
                 return {"task": name, "round": round_, **TASKS[name](name, args.corpus.resolve(), work, args.minicoder.resolve(), home)}
             except Exception as e:  # noqa: BLE001 -- one broken run must not lose the others
                 return {"task": name, "round": round_, "error": f"{type(e).__name__}: {e}", "reached": False, "checks": {"ran": False},
-                        "calls": [], "tokens": 0, "cost": 0, "seconds": 0, "reply": ""}
+                        "calls": [], "tokens": None, "output tokens": None, "seconds": None, "reply": ""}
 
     with ThreadPoolExecutor(args.jobs) as pool:
         results = list(pool.map(run, [(n, i) for i in range(args.repeat) for n in names]))
-    args.results.write_text(json.dumps(results, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    about = run_info(args.minicoder.resolve(), [Path(__file__), *args.corpus.resolve().rglob("*")], REPO) | {"repeat": args.repeat}
+    args.results.write_text(json.dumps({"info": about, "results": results}, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     by_task = defaultdict(list)
     for r in results:
         by_task[r["task"]].append(r)
@@ -218,11 +218,12 @@ def main() -> None:
                 failed[check] += not ok
         print(f"{name}: content reached the model {sum(r['reached'] for r in rs)}/{len(rs)}, all conditions met "
               f"{sum(all(r['checks'].values()) for r in rs)}/{len(rs)}, calls {sum(len(r['calls']) for r in rs) / len(rs):.1f}, "
-              f"tokens {sum(r['tokens'] for r in rs) / len(rs):,.0f}  { {k: v for k, v in failed.items() if v} or ''}")
+              f"tokens {number(average([r['tokens'] for r in rs]))}  { {k: v for k, v in failed.items() if v} or ''}")
     done = sum(all(r["checks"].values()) for r in results)
+    broke = sum(r["tokens"] is None for r in results)
     print(f"all: reached {sum(r['reached'] for r in results)}/{len(results)}, met {done}/{len(results)}, "
-          f"tokens {sum(r['tokens'] for r in results) / len(results):,.0f}, {sum(r['seconds'] for r in results) / len(results):.0f}s, "
-          f"cost ${sum(r['cost'] for r in results):.2f}")
+          f"tokens {number(average([r['tokens'] for r in results]))} in, {number(average([r['output tokens'] for r in results]))} out, "
+          f"{number(average([r['seconds'] for r in results]))}s" + (f", {broke} runs broke and have no numbers" if broke else ""))
 
 
 if __name__ == "__main__":

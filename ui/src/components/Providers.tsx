@@ -1,16 +1,30 @@
 // The services that models come from: cards to choose one, and a form to change it.
 import { t } from "../i18n.ts";
-import { useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ENVIRONMENT, type Probe, type Provider, type ProviderForm } from "../protocol.ts";
 import { app, explain, nameOf, NEW, useApp } from "../store.ts";
 import { Icon } from "./bits.tsx";
 
 const PROTOCOLS = { openai: "OpenAI Chat", anthropic: "Anthropic" } as const;
+/** what a card says of its web search, see minicoder/searchsource.py */
+const SEARCH: Record<string, [string, string]> = {
+  api: ["联网搜索：用它的搜索 API", "模型用 web_search 搜索，结果留在对话里"],
+  server: ["联网搜索：用它自带的搜索", "服务在回答时自己搜索，搜到的内容只在那一次回答里"],
+  none: ["联网搜索：它没有提供", "模型直接打开已知的网页。可以在“行为”里配置 Tavily 或 SearXNG"],
+  checking: ["联网搜索：正在检测…", "第一次使用时检测一次，结果会记住"],
+};
 const EMPTY: ProviderForm = { name: "", supplier: "", protocol: "openai", auth: "bearer", base_url: "", endpoint: "", remark: "", model: "", models: [], context: null };
 
 export function Providers() {
   const settings = useApp((s) => s.settings)!;
   const editing = useApp((s) => s.editing), chosen = settings.providers.find((p) => p.id === editing);
+  // the host finds out in the background; look again until it knows
+  const checking = settings.providers.some((p) => p.search === "checking");
+  useEffect(() => {
+    if (!checking) return;
+    const timer = setTimeout(() => void app.refreshSettings(), 3000);
+    return () => clearTimeout(timer);
+  }, [checking, settings]);
   const edit = (id: string | null) => app.set({ editing: id });
   if (editing === NEW) return <Editor key={NEW} start={EMPTY} hasKey={false} onDone={() => edit(null)} />;
   if (chosen) {
@@ -36,6 +50,8 @@ export function Providers() {
 
 function Card({ provider: p, active, onEdit }: { provider: Provider; active: boolean; onEdit: () => void }) {
   const [busy, setBusy] = useState(false), [result, setResult] = useState<{ good: boolean; text: string } | null>(null);
+  const [detecting, setDetecting] = useState(false);
+  const search = detecting ? "checking" : p.search;
   const run = async (action: () => Promise<void>, good?: () => string) => {
     setBusy(true);
     setResult(null);
@@ -56,6 +72,9 @@ function Card({ provider: p, active, onEdit }: { provider: Provider; active: boo
       <code>{p.base_url}</code>
       <p>{t`协议：${PROTOCOLS[p.protocol]} · `}{!p.key ? <b>{t`缺少 API Key`}</b> : p.models.length ? t`${p.models.length} 个模型` : t`还没有获取模型`}{p.model && <>{t` · 默认 ${p.model}`}</>}</p>
       {p.remark && <p>{p.id === ENVIRONMENT ? t(p.remark) : p.remark}</p>}
+      {p.key && search && <p className="search" title={t(SEARCH[search]![1])}>{t(SEARCH[search]![0])}
+        {search !== "checking" && <button type="button" className="quiet" disabled={busy}
+          onClick={() => { setDetecting(true); void run(() => app.detectSearch(p.id)).finally(() => setDetecting(false)); }}>{t`重新检测`}</button>}</p>}
       {result && <p className={result.good ? "good" : "bad"} role="status">{result.text}</p>}
       <div className="row">
         <button type="button" onClick={onEdit}>{t`编辑`}</button>
@@ -141,7 +160,7 @@ function Editor({ start, hasKey, onDone }: { start: ProviderForm; hasKey: boolea
         <Field label={t`上游请求地址 (Base URL)`} required wide hint={form.endpoint && found ? t`实际请求：${form.endpoint}` : t`可以省略 /v1 和后面的路径，会自动补全；末尾的斜杠不影响`}>
           <input className="mono" value={form.base_url} placeholder={form.protocol === "anthropic" ? "https://api.anthropic.com" : "https://api.deepseek.com"} spellCheck={false} autoComplete="off" onChange={(e) => edit({ base_url: e.target.value })} />
         </Field>
-        <Field label="API Key" required hint={app.shell ? t`保存在系统的钥匙串里，不写进配置文件，这个页面也读不到` : t`保存在本机 ~/.minicoder/credentials.json，只有你的账户能读，这个页面读不到`}>
+        <Field label="API Key" required hint={t`保存在系统的钥匙串里，不写进配置文件，这个页面也读不到`}>
           <span className="secret">
             <input type={shown ? "text" : "password"} value={key} placeholder={hasKey ? (start.id === ENVIRONMENT ? t`沿用环境变量里的 key，留空即可` : t`已保存，留空表示不修改`) : "sk-…"} spellCheck={false} autoComplete="off" onChange={(e) => { setKey(e.target.value); edit({}); }} />
             <button type="button" className="quiet" aria-label={shown ? t`隐藏` : t`显示`} aria-pressed={shown} disabled={!key} onClick={() => setShown(!shown)}><Icon name="eye" /></button>

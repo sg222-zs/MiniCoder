@@ -8,23 +8,21 @@ plan mode ON -> read allowed, edit refused -> plan presented -> approve ->
 edit/write/pytest flowing through with Pre/PostToolUse hooks firing.
 """
 
+import json
 import sys
 import tempfile
 from pathlib import Path
 
-from rich.console import Console
-from rich.markdown import Markdown
-from rich.panel import Panel
-
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from minicoder.agent import Agent
-from minicoder.cli import _brief
 from minicoder.demo import ScriptedLLM
 from minicoder.hooks import Hooks
 from minicoder.llm import LLMResponse, ToolCall
 
-console = Console()
+
+def _brief(arguments: dict) -> str:
+    return json.dumps(arguments, ensure_ascii=False)[:80]
 
 TASK = "Review fib.py, add validation for negative n, and re-run the tests."
 
@@ -62,11 +60,11 @@ class DemoHooks:
         self._inner = Hooks(pre=[], post=[])
 
     def run_pre(self, tool_name: str, tool_input: dict) -> str | None:
-        console.print(f"[magenta]hook PreToolUse[/]  {tool_name} -> allow")
+        print(f"hook PreToolUse  {tool_name} -> allow")
         return self._inner.run_pre(tool_name, tool_input)
 
     def run_post(self, tool_name: str, tool_input: dict, result: str):
-        console.print(f"[magenta]hook PostToolUse[/] {tool_name} done")
+        print(f"hook PostToolUse {tool_name} done")
         return self._inner.run_post(tool_name, tool_input, result)
 
 
@@ -112,27 +110,27 @@ def run() -> int:
     agent = Agent(llm=ScriptedLLM(_script(workdir)), hooks=DemoHooks())
     agent.plan_mode = True
 
-    console.print(Panel.fit(f"[bold]{TASK}[/]", title="minicoder demo · plan mode + hooks (offline)"))
-    console.print("[dim]plan mode ON — mutating tools are refused until the plan is approved[/]")
+    print(f"minicoder demo · plan mode + hooks (offline)\n\n{TASK}\n")
+    print("plan mode ON — mutating tools are refused until the plan is approved")
 
     plan = agent.chat(
         TASK,
-        on_tool=lambda name, args: console.print(f"[cyan]tool:[/] {name} {_brief(args)}"),
+        on_tool=lambda name, args: print(f"tool: {name} {_brief(args)}"),
     )
     for msg in reversed(agent.messages):
         if msg.get("role") == "tool":
-            console.print(f"[red]refused:[/] {str(msg.get('content', '')).splitlines()[0]}")
+            print(f"refused: {str(msg.get('content', '')).splitlines()[0]}")
             break
-    console.print(Panel.fit(Markdown(plan), title="plan presented"))
-    console.print("[green]You > approve[/]")
+    print(f"\n--- plan presented ---\n{plan}\n")
+    print("You > approve")
     agent.plan_mode = False
 
     result = agent.chat(
         "approved, proceed",
-        on_tool=lambda name, args: console.print(f"[cyan]tool:[/] {name} {_brief(args)}"),
+        on_tool=lambda name, args: print(f"tool: {name} {_brief(args)}"),
     )
-    console.print(Panel.fit(Markdown(result), title="final"))
-    console.print(f"[dim]workspace kept at {workdir}[/]")
+    print(f"\n--- final ---\n{result}\n")
+    print(f"workspace kept at {workdir}")
     return 0
 
 

@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 from .. import checkpoints
+from ..snapshots import git
 from ..tools.edit import unified_diff
 from . import worktrees
 
@@ -35,6 +36,33 @@ def session_changes(session_id: str, since: tuple[int, str | None] | None = None
         if change:
             changes.append(change)
     return changes
+
+
+def revert(session_id: str, path: str) -> bool:
+    """Put one file of the panel back as its diff began (U6f). Only one that the panel
+    lists, so the page cannot name any other file. True: it did not exist then, so it is gone.
+    Raises ValueError."""
+    record = worktrees.find(session_id)
+    if record is not None:
+        found = dict(worktrees.changes(record))
+    else:
+        found = {p: before for p, (before, _) in checkpoints.changed_files(session_id).items()}
+    if path not in found:
+        raise ValueError(f"{path} is not among the changes of this conversation")
+    before, file = found[path], Path(path)
+    if before is None:
+        if file.is_symlink() or file.is_file():
+            file.unlink()
+        return True
+    if record is not None:  # git knows its mode as well, and whether it is a link
+        name = os.path.relpath(path, record["path"])
+        git(record["path"], "restore", f"--source={record['base']}", "--worktree", "--", f":(literal){name}")
+    else:
+        if file.is_symlink():
+            file.unlink()
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(before)
+    return False
 
 
 def _compare(path: str, before: bytes | None, ours: bytes | None = None) -> dict | None:

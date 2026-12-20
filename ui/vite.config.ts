@@ -3,9 +3,9 @@ import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   plugins: [react()],
-  base: "./", // the same files are served by minicoder-web and packed into the desktop window
+  base: "./", // packed into the desktop window, see desktop/tauri.conf.json
   build: {
-    outDir: "../minicoder/web/static",
+    outDir: "dist",
     emptyOutDir: true,
     target: ["chrome123", "firefox125", "safari17.5"], // light-dark()
     modulePreload: { polyfill: false }, // an inline script, which the content policy forbids

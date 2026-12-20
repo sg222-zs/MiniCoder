@@ -26,14 +26,36 @@ use crate::keychain;
 /// What the page may ask for. Not attach_file, add_project and set_keys: with them it
 /// could read any file, and choose the folder in which commands run unasked. And
 /// save_provider and remove_provider are commands of main.rs, which keep the keys.
-const METHODS: [&str; 42] = [
+const METHODS: &[&str] = &[
     "open_session",
+    "mcp_config",
+    "save_mcp_server",
+    "change_mcp_server",
+    "remove_mcp_server",
+    "paste_mcp",
+    "agree_project_mcp",
+    "set_skill",
+    "new_skill",
+    "delete_skill",
+    "rename_session",
+    "pin_session",
+    "archive_session",
+    "delete_preview",
+    "delete_session",
+    "project_preview",
+    "restore_project",
+    "fork_preview",
+    "fork_session",
+    "project_settings",
+    "save_project",
+    "forget_memory",
+    "forget_project",
     "unwatch",
     "close_session",
     "projects",
     "remove_project",
-    "folders",
     "changes",
+    "revert_file",
     "branch",
     "show_file",
     "show_picture",
@@ -41,6 +63,7 @@ const METHODS: [&str; 42] = [
     "list_folder",
     "task_log",
     "skills",
+    "skipped_skills",
     "project_branch",
     "browser_watch",
     "browser_go",
@@ -50,6 +73,9 @@ const METHODS: [&str; 42] = [
     "browser_forget",
     "browser_pick",
     "browser_show",
+    "browser_reveal",
+    "browser_control",
+    "browser_continue",
     "browser_picture",
     "server_options",
     "server_start",
@@ -65,13 +91,21 @@ const METHODS: [&str; 42] = [
     "test_provider",
     "refresh_models",
     "restore_environment",
+    "detect_search",
     "instructions",
     "save_instructions",
     "upload",
+    "attach_draft",
     "picture",
 ];
-const COMMANDS: [&str; 14] = [
+const COMMANDS: [&str; 21] = [
+    "check_version",
+    "finish_task",
     "user_message",
+    "mcp_reconnect",
+    "remember",
+    "withdraw_message",
+    "send_now",
     "approval_response",
     "interrupt",
     "set_plan_mode",
@@ -83,6 +117,7 @@ const COMMANDS: [&str; 14] = [
     "undo_turn",
     "rewind",
     "stop_task",
+    "to_background",
     "side_question",
     "browser_input",
 ];
@@ -168,6 +203,10 @@ impl Host {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("{name}: {e}"))?;
+        // Windows: it and all it starts end with us, however we end. Elsewhere its stdin does that
+        if let Err(problem) = crate::job::hold(&child) {
+            eprintln!("{problem}");
+        }
         let (stdin, stdout, stderr) = (child.stdin.take().unwrap(), child.stdout.take().unwrap(), child.stderr.take().unwrap());
         let last_words = Arc::new(Mutex::new(VecDeque::new()));
         let words = last_words.clone();
@@ -309,21 +348,33 @@ fn lines(stream: impl std::io::Read) -> impl Iterator<Item = String> {
 // -- how it is started -----------------------------------------------------------------------
 
 /// The installed program brings a Python of its own, with minicoder in it. Without
-/// one, in a checkout, `minicoder-host` is looked for like any other command.
+/// one, in a checkout, `minicoder-host` is looked for in PATH, and then in a `.venv`
+/// next to the checkout or above it: a program built there opens from an icon too,
+/// where nobody has activated anything.
 fn program(app: &AppHandle) -> Command {
     if let Some(named) = std::env::var_os("MINICODER_HOST") {
         return Command::new(named);
     }
     let python = app.path().resource_dir().ok().map(|dir| python_in(&dir.join("runtime")));
-    match python.filter(|p| p.is_file()) {
-        Some(python) => {
-            let mut command = Command::new(python);
-            // -I: not the packages that PYTHONPATH or the user's home directory offer
-            command.args(["-I", "-c", "from minicoder.host.pipe import main; main()"]);
-            command
-        }
-        None => Command::new("minicoder-host"),
+    if let Some(python) = python.filter(|p| p.is_file()) {
+        let mut command = Command::new(python);
+        // -I: not the packages that PYTHONPATH or the user's home directory offer
+        command.args(["-I", "-c", "from minicoder.host.pipe import main; main()"]);
+        return command;
     }
+    let exe = std::env::current_exe().ok();
+    Command::new(host_in_checkout(exe.as_deref(), std::env::var_os("PATH")).unwrap_or_else(|| HOST.into()))
+}
+
+const HOST: &str = if cfg!(windows) { "minicoder-host.exe" } else { "minicoder-host" };
+
+/// `minicoder-host` from PATH, else from the `.venv` of a folder that holds the program.
+fn host_in_checkout(exe: Option<&Path>, path: Option<OsString>) -> Option<PathBuf> {
+    let in_path = path.iter().flat_map(std::env::split_paths).map(|dir| dir.join(HOST)).find(|p| p.is_file());
+    in_path.or_else(|| {
+        let bin = if cfg!(windows) { "Scripts" } else { "bin" };
+        exe?.ancestors().skip(1).map(|dir| dir.join(".venv").join(bin).join(HOST)).find(|p| p.is_file())
+    })
 }
 
 fn python_in(runtime: &Path) -> PathBuf {
@@ -366,22 +417,30 @@ pub fn set_overlay_scrolling() {
 /// with. An AppImage changes it, so that this program finds the libraries it
 /// brings along; git, python or a browser would then load the wrong ones.
 pub fn outside(command: &mut Command) -> &mut Command {
+    for (name, value) in outside_env() {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+    command
+}
+
+/// What outside() changes in the environment: a variable gets this value, or None: it goes.
+/// Also for the terminal in the panel, which is started in another way (pty.rs).
+pub fn outside_env() -> Vec<(OsString, Option<OsString>)> {
+    #[allow(unused_mut)]
+    let mut changes = vec![];
     #[cfg(target_os = "linux")]
     {
-        match &*SCROLLING.lock().unwrap() {
-            Some(value) => command.env("GTK_OVERLAY_SCROLLING", value),
-            None => command.env_remove("GTK_OVERLAY_SCROLLING"),
-        };
+        changes.push(("GTK_OVERLAY_SCROLLING".into(), SCROLLING.lock().unwrap().clone()));
         if let Some(image) = std::env::var_os("APPDIR").filter(|dir| !dir.is_empty()) {
             for (name, value) in without(&image.to_string_lossy(), std::env::vars()) {
-                match value {
-                    Some(value) => command.env(name, value),
-                    None => command.env_remove(name),
-                };
+                changes.push((name.into(), value.map(OsString::from)));
             }
         }
     }
-    command
+    changes
 }
 
 /// Variables that mention the image: without those parts, or not at all.
@@ -472,5 +531,22 @@ mod tests {
         assert_eq!(found["XDG_DATA_DIRS"].as_deref(), Some("/usr/share"));
         assert_eq!((&found["GTK_PATH"], &found["APPIMAGE"]), (&None, &None));
         assert_eq!(found.len(), 4); // the others stay as they are
+    }
+
+    #[test]
+    fn a_program_built_in_a_checkout_finds_the_host_in_its_venv() {
+        let root = std::env::temp_dir().join(format!("minicoder-host-test-{}", std::process::id()));
+        let bin = root.join(".venv").join(if cfg!(windows) { "Scripts" } else { "bin" });
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join(HOST), "").unwrap();
+        let exe = root.join("repo/desktop/target/release/minicoder-desktop");
+        assert_eq!(host_in_checkout(Some(&exe), Some("".into())), Some(bin.join(HOST)));
+        assert_eq!(host_in_checkout(Some(Path::new("/nowhere/minicoder-desktop")), Some("".into())), None);
+        // PATH comes first
+        let other = root.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join(HOST), "").unwrap();
+        assert_eq!(host_in_checkout(Some(&exe), Some(other.clone().into_os_string())), Some(other.join(HOST)));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -30,6 +30,9 @@ from pathlib import Path
 
 HERE = Path(__file__).parent
 REPO = HERE.parent.parent
+sys.path.insert(0, str(HERE.parent))
+
+from info import average, engine, number, run_info
 
 
 def squeeze(text: str) -> str:
@@ -77,14 +80,13 @@ def prepare(question: dict, corpus: Path) -> dict | None:
 
 
 def ask(question: dict, corpus: Path, code: Path, home: str, commands: bool) -> dict:
-    launch = f"import sys; sys.path[:] = [{str(code)!r}, *(p for p in sys.path if p)]; from minicoder.cli import main; main()"
     env = {
         **os.environ, "HOME": home, "USERPROFILE": home, "MINICODER_DOCS": "1",
         # nobody is there to approve a command, so without the sandbox only the built-in tools can look into the files
         "MINICODER_SANDBOX": "auto" if commands else "off", "MINICODER_MODE": "review",
     }
     began = time.monotonic()
-    proc = subprocess.run([sys.executable, "-c", launch, "--serve"], cwd=corpus, env=env, text=True, encoding="utf-8",
+    proc = subprocess.run(engine(code), cwd=corpus, env=env, text=True, encoding="utf-8",
                           capture_output=True, timeout=600, check=False,
                           input=json.dumps({"type": "user_message", "text": question["q"]}) + "\n")
     events = [json.loads(line) for line in proc.stdout.splitlines()]
@@ -93,7 +95,7 @@ def ask(question: dict, corpus: Path, code: Path, home: str, commands: bool) -> 
     reply = "".join(e["text"] for e in events[last_call + 1:] if e["type"] == "text_delta")
     end = next((e for e in events if e["type"] == "turn_finished"), {"status": f"crashed: {proc.stderr[-300:]}", "usage": {}})
     return {**question, "reply": reply, "calls": calls, "status": end["status"], "seconds": round(time.monotonic() - began, 1),
-            "tokens": end["usage"].get("prompt_tokens", 0), "cost": end["usage"].get("estimated_cost_usd"),
+            "tokens": end["usage"].get("prompt_tokens"), "output tokens": end["usage"].get("completion_tokens"),
             **grade(question, reply)}
 
 
@@ -146,32 +148,31 @@ def main() -> None:
     questions = [q for q in questions if not args.only or q["id"] in args.only.split(",")]
     questions = [q for q in (prepare(q, corpus) for q in questions) if q is not None]
     if args.regrade:
-        given = {r["id"]: r for r in json.loads(args.results.read_text(encoding="utf-8"))}
-        report([{**given[q["id"]], **q, **grade(q, given[q["id"]]["reply"])} for q in questions if q["id"] in given], args.results)
+        saved = json.loads(args.results.read_text(encoding="utf-8"))
+        given = {r["id"]: r for r in (saved["results"] if isinstance(saved, dict) else saved)}  # older files are only the list
+        report([{**given[q["id"]], **q, **grade(q, given[q["id"]]["reply"])} for q in questions if q["id"] in given], args.results,
+               saved.get("info") if isinstance(saved, dict) else None)
         return
     with tempfile.TemporaryDirectory() as home, ThreadPoolExecutor(args.jobs) as pool:
-        prices = Path.home() / ".minicoder" / "pricing.json"
-        if prices.exists():
-            (Path(home) / ".minicoder").mkdir()
-            (Path(home) / ".minicoder" / "pricing.json").write_bytes(prices.read_bytes())
         results = list(pool.map(lambda q: ask(q, corpus, args.minicoder.resolve(), home, args.commands), questions * args.repeat))
-    report(results, args.results)
+    report(results, args.results, run_info(args.minicoder.resolve(), [HERE / "questions.json", *corpus.rglob("*")], corpus.parent)
+           | {"repeat": args.repeat, "numbered": args.numbered, "commands": args.commands})
 
 
-def report(results: list[dict], path: Path) -> None:
-    path.write_text(json.dumps(results, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+def report(results: list[dict], path: Path, about: dict | None) -> None:
+    path.write_text(json.dumps({"info": about, "results": results}, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     groups = defaultdict(list)
     for r in results:
         groups[r["group"]].append(r)
         mark = "ok " if r["right"] and r["source"] in (True, None) else "NO " if not r["right"] else "src"
-        print(f"{mark} {r['id']:6} {len(r['calls']):2} calls {r['tokens']:7} tokens {r['seconds']:5}s  {r['q'][:50]}")
+        print(f"{mark} {r['id']:6} {len(r['calls']):2} calls {number(r['tokens'], 7)} tokens {r['seconds']:5}s  {r['q'][:50]}")
     print()
     for group, rs in [*groups.items(), ("all", results)]:
         passed = sum(r["right"] and r["source"] is not False for r in rs)
         print(f"{group}: passed {passed}/{len(rs)} (right words {sum(r['right'] for r in rs)}), "
-              f"calls {sum(len(r['calls']) for r in rs) / len(rs):.1f}, tokens {sum(r['tokens'] for r in rs) / len(rs):,.0f}, "
-              f"{sum(r['seconds'] for r in rs) / len(rs):.0f}s per question")
-    print(f"cost ${sum(r['cost'] or 0 for r in results):.2f}")
+              f"calls {sum(len(r['calls']) for r in rs) / len(rs):.1f}, tokens {number(average([r['tokens'] for r in rs]))} in, "
+              f"{number(average([r.get('output tokens') for r in rs]))} out, {sum(r['seconds'] for r in rs) / len(rs):.0f}s per question"
+              + (f", {sum(r['tokens'] is None for r in rs)} without numbers" if any(r['tokens'] is None for r in rs) else ""))
 
 
 if __name__ == "__main__":

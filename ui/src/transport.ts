@@ -1,13 +1,12 @@
-// The two ways to reach the host: a browser has a WebSocket to minicoder-web, the
-// desktop window has the Rust shell, which holds the pipe to minicoder-host. The
-// rest of the page uses only what is declared here, so it is the same for both,
-// and a test can put something else in its place.
+// How the page reaches the host: through the Rust shell of the desktop window,
+// which holds the pipe to minicoder-host. The rest of the page uses only what is
+// declared here, so that a test can put something else in its place.
 import type { Language } from "./i18n.ts";
-import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import type { Attachment, Command, HostMessage, Method, Methods, ProviderForm, SavedProvider, Settings } from "./protocol.ts";
 
 export type Connection =
-  | { state: "connecting" | "open" | "lost" | "refused" | "no-token" }
+  | { state: "connecting" | "open" }
   | { state: "ended"; code: number | null; stderr: string };
 
 /** A file that was dropped on the window. The shell keeps its path to itself. */
@@ -27,7 +26,10 @@ export interface Handlers {
 
 /** What only the desktop window can do. See desktop/src/main.rs */
 export interface Shell {
-  pickFolder(): Promise<{ path: string; contains_home: boolean } | null>;
+  /** known: it is a project already, and is opened. Otherwise createProject() makes it one */
+  pickFolder(): Promise<{ path: string; contains_home: boolean; known: boolean; git?: boolean } | null>;
+  /** the folder that pickFolder() found last */
+  createProject(name: string, memory: boolean): Promise<{ path: string; contains_home: boolean }>;
   /** like the requests of these names, but the key also goes into the keychain */
   saveProvider(provider: ProviderForm, key: string | undefined, activate: boolean): Promise<SavedProvider>;
   removeProvider(id: string): Promise<Settings & { busy: number }>;
@@ -36,12 +38,18 @@ export interface Shell {
   notify(title: string, body: string, session_id: string): void;
   openLink(url: string): void;
   reveal(path: string): void;
+  /** a terminal in the panel, in the folder where the conversation works (U13, desktop/src/pty.rs).
+   * output: raw bytes of the shell, null once it has ended */
+  openTerminal(session_id: string, cols: number, rows: number, output: (bytes: Uint8Array | null) => void): Promise<{ id: number; shell: string; cwd: string }>;
+  writeTerminal(id: number, data: string): void;
+  resizeTerminal(id: number, cols: number, rows: number): void;
+  closeTerminal(id: number): void;
   /** how many conversations a closed window would interrupt */
   setBusy(count: number): void;
   /** for its own dialogs */
   setLanguage(language: Language): void;
   restart(): void;
-  /** the bar of the page takes the place of the title bar, except on macOS */
+  /** the bar of the page takes the place of the title bar */
   window(action: "minimize" | "maximize" | "close" | "drag"): void;
 }
 
@@ -91,74 +99,6 @@ export abstract class Transport {
   }
 }
 
-export class BrowserTransport extends Transport {
-  #socket: WebSocket | null = null;
-  #retries = 0;
-
-  protected connect(): void {
-    // a new address pasted into this tab changes only the hash, without a reload
-    window.addEventListener("hashchange", () => location.hash.includes("token=") && this.#open());
-    this.#open();
-  }
-
-  #token(): string {
-    const found = location.hash.match(/token=([\w-]+)/);
-    if (found) {
-      // kept for this tab only, and out of the address bar and the history
-      sessionStorage.setItem("token", found[1]!);
-      history.replaceState(null, "", location.pathname);
-    }
-    return sessionStorage.getItem("token") ?? "";
-  }
-
-  #open(): void {
-    const token = this.#token();
-    if (!token) return this.handlers.connection({ state: "no-token" });
-    this.#socket?.close();
-    const ws = this.#socket = new WebSocket(`ws://${location.host}/ws`);
-    ws.onopen = () => ws.send(JSON.stringify({ token }));
-    ws.onmessage = ({ data }) => {
-      if (this.#socket !== ws) return;
-      const message = JSON.parse(data) as HostMessage;
-      if (message.type === "connected") {
-        this.#retries = 0;
-        this.handlers.connection({ state: "open" });
-      }
-      this.receive(message);
-    };
-    ws.onclose = ({ code }) => {
-      if (this.#socket !== ws) return;
-      this.#socket = null;
-      this.disconnected();
-      if (code === 4401) return this.handlers.connection({ state: "refused" });
-      this.handlers.connection({ state: this.#retries > 1 ? "lost" : "connecting" });
-      setTimeout(() => this.#socket ?? this.#open(), Math.min(500 * 2 ** this.#retries++, 8000));
-    };
-  }
-
-  protected write(message: object): boolean {
-    if (this.#socket?.readyState !== WebSocket.OPEN) return false;
-    this.#socket.send(JSON.stringify(message));
-    return true;
-  }
-
-  async #fetch(path: string, init: RequestInit = {}): Promise<Response> {
-    // the request needs the token, so a picture cannot simply be the src of an <img>
-    const response = await fetch(path, { ...init, headers: { Authorization: `Bearer ${this.#token()}`, ...init.headers } });
-    if (!response.ok) throw new Error(response.status === 413 ? "too large" : response.status === 415 ? "not a picture" : `${response.status}`);
-    return response;
-  }
-
-  async upload(session_id: string, name: string, blob: Blob): Promise<Attachment> {
-    const path = `/api/uploads?session_id=${encodeURIComponent(session_id)}`;
-    return (await this.#fetch(path, { method: "POST", body: blob, headers: { "X-File-Name": encodeURIComponent(name) } })).json();
-  }
-
-  async picture(session_id: string, file: string): Promise<string> {
-    return dataURL(await (await this.#fetch(`/api/uploads/${file}?session_id=${encodeURIComponent(session_id)}`)).blob());
-  }
-}
-
 /** What the shell sends: lines of the host as they are, and messages of its own. */
 type FromShell = { host: string } | { shell: ShellEvent } | { ended: { code: number | null; stderr: string } };
 
@@ -168,6 +108,7 @@ export class DesktopTransport extends Transport {
 
   override readonly shell: Shell = {
     pickFolder: () => invoke("pick_folder"),
+    createProject: (name, memory) => invoke("create_project", { name, memory }),
     saveProvider: (provider, key, activate) => invoke("save_provider", { provider, key: key ?? null, activate }),
     removeProvider: (id) => invoke("remove_provider", { id }),
     attachDropped: (sessionId, id) => invoke("attach_dropped", { sessionId, id }),
@@ -175,6 +116,13 @@ export class DesktopTransport extends Transport {
     notify: (title, body, sessionId) => void invoke("notify", { title, body, sessionId }).catch(console.warn),
     openLink: (url) => void invoke("open_link", { url }).catch(console.warn),
     reveal: (path) => void invoke("reveal", { path }).catch(console.warn),
+    openTerminal: (sessionId, cols, rows, output) => {
+      const channel = new Channel<ArrayBuffer>((bytes) => output(bytes.byteLength ? new Uint8Array(bytes) : null));
+      return invoke("terminal_open", { sessionId, cols, rows, output: channel });
+    },
+    writeTerminal: (id, data) => void invoke("terminal_write", { id, data }).catch(console.warn),
+    resizeTerminal: (id, cols, rows) => void invoke("terminal_resize", { id, cols, rows }).catch(console.warn),
+    closeTerminal: (id) => void invoke("terminal_close", { id }).catch(console.warn),
     setLanguage: (language) => void invoke("set_language", { language }).catch(console.warn),
     setBusy: (count) => void invoke("set_busy", { count }).catch(console.warn),
     restart: () => this.connect(),
@@ -229,4 +177,4 @@ function dataURL(blob: Blob): Promise<string> {
   });
 }
 
-export const makeTransport = (): Transport => (isTauri() ? new DesktopTransport() : new BrowserTransport());
+export const makeTransport = (): Transport => new DesktopTransport();

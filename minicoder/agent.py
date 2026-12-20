@@ -1,51 +1,48 @@
-"""Core agent loop.
+"""Conversation state and gateways for the loop in kernel.py.
 
-This is the heart of MiniCoder.  The pattern is simple:
-
-    user message -> LLM (with tools) -> tool calls? -> execute -> loop
-                                      -> text reply? -> return to user
-
-It keeps looping until the LLM responds with plain text (no tool calls),
-which means it's done working and ready to report back.
-
-`messages` only ever grows at its end, see notes.py for the reason. The one
-exception is compaction, see context.py.
+Owns request assembly, policy and turn-level checkpoints; the loop itself
+has no provider-specific code, tool registry or persistence of its own.
 """
 
-import concurrent.futures
 import contextlib
 import inspect
 import json
+import threading
 import time
 from collections import Counter, deque
+from pathlib import Path
 
+from . import checkpoints, constraints
 from .attachments import ToolResult, open_documents, public, tool_message, typed_text, user_message
 from .background import is_notice
 from .context import ContextManager, request_overhead
-from .events import EventStream, tool_status
+from .events import STOPPED, EventStream, tool_status
+from .execution import may_overlap, run_calls
+from .goal import GoalController
+from .kernel import Hooks, Turn
 from .limits import ContextTooLong
 from .llm import LLM, purpose
-from .notes import is_note, note, quote, tell
+from .notes import is_note, note, quote, tell, told
 from .outputs import fit
 from .permissions import FILE_WRITERS, Permission
 from .prompt import AUTO_MODE_PROMPT, GOAL_OFF_PROMPT, PLAN_MODE_PROMPT, REVIEW_MODE_PROMPT, system_prompt
 from .review import history
+from .runs import summary as run_summary
 from .tools import ALL_TOOLS
 from .tools.agent import AgentTool
-from .tools.background_bash import BackgroundBashTool
 from .tools.base import Tool, quote_untrusted
+from .tools.bash import BashTool
+from .tools.edit import digest
 from .tools.load_skill import LoadSkillTool
 from .tools.todo import TodoWriteTool
+from .tools.tool_search import ToolSearchTool, loaded_in, summary
 
-# todo_write asks for no consent, but each call replaces the whole list: two in
-# one batch must land in call order, so it does not count as safe to parallelize
-# the same goes for the browser, which has one page
-PARALLEL_SAFE = frozenset(n for n in Permission.CHANGES_NOTHING if n != "todo_write" and not n.startswith("browser_"))
-
-
+BUDGET_OK = "Task budget: enough left."
+BUDGET_LOW = "Task budget: over 60% used. Prefer finishing and checking over further exploration."
+BUDGET_LAST = ("Task budget: nearly spent, only a few more requests fit. Stop exploring. If the result has not "
+               "been checked since the last change, check it now in one step, then give the final answer.")
 MAX_PAGE_CHECKS = 3  # per turn, so that an error that cannot be fixed does not go on forever
 PAGE_CHECK_PREFIX = "[page check]"
-MAX_CUTS = 3  # so often in a row a reply may reach the output limit before we give up
 SAME_FAILURES = 3  # after so many the model is told to try something else
 CIRCLE, CIRCLE_CALLS = 12, 3  # the latest 12 calls were only 3 different ones: it goes round in circles
 REMIND_AFTER = 10  # model calls without a look at the task list
@@ -56,6 +53,11 @@ Your last message, thinking included, reached the output limit and was cut off. 
 tool call has run. Do the same in smaller steps, without planning all of them now, and begin with the first: write a long file in several parts, the first with write_file, and each further one by
 replacing the last lines with edit_file. One part per message, at most about {lines} lines."""
 
+
+CUT_THINKING = ("Your last message was only thinking, reached the output limit and was cut off. Nothing was carried out. "
+                "Do not plan everything again: make the next tool call now, or answer briefly.")
+CUT_LOOP = ("Your last message began to repeat the same passage again and again and was stopped. Nothing of it was "
+            "carried out. Do not continue it: take one concrete step now, a tool call or a short answer.")
 
 SIDE_QUESTION = """\
 The user asks something on the side. Your work goes on elsewhere and will not see this, so do not continue it here.
@@ -78,9 +80,23 @@ class Agent:
         on_event=None,
         project_doc: str | None = None,
         window: bool = False,
+        deferred=(), connecting=(),
     ):
+        self.is_worker = False
+        self.judge = None
+        self.new_goal = GoalController
+        self.run = None  # active managed task, if any
+        self.task = None  # latest task metadata, saved with the conversation
+        self.writer = None  # workspace lock for desktop engines
         self.llm = llm
         self.tools = tools if tools is not None else ALL_TOOLS
+        # tools whose descriptions join the requests only once loaded, see tools/tool_search.py (U6e)
+        self.deferred = {t.name for t in self.tools if t.name in set(deferred)}
+        self.loaded: list[str] = []  # of those, the ones loaded, in that order
+        self._loading = threading.Lock()  # calls of one reply run in parallel
+        self.mcp_pending = {name: threading.Event() for name in connecting}
+        if self.deferred or connecting:
+            self.tools = [*self.tools, ToolSearchTool(self)]
         self.permission = permission
         self.hooks = hooks
         self._tool_by_name = {t.name: t for t in self.tools}
@@ -91,12 +107,15 @@ class Agent:
         # the skill catalog follows the load_skill tool, so a sub-agent that
         # inherits the tool (research mode included) also sees the catalog
         skills = next((t for t in self.tools if isinstance(t, LoadSkillTool)), None)
-        self.skills = skills._loader() if skills is not None else None  # for /name; also without the tool, see cli.py
+        self.skills = skills._loader() if skills is not None else None  # for /name; also without the tool
         self.project_doc = project_doc  # AGENTS.md text; sub-agents work under the same rules
         self._system = system_prompt(
             self.tools, repo_map=repo_map, skills=skills.catalog() if skills is not None else None,
-            project_doc=project_doc, window=window,
+            project_doc=project_doc, window=window, searching=getattr(llm, "server_search", None) is not None,
+            deferred="\n".join(f"- {t.name}: {summary(t)}" for t in self.tools if t.name in self.deferred) or None,
         )
+        if connecting:
+            self._system += "\nRemote MCP servers: use tool_search with a server name to discover tools and wait if needed: " + ", ".join(connecting)
         self.context.overhead = request_overhead(self._system, self._tool_schemas())
         # on_event is a callback(dict) or a ready EventStream. None: no events
         # at all. Sub-agents get none, their report is one tool result
@@ -104,6 +123,9 @@ class Agent:
         # serve.py's way to stop threads that no signal reaches: called between
         # steps, raises KeyboardInterrupt once the turn was interrupted
         self.check_interrupt = None
+        # serve.py's messages that the user sent while the turn runs: () -> [{id, text, attachments}].
+        # Only for the main agent: the user talks to it, not to sub-agents
+        self.incoming = None
         self.ended = "done"  # how the last turn did: done, max_rounds, cut_off or circling
         self._latest: deque = deque(maxlen=CIRCLE)  # the latest calls of this turn
         self._circles = 0
@@ -111,19 +133,27 @@ class Agent:
         self.plan_mode = False  # toggled by /plan; while on, mutating tools are refused
         self.turns = None  # snapshots.Turns, so that the user can take back what a turn has changed
         self.page_check = None  # tools.browser.Link.check: () -> (address, new errors) or None
+        self.side_llms: list = []  # other models that work for this conversation, like the reviewer: their tokens count too
         self._edited, self._page_checks = False, 0  # in this turn, since the page was looked at
         self.history_before = list  # () -> in a sub-agent, what led to it, for the reviewer of auto mode
         self.goal = goal  # GoalController or None; never handed to sub-agents
         self.memory = memory  # memory.Memory or None; sub-agents neither recall nor extract
+        self.memory_status: str | None = None  # told once, whether memory is on and what it holds, see start.py
 
         # wire up sub-agent capability
         for t in self.tools:
             if isinstance(t, AgentTool):
                 t._parent_agent = self
 
-        bash = next((t for t in self.tools if isinstance(t, BackgroundBashTool)), None)
-        self.background = bash.manager if bash is not None else None
+        # every command runs through it when there is one, also without run_in_background
+        bash = next((t for t in self.tools if isinstance(t, BashTool)), None)
+        self.background = getattr(bash, "manager", None)
         self._todo = next((t for t in self.tools if isinstance(t, TodoWriteTool)), None)
+        # () -> None: keep the conversation as it is so far, on disk. Called in a turn, after each batch of
+        # tools, so that a program that stops in it loses little, see start.py and recover() (U6c)
+        self.on_progress = None
+        self._kept: tuple = ()  # what the conversation looked like when on_progress was last called
+        self.resumed: str | None = None  # the note that goes ahead of the next message, after recover()
 
     def _full_messages(self) -> list[dict]:
         return [{"role": "system", "content": self._system}, *self.messages]
@@ -139,6 +169,23 @@ class Agent:
         tell(self.messages, "mode", mode, unsaid=REVIEW_MODE_PROMPT)
         goal = self.goal.prompt() if self.goal is not None and self.goal.active else GOAL_OFF_PROMPT
         tell(self.messages, "goal", goal, unsaid=GOAL_OFF_PROMPT)
+        if self.run:
+            text = self.run.settings["acceptance"] or "Complete the current request within the task limits."
+            if self.run.verification:
+                text += ("\nAn independent checker needs fresh evidence after the final edit. Read back the result or run "
+                         "relevant checks. A claim or write alone is insufficient. Never bypass a denial.")
+                if command := self.run.verification.command:
+                    text += f"\nRequired check: run this exact command from the original workspace via bash: {command}"
+            if self.run.unattended:
+                text += "\nUnattended: stay inside the workspace. Report blocked actions. Never bypass a refusal."
+            if self.run.unknown:
+                text += "\nAn earlier operation has no verified outcome. Inspect existing artifacts read-only and report uncertainty."
+            tell(self.messages, "task", text)
+            tell(self.messages, "budget", self._budget_news(), unsaid=BUDGET_OK)
+        elif told(self.messages, "task"):
+            tell(self.messages, "task", "Previous task settings ended.")
+            tell(self.messages, "budget", BUDGET_OK, unsaid=BUDGET_OK)
+        constraints.remind(self.messages)
         self._remind_of_tasks()
 
     def _remind_of_tasks(self) -> None:
@@ -156,24 +203,76 @@ class Agent:
             self.messages.append(note("tasks", "Your task list, as you last wrote it. Bring it up to date with todo_write if "
                                                f"it no longer fits:\n{self._todo.render()}"))
 
-    def _tool_schemas(self) -> list[dict]:
-        return [t.schema() for t in self.tools]
+    def add_mcp(self, tools, defer):
+        if not tools:
+            return
+        with self._loading:
+            self._tool_by_name.update((t.name, t) for t in tools)
+            self.deferred = self.deferred.union(t.name for t in tools if defer and not t.always_load)
+            self.tools = [*self.tools, *tools]
+            # The frozen prompt already names connecting servers. tool_search can
+            # now find their tools. Never splice remote text into that prompt.
+            self.context.overhead = request_overhead(self._system, self._tool_schemas())
+        self.restore_loaded()
 
-    def chat(self, user_input: str, on_token=None, on_tool=None, on_reasoning=None, attachments=()) -> str:
+    def wait_mcp(self, query):
+        for name, done in self.mcp_pending.items():
+            if not done.is_set() and (query.lower() == name.lower() or f"mcp__{name}__" in query):
+                while not done.wait(.1):
+                    self._checkpoint()
+
+    def _tool_schemas(self) -> list[dict]:
+        """Those that are loaded come last, in the order they were loaded: what was sent before stays as it was."""
+        return [*(t.schema() for t in self.tools if t.name not in self.deferred),
+                *(self._tool_by_name[name].schema() for name in self.loaded)]
+
+    def load(self, names) -> None:
+        """Deferred tools join the requests from now on."""
+        with self._loading:
+            new = [n for n in dict.fromkeys(names) if n in self.deferred and n not in self.loaded]
+            if not new:
+                return
+            self.loaded += new
+            self.context.overhead = request_overhead(self._system, self._tool_schemas())
+
+    def restore_loaded(self) -> None:
+        """In a resumed conversation, what was loaded in it: called, or said loaded by tool_search."""
+        names = []
+        for m in self.messages:
+            names += [c["function"]["name"] for c in m.get("tool_calls") or ()]
+            if m.get("role") == "tool":
+                names += loaded_in(m.get("content") if isinstance(m.get("content"), str) else "")
+        self.load(names)
+
+    def chat(self, user_input: str, on_token=None, on_tool=None, on_reasoning=None, attachments=(), message_id=None) -> str:
         """Process one user message. May involve multiple LLM/tool rounds.
-        attachments: what attachments.resolve() or store() returned."""
+        attachments: what attachments.resolve() or store() returned. message_id: the client's, for turn_started."""
+        def prepare(opened):
+            message = user_message(user_input, opened)
+            if message_id:
+                message["source_id"] = message_id
+            if self.run:
+                message["task_scope"] = self.run.data["id"]
+            if not self.is_worker and (action := constraints.change(user_input, message_id)):
+                constraints.apply(self.messages, message, action)
+            return message
+
         if self.events is None:
-            return self._run_turn(user_message(user_input, open_documents(attachments)), on_token, on_tool, on_reasoning)
+            return self._run_turn(prepare(open_documents(attachments)), on_token, on_tool, on_reasoning)
         status, error = "interrupted", {}  # what it stays if anything but an Exception ends the turn
         try:
-            self.events.begin_turn(user_input, **({"attachments": public(attachments)} if attachments else {}))
+            self.events.begin_turn(user_input, **({"task": run_summary(self.task)} if self.run else {}),
+                                   **({"attachments": public(attachments)} if attachments else {}),
+                                   **({"message_id": message_id} if message_id is not None else {}))
             opened = open_documents(attachments)
             if any("read" in a for a in opened):
                 self.events.emit("attachments_read", attachments=public(opened))
             reply = self._run_turn(
-                user_message(user_input, opened), self._also_emit("text_delta", on_token), on_tool,
+                prepare(opened), self._also_emit("text_delta", on_token), on_tool,
                 self._also_emit("reasoning_delta", on_reasoning),
             )
+            if self.run:
+                self.run.check()
             status = self.ended
             return reply
         except Exception as e:
@@ -181,6 +280,11 @@ class Agent:
             raise
         finally:
             undo = {"undo": self.turns.last} if self.turns is not None and self.turns.last else {}
+            if self.run:
+                if self.run.expired:
+                    status, error = "error", {"error": "Task time limit reached"}
+                self.run.finish(status, error.get("error"))
+                error["task"] = run_summary(self.task)
             self.events.end_turn(status, usage=self._usage(), **undo, **error)
 
     def _also_emit(self, type: str, callback):
@@ -190,26 +294,40 @@ class Agent:
                 callback(text)
         return forward
 
+    def _models(self) -> list:
+        """The main model, and the reviewer or judge where they are others. Sub-agents use the main one."""
+        found = [self.llm, *self.side_llms, getattr(self.goal, "judge_llm", None)]
+        return list({id(llm): llm for llm in found if llm is not None}.values())
+
     def _usage(self) -> dict:
-        """Running totals of this agent's LLM, sub-agents included."""
-        cost = self.llm.estimated_cost
+        """Running totals of tokens, of all models of this conversation. No prices: those
+        differ, change and are hard to get right with a cache, the service's own page has them."""
         used = self.context.used(self.messages)
-        spent = getattr(self.llm, "usage_by_purpose", {})
+        models = self._models()
+        spent: dict[str, dict[str, int]] = {}
+        for llm in models:
+            for name, counts in getattr(llm, "usage_by_purpose", {}).items():
+                for key, n in counts.items():
+                    spent.setdefault(name, {})[key] = spent.get(name, {}).get(key, 0) + n
         chat = spent.get("chat", {})
+        cached = [llm.total_cached_tokens for llm in models if getattr(llm, "total_cached_tokens", None) is not None]
         return {
-            "prompt_tokens": self.llm.total_prompt_tokens,
-            "completion_tokens": self.llm.total_completion_tokens,
-            "estimated_cost_usd": round(cost, 6) if cost is not None else None,
+            "prompt_tokens": sum(llm.total_prompt_tokens for llm in models),
+            "completion_tokens": sum(llm.total_completion_tokens for llm in models),
+            "cached_tokens": sum(cached) if cached else None,  # of the prompt tokens. None: no service has said
             "context_tokens": used,
             "context_fixed": self.context.used([]),  # of them: the system prompt and the tools
             "context_limit": self.context.max_tokens,
             "context_ratio": round(used / self.context.max_tokens, 4),
             # of the conversation itself. None: the service does not say, and we do not guess
             "cache_hit_ratio": round(chat["cached"] / chat["cacheable"], 4) if chat.get("cacheable") else None,
-            "by_purpose": {name: {k: n[k] for k in ("calls", "prompt", "completion")} for name, n in spent.items()},
+            "by_purpose": {name: {k: n.get(k, 0) for k in ("calls", "prompt", "completion")} | ({"cached": n["cached"]} if "cached" in n else {})
+                           for name, n in spent.items()},
         }
 
     def _checkpoint(self) -> None:
+        if self.run:
+            self.run.check()
         if self.check_interrupt is not None:
             self.check_interrupt()
 
@@ -219,6 +337,17 @@ class Agent:
         leaving the pool would not wait for it, and it would run its tool
         after the turn has ended."""
         return self.events.uninterrupted() if self.events is not None else contextlib.nullcontext()
+
+    def _budget_news(self) -> str:
+        """In U12 finished work was lost because the budget ran out before the last check.
+        Fixed texts, so the note changes at most twice in a task and the cache stays."""
+        data, settings = self.run.update(), self.run.settings
+        left = settings["max_tokens"] - data["tokens"]
+        if left < 3 * (self.context.used(self.messages) + 2000) or data["elapsed"] > 0.85 * settings["timeout_s"]:
+            return BUDGET_LAST
+        if data["tokens"] > 0.6 * settings["max_tokens"] or data["elapsed"] > 0.6 * settings["timeout_s"]:
+            return BUDGET_LOW
+        return BUDGET_OK
 
     # -- one request --------------------------------------------------------------------
 
@@ -279,7 +408,9 @@ class Agent:
         """_request(), and again with more room for the reply if a tool call did not fit. A
         text needs no second try: it is on the screen already and can simply go on."""
         resp = self._request(on_token, on_reasoning)
-        if resp.cut_off and (resp.tool_calls or not resp.content.strip()):
+        # only a call cut short needs more room. Thinking that ran out, or went in circles,
+        # would only think longer with it (U16: 259,000 tokens for one query)
+        if resp.cut_off and resp.tool_calls and not resp.looped:
             larger = getattr(self.llm, "larger_output", None)
             if larger and self.llm.output_cap(larger) > self.llm.output_cap(self.llm.extra.get("max_tokens") or larger):
                 if resp.content.strip() and on_token:
@@ -291,9 +422,14 @@ class Agent:
     def _go_on_after_cut(self, resp) -> None:
         """The reply reached the output limit. Tool calls in it are dropped, all of them: the
         last one is incomplete, and the model does not know which of the others have run."""
+        if resp.looped:
+            self.messages.append(note("cut", CUT_LOOP))  # what it repeated does not go into the history
+            return
         if resp.content.strip():
             self.messages.append({"role": "assistant", "content": resp.content})
-        if resp.tool_calls or not resp.content.strip():
+        if not resp.tool_calls and not resp.content.strip():
+            self.messages.append(note("cut", CUT_THINKING))
+        elif resp.tool_calls:
             cap = getattr(self.llm, "output_cap", lambda n: n)((getattr(self.llm, "extra", None) or {}).get("max_tokens") or 32_000)
             self.messages.append(note("cut", CUT_CALL.format(lines=max(20, min(500, cap // 60)))))
         else:
@@ -311,6 +447,15 @@ class Agent:
             with self.starting_threads():  # an interrupt waits until the snapshot is there
                 self.turns.end()
 
+    def _on_input(self, message):
+        if "pin_change" in message:
+            if self.events is not None:
+                self.events.emit("pins_changed", pins=list(message["pins"].values()))
+        else:
+            if self.run and self.run.verification and (message.get("added") or self.run.data["turn"] > 1):
+                self.run.verification.steer(typed_text(message))
+            self._start_skill(typed_text(message))
+
     def _start_skill(self, text: str) -> None:
         """The user has written /name: the instructions of that skill go along."""
         skill = self.skills.called(text) if self.skills is not None else None
@@ -327,10 +472,19 @@ class Agent:
             self.messages.append(note("undo", f"The user has taken back what your last turn changed. These files are as they were before it:\n{names}"))
         return done
 
+    def file_reverted(self, path: str) -> None:
+        """The user has put one file back as it was before this conversation changed it (U6f)."""
+        checkpoints.settle(path)
+        how = "it did not exist then, so it is gone now" if not Path(path).exists() else "read it again before you rely on it"
+        self.messages.append(note("undo", f"The user has put this file back as it was before this conversation changed it, {how}:\n{path}"))
+
     def rewind(self, count: int, text: str, files: bool = True, preview: bool = False) -> dict:
         """Go back to before the last `count` messages of the user, as if they had never been sent.
         text: the first of them, to be sure that the same one is meant. files: what was changed since
-        then goes, too. preview: only say what that would be. Raises ValueError."""
+        then goes, too. preview: only say what that would be. Raises ValueError.
+
+        A message that was added to a running turn has no snapshot of its own: going back to it
+        takes back only the conversation. Its turn keeps its record, so that it can still be undone."""
         begin = 2 if self.context.has_summary_prefix(self.messages) else 0
         starts = [i for i in range(begin, len(self.messages)) if self.messages[i]["role"] == "user" and not is_notice(self.messages[i])]
         if not 1 <= count <= len(starts):
@@ -338,17 +492,68 @@ class Agent:
         start = starts[-count]
         if typed_text(self.messages[start]) != quote(text):
             raise ValueError("the conversation is not as expected")
+        turns = sum(not self.messages[i].get("added") for i in starts[-count:])  # those that go as a whole
+        if self.messages[start].get("added"):
+            files = False
+            if preview:
+                return {"files": [], "kept": [], "commands": False, "known": True, "added": True}
         if preview:
-            return self.turns.describe_rewind(count) if self.turns is not None else {"files": [], "kept": [], "commands": False, "known": False}
-        done = self.turns.rewind(count, files) if self.turns is not None else {"files": [], "kept": []}
+            return self.turns.describe_rewind(turns) if self.turns is not None else {"files": [], "kept": [], "commands": False, "known": False}
+        done = self.turns.rewind(turns, files) if self.turns is not None else {"files": [], "kept": []}
+        before = constraints.current(self.messages)
         del self.messages[start:]
-        if self._todo is not None:  # the list as it was then
-            written = [c for m in self.messages for c in m.get("tool_calls") or () if c["function"]["name"] == "todo_write"]
-            self._todo._tasks = []
-            if written:
-                with contextlib.suppress(ValueError, TypeError):
-                    self._todo.execute(**json.loads(written[-1]["function"]["arguments"]))
+        if self.events is not None and before != constraints.current(self.messages):
+            self.events.emit("pins_changed", pins=list((constraints.current(self.messages) or {}).values()))
+        self.restore_tasks()  # the list as it was then
+        self.task = None
+        self.resumed = None  # the turn that broke off may be gone, and with it what there is to go on with
         return done
+
+    def restore_tasks(self) -> None:
+        """The task list, as the last todo_write in the conversation wrote it."""
+        if self._todo is None:
+            return
+        written = [c for m in self.messages for c in m.get("tool_calls") or () if c["function"]["name"] == "todo_write"]
+        self._todo._tasks = []
+        if written:
+            with contextlib.suppress(ValueError, TypeError):
+                self._todo.execute(**json.loads(written[-1]["function"]["arguments"]))
+
+    def recover(self, reason: str) -> list[str] | None:
+        """The program has stopped in the last turn (reason: "crashed"), or was closed in it ("closed").
+        Calls without a result get one, so that the conversation can go on, and the next message brings
+        a note of what happened. Returns the calls that did not finish, or None if there is nothing to go on
+        with: the turn had ended but for its last lines."""
+        last = next((i for i in range(len(self.messages) - 1, -1, -1) if not is_notice(self.messages[i])), None)
+        if last is None or (self.messages[last]["role"] == "assistant" and not self.messages[last].get("tool_calls")):
+            return None
+        calls: list[str] = []
+        asked = next((i for i in range(len(self.messages) - 1, -1, -1) if self.messages[i].get("tool_calls")), None)
+        if asked is not None:
+            end = asked + 1
+            while end < len(self.messages) and self.messages[end]["role"] == "tool":
+                end += 1
+            answered = {m.get("tool_call_id") for m in self.messages[asked + 1:end]}
+            missing = [c for c in self.messages[asked]["tool_calls"] if c["id"] not in answered]
+            self.messages[end:end] = [tool_message(c["id"], STOPPED) for c in missing]
+            calls = [_described(c) for c in missing]
+        why = "the program stopped unexpectedly" if reason == "crashed" else "the program was closed"
+        text = f"Your last turn did not finish: {why} while it ran."
+        if calls:
+            text += (" These calls were running, and may have done only part of their work, a command perhaps only half:\n"
+                     + "\n".join(f"- {c}" for c in calls))
+        self.resumed = text + ("\nCommands in the background have stopped, and so have servers they started. If you go on with "
+                               "the work, first look at the files it touched, then continue with the step that was not finished.")
+        return calls
+
+    def _progress(self, *, force=False) -> None:
+        """on_progress, if anything has changed since. An interrupt waits until the file is complete."""
+        now = (len(self.messages), id(self.messages[-1]) if self.messages else None)
+        if self.on_progress is None or (not force and now == self._kept):
+            return
+        self._kept = now
+        with self.starting_threads():
+            self.on_progress()
 
     def _turn(self, turn_start: dict, on_token, on_tool, on_reasoning) -> str:
         self.ended = "done"
@@ -356,68 +561,95 @@ class Agent:
         self._failures.clear()
         self._latest.clear()
         self._circles = 0
+        if self.resumed is not None:  # the turn before broke off, see recover()
+            self.messages.append(note("resumed", self.resumed))
+            self.resumed = None
         self.messages.append(turn_start)
-        self._start_skill(typed_text(turn_start))
-        self.compress()
+        self._on_input(turn_start)
+        self._progress()  # the user's message is not lost, whatever happens next
+        if self.run and self.run.verification:
+            from .verification import snapshot
+            self._checkpoint()
+            self.run.verification.initial = snapshot()
         if self.goal is not None:
             self.goal.begin_turn()
-        self._recall()
-        cuts, said = 0, []  # replies in a row that were cut off, and the text that is to be continued
+        if "pin_change" not in turn_start:
+            self._recall()
+        turn = Turn(self.max_rounds, Hooks(
+            prepare=self._prepare_request,
+            stream=lambda: self._stream(on_token, on_reasoning),
+            run_tools=lambda response: self._execute_response(response, on_tool),
+            cut_off=self._go_on_after_cut,
+            finish=lambda response: self._finish_response(response, turn_start)))
+        answer = turn.run()
+        self.ended = turn.status
+        return answer
 
-        for _ in range(self.max_rounds):
-            self._checkpoint()
-            self._deliver_background()
-            resp = self._ask(on_token, on_reasoning)
-            if self.events is not None:
-                self.events.emit("usage", **self._usage())
+    def _prepare_request(self) -> None:
+        """Before every request of a turn, also after a check sent the model back: make room
+        first, since that may take a minute, then take in what arrived meanwhile."""
+        self._checkpoint()
+        self.compress()
+        self._deliver_background()
+        self._deliver_messages()
+        self._progress()
 
-            if resp.cut_off:
-                cuts += 1
-                self._go_on_after_cut(resp)
-                said = [*said, resp.content] if not resp.tool_calls else []
-                if cuts <= MAX_CUTS:
-                    continue
-                self.ended = "cut_off"
-                return f"{''.join(said)}\n(stopped: {cuts} replies in a row reached the output limit)".strip()
-            cuts = 0
+    def _stream(self, on_token, on_reasoning):
+        response = self._ask(on_token, on_reasoning)
+        if self.run:
+            self.run.check()
+        if self.events is not None:
+            self.events.emit("usage", **self._usage(), **({"task": run_summary(self.task)} if self.run else {}))
+        return response
 
-            # no tool calls -> the model wants to stop. With an active goal an
-            # independent judge decides first; "not yet" sends it back to work
-            if not resp.tool_calls:
-                self.messages.append(resp.message)
-                if self._background_results_ready():
-                    continue  # delivered at the top of the loop
-                verdict = self._page_gate() or self._goal_gate()
-                if verdict is None:
-                    self._extract_memories(turn_start)
-                    return "".join(said) + resp.content
-                self.messages.append(note("check", verdict))
-                said = []
-                continue
+    def _finish_response(self, response, turn_start):
+        final = response.message
+        self.messages.append(final)
+        if self._background_results_ready():
+            return "background"
+        verification = self.run.verification if self.run else None
+        if verification:
+            self._deliver_messages()
+            if self.messages[-1] is not final:
+                return "retry"
+        verdict = self._page_gate()
+        if verdict is None:
+            if verification:
+                with purpose("goal check"):
+                    verdict = verification.gate(self, response.content)
+                self._deliver_messages()
+                if self.messages[-1] is not final:
+                    verification.report.update(status="pending", reason="")
+                    return "retry"
+                if verdict is None and verification.report["status"] != "met":
+                    return None
+            else:
+                verdict = self._goal_gate()
+        if verdict is not None:
+            self.messages.append(note("check", verdict))
+            return "retry"
+        self._extract_memories(turn_start)
+        return None
 
-            said = []
-            request = resp.message
-            try:
-                self.messages.append(request)
-                results = self._exec_tools(resp.tool_calls, on_tool)
-                for tc, result in zip(resp.tool_calls, results):
-                    self.messages.append(tool_message(tc.id, result))
-            except KeyboardInterrupt:
-                # Ctrl+C mid-execution would leave the assistant tool_calls
-                # message without replies, poisoning the next request; backfill
-                # unless it came before the append above: replies to calls the
-                # history does not contain would poison it just the same
-                if any(m is request for m in self.messages):
-                    self._answer_pending_tool_calls(resp.tool_calls)
-                raise
-            self._notice_failures(resp.tool_calls)
-            if self._goes_in_circles(resp.tool_calls):
-                self.ended = "circling"
-                return "(stopped: the same few calls again and again)"
-            self.compress()
+    def _verification_update(self):
+        self._progress(force=True)
+        if self.events:
+            self.events.emit("task_updated", task=run_summary(self.run.update()))
 
-        self.ended = "max_rounds"
-        return "(reached maximum tool-call rounds)"
+    def _execute_response(self, response, on_tool):
+        request = response.message
+        try:
+            self.messages.append(request)
+            if self.run:
+                self.run.begin_batch(response.tool_calls)
+            self._progress()
+            self._exec_tools(response.tool_calls, on_tool, record=True)
+        except (KeyboardInterrupt, Exception):
+            if any(m is request for m in self.messages):
+                self._answer_pending_tool_calls(response.tool_calls)
+            raise
+        self._notice_failures(response.tool_calls)
+        return self._goes_in_circles(response.tool_calls)
 
     def _announce(self, tc, on_tool) -> None:
         if self.events is not None:
@@ -427,7 +659,26 @@ class Agent:
 
     def _refusal(self, tc) -> str | None:
         """Hooks, then consent. A string is the result of a call that will not run."""
-        refusal = self._pre_hooks(tc) or self._permit(tc)
+        refusal = self.run.replay_guard(tc) if self.run else None
+        if not refusal and self.run and tc.name == "agent" and not AgentTool.only_research(tc.arguments):
+            refusal = "Managed tasks keep writes in the main session. Use read-only research or work directly."
+        if not refusal:
+            if self.writer and self.hooks and not self._skip_hooks() and not self.writer.acquire():
+                refusal = "Workspace busy. A hook may write to this directory."
+            else:
+                refusal = self._pre_hooks(tc) or self._permit(tc)
+        if not refusal and self.writer and tc.name not in Permission.READ_ONLY:
+            # Serialize writers across sessions, including shells in the background.
+            # Interactive sessions can briefly wait for an already approved command.
+            until = time.monotonic() + (0 if self.run or self.permission.mode != "review" else 3)
+            while not self.writer.acquire():
+                self._checkpoint()
+                if time.monotonic() >= until:
+                    refusal = "Workspace busy: another session is writing here. Read only, retry later or use a worktree."
+                    break
+                time.sleep(0.05)
+        if self.run and refusal:
+            self.run.record(tc, "denied")
         if refusal is not None:
             self._failures[_call_key(tc)] += 1
         if refusal is not None and self.events is not None:
@@ -443,10 +694,18 @@ class Agent:
         if self.turns is not None and self._may_change(tc):
             self.turns.changing()
         result = self._exec_tool(tc)
-        shown = {"attachments": public(result.attachments)} if isinstance(result, ToolResult) else {}
+        shown = {"attachments": public(result.attachments)} if isinstance(result, ToolResult) and result.attachments else {}
         if len(short := fit(result)) < len(result):
-            result = ToolResult(short, result.attachments) if shown else short
-        status = tool_status(tc.name, result)
+            result = (ToolResult(short, result.attachments, result.status, background_id=result.background_id,
+                                 exit_code=result.exit_code)
+                      if isinstance(result, ToolResult) else short)
+        if self.events is not None:
+            self.events.emit("tool_finished", call_id=tc.id, name=tc.name, status=tool_status(tc.name, result),
+                             result=result, duration_ms=int((time.monotonic() - began) * 1000), **shown)
+        return result
+
+    def _count_failure(self, tc, status) -> None:
+        """After a call that ran, on the turn's thread, in the model's order."""
         if tc.name in FILE_WRITERS and status == "ok":
             self._edited = True
         if status != "ok":
@@ -455,15 +714,11 @@ class Agent:
             self._failures.pop(_call_key(tc), None)
         else:
             self._failures.clear()  # something has changed, so what failed before may work now
-        if self.events is not None:
-            self.events.emit("tool_finished", call_id=tc.id, name=tc.name, status=status,
-                             result=result, duration_ms=int((time.monotonic() - began) * 1000), **shown)
-        return result
 
     def _may_change(self, tc) -> bool:
         if tc.name == "bash" and self.permission is not None and self.permission.only_looks(tc.arguments.get("command")):
             return False
-        return tc.name not in Permission.CHANGES_NOTHING and not _may_overlap(tc)
+        return tc.name not in Permission.CHANGES_NOTHING and not may_overlap(tc)
 
     def _notice_failures(self, tool_calls) -> None:
         """The same call that has failed the same way again and again will not work the next time either."""
@@ -491,26 +746,63 @@ class Agent:
     def _deliver_background(self) -> None:
         """Results of finished background tasks join the conversation here,
         between two model calls, where a user message is always valid."""
-        notices = self.background.collect() if self.background is not None else []
+        if self.background is None:
+            return
+        notices = self.background.collect(self.run.completed) if self.run else self.background.collect()
         if notices:
             self.messages.append(note("background", "\n\n".join(notices)))
+
+    def _deliver_messages(self) -> None:
+        """What the user has written meanwhile joins the turn here, where the results of
+        background commands join it too: after the tools, before the next model call. Only at
+        the end, so the cached beginning of the request stays the same. The words are the user's,
+        not a note, so that the reviewer, compaction and memory take them as such. "added": the
+        message does not begin a turn of its own, like attachments it stays here (attachments.to_api)."""
+        if self.incoming is None:
+            return
+        shield = self.events.uninterrupted() if self.events is not None else contextlib.nullcontext()
+        with shield:  # once taken, a message must get into the conversation
+            for sent in self.incoming():
+                opened = open_documents(sent["attachments"])
+                message = {**user_message(sent["text"], opened), "added": True, "source_id": sent["id"]}
+                if self.run:
+                    message["task_scope"] = self.run.data["id"]
+                try:
+                    if action := constraints.change(sent["text"], sent["id"]):
+                        constraints.apply(self.messages, message, action)
+                except ValueError as exc:
+                    if self.events is not None:
+                        self.events.emit("message_refused", id=sent["id"], text=sent["text"], attachments=public(opened),
+                                         reason=str(exc), model=self.llm.model)
+                    continue
+                self.messages.append(message)
+                if self.events is not None:
+                    self.events.emit("message_added", id=sent["id"], text=sent["text"],
+                                     **({"attachments": public(opened)} if opened else {}))
+                self._on_input(message)
+                # the way may be another one now: what came before does not count as going in circles
+                self._failures.clear()
+                self._latest.clear()
+                self._circles = 0
 
     def _background_results_ready(self) -> bool:
         """The model wants to stop: is there a result it has not seen?
 
         A goal cannot be judged while its evidence is still being produced,
-        and a one-shot run has no later turn, so both wait for running tasks
-        first. Otherwise the user gets control back and the result comes with
-        their next message. A plan is presented without waiting."""
+        so it waits for running tasks first. Otherwise the user gets control
+        back and the result comes with their next message. A plan is presented
+        without waiting."""
         if self.background is None or self.plan_mode:
             return False
-        if self.background.wait_at_end or (self.goal is not None and self.goal.active):
+        if self.run or (self.goal is not None and self.goal.active):
             self.background.wait_all()
         return bool(self.background.finished())
 
     def _page_gate(self) -> str | None:
         """Files were changed while a page of this computer was open in the browser: load
         it again. A string sends the model back to work, with the errors that are new."""
+        if self.run and (self.run.unattended or self.run.unknown):
+            return None
         if self.page_check is None or not self._edited or self.plan_mode or self._page_checks >= MAX_PAGE_CHECKS:
             return None
         self._edited = False
@@ -539,12 +831,19 @@ class Agent:
         before it go along as context, for follow-ups like "ok, do it". What was
         recalled for an earlier message is still in the conversation, so only
         what is new is added."""
+        if self.memory_status is not None and told(self.messages, "memory-status") is None:
+            self.messages.append(note("memory-status", self.memory_status))
         if self.memory is None:
             return
+        # A summary is transported as a user/assistant pair, but neither
+        # message came from the user. Keep it out of recall and extraction.
+        start = 2 if self.context.has_summary_prefix(self.messages) else 0
         recent = [
-            str(m["content"]) for m in self.messages
-            if m.get("role") == "user" and m.get("content") and not is_notice(m)
+            str(m["content"]) for m in self.messages[start:]
+            if m.get("role") == "user" and m.get("content") and not is_notice(m) and "pin_change" not in m
         ][-3:]
+        if not recent:
+            return
         try:
             with purpose("memory"):
                 self.memory.recall(recent[-1], self.llm, context="\n".join(recent[:-1]))
@@ -556,27 +855,34 @@ class Agent:
 
     def _extract_memories(self, turn_start: dict) -> None:
         """After a normal end of turn: offer this turn's dialogue to the memory."""
-        if self.memory is None or not self.memory.extract_enabled:
+        if "pin_change" in turn_start or (self.run and self.run.unattended) or self.memory is None or not self.memory.extract_enabled:
             return
         # find this turn's first message; compaction may have rewritten it away
         start = next((i for i in range(len(self.messages) - 1, -1, -1) if self.messages[i] is turn_start), None)
-        dialogue = self.messages[start:] if start is not None else self.messages[-12:]
+        if start is None:
+            after_summary = 2 if self.context.has_summary_prefix(self.messages) else 0
+            dialogue = [turn_start, *self.messages[after_summary:][-12:]]
+        else:
+            dialogue = self.messages[start:]
         try:
             with purpose("memory"):
                 self.memory.extract(dialogue, self.llm)
         except Exception as exc:  # noqa: BLE001 -- e.g. a disk error; the answer still stands
             self.memory.notify(f"memory extraction failed: {exc}")
 
+    def _skip_hooks(self):
+        return self.run and (self.run.unattended or self.run.unknown)
+
     def _pre_hooks(self, tc) -> str | None:
         """PreToolUse hooks, fired before consent. A string return blocks the
         call and becomes the tool result the model sees; None lets it through."""
-        if self.hooks is None:
+        if self.hooks is None or self._skip_hooks():
             return None
         return self.hooks.run_pre(tc.name, tc.arguments)
 
     def _post_hooks(self, tc, result: str):
         """PostToolUse hooks observe a finished call; they can never block."""
-        if self.hooks is not None:
+        if self.hooks is not None and not self._skip_hooks():
             self.hooks.run_post(tc.name, tc.arguments, result)
 
     def _permit(self, tc) -> str | None:
@@ -584,7 +890,7 @@ class Agent:
         refusal, returned as the tool result instead of executing."""
         # plan mode outranks consent, even --yes: while it's on nothing mutates
         if self.plan_mode and tc.name not in Permission.CHANGES_NOTHING:
-            if tc.name == "bash" and self.permission is not None and self.permission.reviewer is not None:
+            if tc.name == "bash" and self.permission is not None and self.permission.reviewer is not None and not self.permission.unattended:
                 return self.permission.check_plan_command(tc.arguments, self.review_history)
             if not (tc.name == "agent" and AgentTool.only_research(tc.arguments)):
                 return (
@@ -595,7 +901,15 @@ class Agent:
                 )
         if self.permission is None:
             return None
-        return self.permission.check(tc.name, tc.arguments, self.review_history)
+        # the user may change the file while the question is open: what was shown is then old
+        path = Path(tc.arguments["file_path"]).expanduser().resolve() \
+            if tc.name == "write_file" and isinstance(tc.arguments.get("file_path"), str) else None
+        before = digest(path) if path is not None else None
+        refusal = self.permission.check(tc.name, tc.arguments, self.review_history)
+        if refusal is None and path is not None and digest(path) != before:
+            return (f"Error: {tc.arguments['file_path']} changed while the approval was pending, so it was not written. "
+                    "Read it again and keep what changed.")
+        return refusal
 
     def review_history(self) -> list[dict]:
         """What the reviewer of auto mode may know about this conversation."""
@@ -604,9 +918,13 @@ class Agent:
 
     def _exec_tool(self, tc) -> str:
         """Execute a single tool call, returning the result string."""
+        if tc.name.startswith("mcp__"):
+            self.wait_mcp(tc.name)
         tool = self._tool_by_name.get(tc.name)
         if tool is None:
             return f"Error: unknown tool '{tc.name}'"
+        if tc.name in self.deferred:
+            self.load([tc.name])  # called without tool_search: it is in the history now, so it must be in the requests
         # validate arguments first so a TypeError raised *inside* the tool isn't
         # mislabelled as a bad-arguments error from the caller
         try:
@@ -619,62 +937,9 @@ class Agent:
         except Exception as e:  # noqa: BLE001
             return f"Error executing {tc.name}: {e}"
 
-    def _exec_tools(self, tool_calls, on_tool=None) -> list[str]:
-        """Run the calls of one reply and return their results in order."""
-        for tc in tool_calls:
-            self._announce(tc, on_tool)
-        # hooks and consent are settled up front on this thread: prompting
-        # from pool workers would interleave several prompts on one terminal
-        results = [self._refusal(tc) for tc in tool_calls]
-        self._exec_in_segments(tool_calls, [i for i, refusal in enumerate(results) if refusal is None], results)
-        return results
-
-    def _exec_in_segments(self, tool_calls, pending, results) -> None:
-        """Keep the model's order around every call that changes something.
-
-        [read, read, edit, bash, read] runs as (read | read), edit, bash, read:
-        consecutive read-only calls share the pool, anything else runs alone on
-        this thread, so `pip install` finishes before `pytest` starts and a
-        `cd` applies to the next command. PostToolUse hooks (a formatter, say)
-        fire before the next segment sees the files.
-        """
-        segments: list[list[int]] = []
-        for i in pending:
-            if segments and _may_overlap(tool_calls[i]) and _may_overlap(tool_calls[segments[-1][-1]]):
-                segments[-1].append(i)
-            else:
-                segments.append([i])
-        try:
-            for segment in segments:
-                if len(segment) == 1:
-                    results[segment[0]] = self._run_tool(tool_calls[segment[0]])
-                else:
-                    self._exec_pool(tool_calls, segment, results)
-                for i in segment:
-                    self._post_hooks(tool_calls[i], results[i])
-        except KeyboardInterrupt:
-            # earlier segments did happen: keep their real results, so the model
-            # does not redo them; chat() marks only the rest as interrupted
-            for tc, result in zip(tool_calls, results):
-                if result is not None:
-                    self.messages.append(tool_message(tc.id, result))
-            raise
-
-    def _exec_pool(self, tool_calls, indices, results) -> None:
-        """Run the given calls on worker threads and fill in their results."""
-        from .tools.bash import get_tracked_cwd, set_tracked_cwd
-
-        cwd = get_tracked_cwd()  # of this thread; a sub-agent starts where the conversation is
-
-        def run(i):
-            set_tracked_cwd(cwd)
-            return self._run_tool(tool_calls[i])
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-            with self.starting_threads():
-                futures = {i: pool.submit(run, i) for i in indices}
-            for i, future in futures.items():
-                results[i] = future.result()
+    def _exec_tools(self, tool_calls, on_tool=None, *, record=False) -> list[str]:
+        """Run the calls of one reply and return their results in order, see execution.py."""
+        return run_calls(self, tool_calls, on_tool, record=record)
 
     def _answer_pending_tool_calls(self, tool_calls):
         """Backfill a tool reply for every call that didn't get one.
@@ -712,9 +977,16 @@ class Agent:
             todo._tasks = []
 
 
-def _may_overlap(tc) -> bool:
-    """Can it run at the same time as its neighbours? If it changes nothing, also a sub-agent that only looks."""
-    return tc.name in PARALLEL_SAFE or (tc.name == "agent" and AgentTool.only_research(tc.arguments))
+def _described(call: dict) -> str:
+    """A call as the model wrote it, in one short line."""
+    name = call["function"]["name"]
+    try:
+        arguments = json.loads(call["function"]["arguments"])
+    except (ValueError, TypeError):
+        return name
+    what = next((arguments[k] for k in ("command", "file_path", "path", "url", "task") if isinstance(arguments, dict) and isinstance(arguments.get(k), str)), "")
+    what = " ".join(what.split())
+    return f"{name}: {what[:120]}" if what else name
 
 
 def _call_key(tc) -> tuple[str, str]:

@@ -2,12 +2,11 @@
 
 import json
 import subprocess
-import sys
 import threading
 
 import pytest
 
-from minicoder import Agent, Config, cli
+from minicoder import Agent, Config
 from minicoder import memory as memory_module
 from minicoder.demo import ScriptedLLM
 from minicoder.goal import GoalController
@@ -15,7 +14,7 @@ from minicoder.llm import LLMResponse
 from minicoder.memory import Memory, Record, dialogue_text, parse_frontmatter, project_id
 from minicoder.notes import is_note
 from minicoder.tools.agent import AgentTool
-from tests.conftest import repl_with
+from tests.conftest import build_agent
 
 
 class FakeLLM:
@@ -24,13 +23,12 @@ class FakeLLM:
     model = "fake"
     total_prompt_tokens = 0
     total_completion_tokens = 0
-    estimated_cost = None
 
     def __init__(self, *replies):
         self.replies = list(replies)
         self.prompts = []
 
-    def chat(self, messages, tools=None, on_token=None, on_reasoning=None):
+    def chat(self, messages, tools=None, on_token=None, on_reasoning=None, max_tokens=None):
         self.prompts.append(messages[-1]["content"])
         reply = self.replies.pop(0)
         if isinstance(reply, Exception):
@@ -49,6 +47,12 @@ def cand(name="prefers-tabs", type="user", scope="persistent",
 
 def extracted(*candidates):
     return json.dumps(list(candidates), ensure_ascii=False)
+
+
+@pytest.fixture(autouse=True)
+def choose(monkeypatch):
+    """These tests are about choosing: with memories this short, all of them would go along unchosen."""
+    monkeypatch.setattr(memory_module, "ALL_AT", 0)
 
 
 @pytest.fixture
@@ -410,7 +414,7 @@ def test_reset_drops_the_recall_but_keeps_the_memories(tmp_path):
     assert mem.last_recalled == [] and len(mem.records()) == 2
 
 
-# --- config and CLI ------------------------------------------------------------
+# --- config and the engine ------------------------------------------------------------
 
 def test_config_flag(monkeypatch):
     assert Config.from_env().memory is False
@@ -418,55 +422,25 @@ def test_config_flag(monkeypatch):
     assert Config.from_env().memory is True
 
 
-def _main(monkeypatch, argv):
-    monkeypatch.setenv("MINICODER_API_KEY", "test-key")
-    monkeypatch.setenv("MINICODER_MEMORY", "1")
-    monkeypatch.setattr(sys, "argv", ["minicoder", *argv])
-    monkeypatch.setattr(cli, "load_mcp_tools", list)
-    captured = {}
-    monkeypatch.setattr(cli, "_run_once", lambda agent, prompt: captured.setdefault("agent", agent))
-    monkeypatch.setattr(cli, "_repl", lambda agent, config: captured.setdefault("agent", agent))
-    cli.main()
-    return captured["agent"]
+def test_the_engine_also_extracts(monkeypatch):
+    assert build_agent(monkeypatch, MINICODER_MEMORY="1").memory.extract_enabled is True
 
 
-def test_one_shot_only_recalls_and_the_repl_also_extracts(monkeypatch):
-    assert _main(monkeypatch, ["-p", "hi"]).memory.extract_enabled is False
-    assert _main(monkeypatch, []).memory.extract_enabled is True
-
-
-def test_repl_memory_commands(monkeypatch, capsys, tmp_path):
+def test_remember_recall_and_forget(tmp_path):
+    """What /remember and /memory did, for a later place in the desktop (U7)."""
     mem = Memory(str(tmp_path), root=tmp_path / "m")
     llm = FakeLLM(
-        '{"name": "commit-language", "type": "project", "description": "Commit messages in Chinese"}',  # /remember
+        '{"name": "commit-language", "type": "project", "description": "Commit messages in Chinese"}',  # remember
         "[0]",                                     # recall for the question
         LLMResponse(content="修复：处理空列表"),   # the answer
         "[]",                                      # extraction
     )
     agent = Agent(llm=llm, tools=[], memory=mem)
-
-    repl_with(monkeypatch, agent, [
-        "/remember 这个项目的提交信息都用中文写",
-        "/memory",
-        "写一条提交信息",
-        "/memory recalled",
-        "/memory forget commit-language",
-        "/memory",
-        "quit",
-    ])
-    out = capsys.readouterr().out
-    assert "Remembered: commit-language (project, project)" in out
-    assert "commit-language (project): Commit messages in Chinese" in out
-    assert "  commit-language (project, project): Commit messages in Chinese" in out  # recalled
-    assert "Forgot: commit-language" in out
-    assert "project memories: 1" in out and "project memories: 0" in out
-    assert mem.records() == []
-
-
-def test_repl_memory_commands_when_off(monkeypatch, capsys):
-    agent = Agent(llm=ScriptedLLM([]), tools=[])
-    repl_with(monkeypatch, agent, ["/memory", "/remember x", "quit"])
-    assert capsys.readouterr().out.count("Memory is off") == 2
+    rec = mem.remember("这个项目的提交信息都用中文写", llm)
+    assert (rec.name, rec.type) == ("commit-language", "project")
+    agent.chat("写一条提交信息")
+    assert [r.name for r in mem.last_recalled] == ["commit-language"]
+    assert mem.forget("commit-language") and mem.records() == []
 
 
 def test_recall_targets_the_current_message(tmp_path):
@@ -489,3 +463,61 @@ def test_recall_targets_the_current_message(tmp_path):
 def test_keyword_fallback_ignores_earlier_messages(mem):
     _seed(mem)
     assert mem.recall("list 和 tuple 的区别", FakeLLM(OSError()), context="写一条提交信息") == []
+
+
+# -- U7: two switches, few memories, and what the model is told ------------------------------
+
+
+def test_few_memories_all_go_along_without_a_model_call(tmp_path, monkeypatch):
+    monkeypatch.setattr(memory_module, "ALL_AT", 4000)
+    mem = Memory(str(tmp_path), root=tmp_path / "m")
+    mem.user.write(Record("prefers-tabs", "user", "tabs", "用 tab 缩进。"))
+    mem.project.write(Record("uses-pnpm", "project", "pnpm", "这个项目用 pnpm，不用 npm。"))
+    llm = ScriptedLLM([])  # would raise if asked
+    assert [r.name for r in mem.recall("装依赖", llm)] == ["prefers-tabs", "uses-pnpm"]
+    first = mem.prompt()
+    assert "pnpm" in first and mem.prompt(first) == ""  # what went along once is not sent again
+
+
+@pytest.mark.parametrize(("user", "project", "stores"), [
+    (True, False, {"prefers-tabs": "user"}),
+    (False, True, {"prefers-tabs": "project", "uses-pnpm": "project"}),  # learned here, stays here
+    (True, True, {"prefers-tabs": "user", "uses-pnpm": "project"}),
+])
+def test_the_two_switches_decide_where_a_memory_goes(tmp_path, user, project, stores):
+    saved = []
+    mem = Memory(str(tmp_path), root=tmp_path / "m", user=user, project=project, on_saved=saved.append)
+    mem.extract(turn("记住", "好"), FakeLLM(extracted(cand(), cand("uses-pnpm", "project", body="用 pnpm", description="pnpm"))))
+    assert {r.name: r.store for r in saved} == stores
+    assert {r.name for r in mem.records()} == set(stores)
+
+
+def test_the_model_is_told_once_whether_it_has_a_memory(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(memory_module, "MEMORY_ROOT", tmp_path / "m")
+    off = build_agent(monkeypatch)
+    assert off.memory is None and "off" in off.memory_status
+    on = build_agent(monkeypatch, MINICODER_PROJECT_MEMORY="1")
+    assert on.memory.use_project and not on.memory.use_user and "this project" in on.memory_status
+    off.llm = ScriptedLLM([LLMResponse(content="a"), LLMResponse(content="b")])
+    off.chat("你有没有这个项目的记忆？")
+    off.chat("再问一次")
+    told = [m for m in off.messages if is_note(m, "memory-status")]
+    assert len(told) == 1 and off.messages.index(told[0]) == 1  # right after the first message, at the end
+
+
+def test_compaction_does_not_turn_generated_text_into_user_memory(mem):
+    _seed(mem)
+    llm = FakeLLM("[]", "[]")
+    agent = Agent(llm=llm, tools=[], memory=mem)
+    turn_start = {"role": "user", "content": "use tabs"}
+    agent.messages = [
+        {"role": "user", "content": agent.context._SUMMARY_MARKER + "\nsynthetic text"},
+        {"role": "assistant", "content": agent.context._SUMMARY_ACK},
+        {"role": "user", "content": "keep comments", "added": True},
+        {"role": "assistant", "content": "done"},
+    ]
+    agent._recall()
+    agent._extract_memories(turn_start)
+    assert len(llm.prompts) == 2 and all("synthetic text" not in p for p in llm.prompts)
+    assert "keep comments" in llm.prompts[0] and "USER: use tabs" in llm.prompts[1]

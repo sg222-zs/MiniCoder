@@ -10,7 +10,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from minicoder import mcp
-from minicoder.cli import _mcp
 from minicoder.permissions import Permission
 
 
@@ -293,11 +292,11 @@ def test_old_failure_cannot_poison_reconnected_client(server, tmp_path, capsys):
         old = pool.submit(tool.execute, text="old")
         assert entered.wait(5)
         settings.update(mode="normal", session="session-two")
-        _mcp("reconnect remote")
+        next(c for c in mcp._live_clients if c.name == "remote").reconnect()
         release.set()
         with pytest.raises(mcp.MCPError, match="HTTP 503"):
             old.result(timeout=5)
-    assert "Reconnected" in capsys.readouterr().out
+    assert next(c for c in mcp._live_clients if c.name == "remote").error is None
     assert tool._client.error is None
     assert tool.execute(text="new") == "new"
     initializations = [headers for request, headers in calls if request["method"] == "initialize"]
@@ -409,3 +408,36 @@ for line in sys.stdin:
     assert set(tools) == {"mcp__local__echo", "mcp__remote__echo"}
     assert tools["mcp__local__echo"].execute(text="local") == "local"
     assert tools["mcp__remote__echo"].execute(text="remote") == "remote"
+
+
+def test_background_discovery_only_waits_for_requested_server(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from minicoder.agent import Agent
+    from minicoder.demo import ScriptedLLM
+
+    config = tmp_path / "mcp.json"
+    config.write_text(json.dumps({"mcpServers": {n: {"url": "http://localhost"} for n in ("slow", "fast")}}))
+    gate = threading.Event()
+    def connect(entry):
+        if entry["name"] == "slow":
+            gate.wait(5)
+        client = SimpleNamespace(name=entry["name"], close=lambda: None)
+        client.tools = [mcp.MCPTool(client, {"name": "test"})]
+        return client
+
+    monkeypatch.setattr(mcp, "_start_server", connect)
+    monkeypatch.setattr(mcp, "_live_clients", [])
+    monkeypatch.setattr(mcp, "_servers", {})
+    pending = {}
+    tools, state = mcp.load_servers(None, config, pending=pending)
+    assert not tools and all(s["status"] == "connecting" for s in state)
+    agent = Agent(llm=ScriptedLLM([]), tools=[], connecting=pending)
+    try:
+        mcp.background(agent, pending, SimpleNamespace(emit=lambda *a, **kw: None), True)
+        assert agent.mcp_pending["fast"].wait(2)
+        assert "Loaded: mcp__fast__test" in agent._tool_by_name["tool_search"].execute("fast")
+        assert not agent.mcp_pending["slow"].is_set()
+    finally:
+        gate.set()
+        assert agent.mcp_pending["slow"].wait(2)

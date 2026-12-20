@@ -246,3 +246,14 @@ def test_path_comes_from_the_login_shell(tmp_path, monkeypatch):
     assert becomes("sleep 5") is None and time.monotonic() - began < 3
     monkeypatch.setenv("SHELL", str(tmp_path / "missing"))
     assert pipe.login_path() is None
+
+
+def test_browser_offers_fetch_unless_explicitly_disabled(clean, tmp_path):
+    clean.chdir(tmp_path)
+    settings.save({"browser": True})
+    assert used().web and settings.describe()["values"]["web"]
+    settings.save({"web": False})
+    settings.save({"mode": "auto"})
+    assert not used().web and used().browser
+    clean.setenv("MINICODER_WEB", "1")
+    assert used().web

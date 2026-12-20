@@ -13,6 +13,7 @@ can show what a conversation changed (changed_files).
 
 import base64
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -59,14 +60,23 @@ def _ensure_loaded() -> None:
     _stack.extend(_read(CHECKPOINTS_FILE))
 
 
+_sessions: Path | None = None  # where the stacks of sessions are; fixed once CHECKPOINTS_FILE is one of them
+
+
 def session_file(session_id: str) -> Path:
-    return CHECKPOINTS_FILE.parent / "checkpoints" / f"{session_id}.json"
+    return (_sessions or CHECKPOINTS_FILE.parent / "checkpoints") / f"{session_id}.json"
+
+
+def session_paths(session_id: str) -> list[Path]:
+    """What goes when the conversation is deleted, see session.delete_session()."""
+    return [session_file(session_id)]
 
 
 def use_session(session_id: str) -> None:
     """From now on this process records and undoes in the session's own stack."""
-    global CHECKPOINTS_FILE, _loaded
+    global CHECKPOINTS_FILE, _loaded, _sessions
     CHECKPOINTS_FILE = session_file(session_id)
+    _sessions = CHECKPOINTS_FILE.parent
     _stack.clear()
     _loaded = False
 
@@ -146,6 +156,23 @@ def undo() -> str:
         )
     _save()
     return msg
+
+
+def settle(path: str) -> None:
+    """The user has put this file back as it was (U6f): what is recorded of it becomes a change
+    from its bytes now to the same bytes. Undo then leaves it alone, and the diff of the session
+    has nothing of it. Not dropped: turns count their place in the stack (snapshots.py)."""
+    _ensure_loaded()
+    p = Path(path)
+    try:
+        now = p.read_bytes() if p.exists() else None
+    except OSError:
+        return
+    same = os.path.realpath(path)  # a worktree names its files from its own path, which may be a link
+    for c in _stack:
+        if c.path == path or os.path.realpath(c.path) == same:
+            c.prior = c.after = now
+    _save()
 
 
 def paths(since: int) -> list[str]:

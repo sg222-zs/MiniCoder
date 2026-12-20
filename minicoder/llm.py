@@ -9,26 +9,24 @@ etc.), use the LiteLLM backend which routes to 100+ providers through a
 single unified interface. Set MINICODER_PROVIDER=litellm.
 """
 
+from __future__ import annotations
+
 import contextlib
 import json
 import re
 import threading
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
-
-from openai import APIConnectionError, APIError, APITimeoutError, BadRequestError, OpenAI, RateLimitError
+from functools import cached_property
+from typing import TYPE_CHECKING
 
 from . import effort, limits, vision
-from .anthropic_api import AnthropicClient
 from .attachments import images, to_api
 from .context import _approx_tokens, estimate_tokens
 from .limits import ContextTooLong
 
-
-class BudgetExceededError(RuntimeError):
-    """No further provider call is allowed by the estimated-cost budget."""
-
+if TYPE_CHECKING:
+    from openai import BadRequestError
 
 _purpose = threading.local()
 FULL_EFFORT = ("chat", "sub-agents", "side question", "summary")  # the calls around them need not think for minutes
@@ -37,7 +35,7 @@ FULL_EFFORT = ("chat", "sub-agents", "side question", "summary")  # the calls ar
 @contextlib.contextmanager
 def purpose(name: str):
     """Model calls in this block are counted under `name`, not as the conversation: the
-    reviewer, the choice of memories and so on are extra, and the user should see what they cost."""
+    reviewer, the choice of memories and so on are extra, and the user should see how many tokens they take."""
     before = getattr(_purpose, "name", "chat")
     _purpose.name = name
     try:
@@ -64,6 +62,9 @@ class LLMResponse:
     # {"of": which service and model, and "blocks", "details" or "signatures"}
     thoughts: dict | None = None
     cut_off: bool = False  # it has reached max_tokens, so its end is missing
+    looped: bool = False  # stopped early: it said the same again and again, see looping()
+    # what the service searched for by itself, see LLM.server_search: {"id", "queries", "sources"}
+    searches: list[dict] = field(default_factory=list)
 
     @property
     def message(self) -> dict:
@@ -86,71 +87,30 @@ class LLMResponse:
             msg["reasoning_content"] = self.reasoning_content
         if self.thoughts:
             msg["thoughts"] = self.thoughts
+        if self.searches:
+            msg["searches"] = self.searches
         return msg
 
 
-# pricing per million tokens: (input, output) or (input, output, input from the cache).
-# Without the third the cache counts like any input, so the estimate is too high, never too low
-# sources: openai.com/api/pricing, api-docs.deepseek.com, platform.claude.com,
-#          platform.moonshot.ai, alibabacloud.com/help/en/model-studio
-_PRICING = {
-    # OpenAI - current flagships
-    "gpt-5.5": (5, 30),
-    "gpt-5.4": (2.5, 15),
-    "gpt-5.4-mini": (0.75, 4.5),
-    "gpt-5.4-nano": (0.2, 1.25),
-    "o4-mini": (1.1, 4.4, 0.275),
-    # OpenAI - previous gen (still widely used)
-    "gpt-4.1": (2, 8, 0.5),
-    "gpt-4.1-mini": (0.4, 1.6, 0.1),
-    "gpt-4.1-nano": (0.1, 0.4, 0.025),
-    "gpt-4o": (2.5, 10, 1.25),
-    "gpt-4o-mini": (0.15, 0.6, 0.075),
-    # DeepSeek, at peak hours. At other times it is half of this
-    "deepseek-flash": (0.3, 1.2, 0.006),
-    "deepseek-v4-flash": (0.3, 1.2, 0.006),
-    "deepseek-v4-pro": (1.32, 3.96, 0.044),
-    "deepseek-chat": (0.27, 1.10),
-    "deepseek-reasoner": (0.55, 2.19),
-    # Anthropic Claude
-    "claude-opus-4-6": (5, 25, 0.5),
-    "claude-sonnet-4-6": (3, 15, 0.3),
-    "claude-haiku-4-5": (1, 5, 0.1),
-    # Alibaba Qwen
-    "qwen3-max": (0.78, 3.9),
-    "qwen3-plus": (0.26, 0.78),
-    "qwen-max": (0.78, 3.9),
-    # MiniMax API
-    "MiniMax-M4": (0.80, 3.10),
-    # Moonshot Kimi
-    "kimi-k3": (3, 15),
-    "kimi-k2.5": (0.6, 3),
-}
-
-# same shape as the table above; entries here win over the built-ins
-PRICING_FILE = Path.home() / ".minicoder" / "pricing.json"
+LOOP_CHECK_EVERY, LOOP_MIN, LOOP_WINDOW, LOOP_SPAN, LOOP_TIMES = 2000, 8000, 200, 16000, 4
 
 
-def _load_pricing() -> dict:
-    """Built-in prices overlaid with the user's pricing.json, so a new model
-    or a price change lands without waiting for a release. A missing or
-    broken file just means the built-ins."""
-    pricing = dict(_PRICING)
-    try:
-        overrides = json.loads(PRICING_FILE.read_text(encoding="utf-8"))
-        pricing.update({m: (float(r[0]), float(r[1]), *map(float, r[2:3])) for m, r in overrides.items()})
-    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
-        pass
-    return pricing
+def looping(text: str) -> bool:
+    """Does it end in the same passage again and again? The last LOOP_WINDOW characters
+    LOOP_TIMES times within the last LOOP_SPAN. Thinking that goes round in circles does
+    not end by itself: it runs to the output limit, and a larger limit only costs more."""
+    if len(text) < LOOP_MIN:
+        return False
+    tail = text[-LOOP_WINDOW:]
+    return len(set(tail)) > 10 and text[-LOOP_SPAN:].count(tail) >= LOOP_TIMES
 
 
 def estimate_request(params: dict) -> tuple[int, int]:
-    """(input tokens, most output tokens) one request can bill, before sending.
+    """(input tokens, most output tokens) of one request, before sending.
 
     The input is the compactor's estimate plus the tool schemas, which are
-    billed as input on every call. The output is the configured cap: the real
-    length is unknown, and a budget has to assume the worst. Without a cap
-    only the input is counted.
+    sent along on every call. The output is the configured cap: the real
+    length is unknown. Without a cap only the input is counted.
     """
     input_tokens = estimate_tokens(params.get("messages") or [])
     if params.get("tools"):
@@ -209,6 +169,41 @@ def _suspects(messages: list[dict], new: set[str]) -> list[set[str]]:
     return []
 
 
+MAX_SOURCES = 8  # of one search, kept in the history
+
+
+def _plain(value) -> dict:
+    """Fields the openai package does not know come as dicts, or as its objects."""
+    if hasattr(value, "model_dump"):
+        value = value.model_dump()
+    return value if isinstance(value, dict) else {}
+
+
+def deepseek_search(call) -> dict | None:
+    """One finished search of deepseek_web_search, from its server_tool_calls."""
+    call = _plain(call)
+    if not call.get("id") or call.get("status") not in (None, "completed"):
+        return None
+    action = call.get("action") if isinstance(call.get("action"), dict) else {}
+    queries = [q for q in action.get("queries") or [action.get("query")] if isinstance(q, str) and q.strip()]
+    found = [s for s in call.get("sources") or () if isinstance(s, dict) and isinstance(s.get("url"), str)]
+    if isinstance(action.get("url"), str):  # a page it opened
+        found.insert(0, {"url": action["url"], "title": action.get("title") or action["url"]})
+    if not queries and not found:
+        return None
+    return {"id": str(call["id"]), "queries": queries,
+            "sources": [{"title": str(s.get("title") or s["url"]), "url": s["url"]} for s in found][:MAX_SOURCES]}
+
+
+def search_note(searches: list[dict]) -> str:
+    """For the model: what it searched for in a reply, and the pages it found."""
+    queries = [q for s in searches for q in s.get("queries") or ()]
+    sources = list({s["url"]: s for search in searches for s in search.get("sources") or ()}.values())[:MAX_SOURCES]
+    said = "; ".join(f"{s['title']} <{s['url']}>" for s in sources)
+    asked = ", ".join(json.dumps(q, ensure_ascii=False) for q in queries)
+    return f"[Searched the web while writing this ({asked or 'pages'}). Sources: {said or 'none'}]"
+
+
 class LLM:
     # on_images_hidden(model, reason): the model gets a text instead of pictures,
     # because it is "blind" or, with the service's own words, because of a picture
@@ -230,6 +225,11 @@ class LLM:
     _no_thoughts: frozenset[str] = frozenset()  # services that have refused them, see _with_thoughts()
     protocol = "openai"
     total_cached_tokens: int | None = None  # None: no service has reported it, so we do not know
+    # a search that the service runs itself, declared with the tools of the conversation, see
+    # searchsource.py. on_server_search(search): it has searched. on_server_search_lost(reason): it refused the tool
+    server_search: dict | None = None
+    on_server_search = None
+    on_server_search_lost = None
 
     def __init__(
         self,
@@ -238,7 +238,6 @@ class LLM:
         base_url: str | None = None,
         fallback_models: list[str] | tuple[str, ...] | None = None,
         on_fallback=None,
-        max_cost_usd: float | None = None,
         protocol: str = "openai",
         auth: str = "bearer",
         **kwargs,
@@ -247,14 +246,11 @@ class LLM:
         self.connect(api_key, base_url, protocol, auth)
         self.fallback_models = tuple(dict.fromkeys(m.strip() for m in fallback_models or () if m.strip()))
         self.on_fallback = on_fallback
-        self.max_cost_usd = max_cost_usd
         self.extra = kwargs  # temperature, max_tokens, etc.
         self.total_prompt_tokens = 0
         self.total_completion_tokens = 0
-        self._usage_by_model: dict[str, list[int]] = {}  # model -> prompt, completion, of the prompt cached
         self.usage_by_purpose: dict[str, dict[str, int]] = {}
         self._usage_lock = threading.Lock()
-        self._budget_lock = threading.RLock()
 
     def connect(self, api_key: str, base_url: str | None = None, protocol: str = "openai", auth: str = "bearer",
                 context: int | None = None) -> None:
@@ -262,93 +258,66 @@ class LLM:
         context: how much its models take, if the user has said so."""
         self.model_window = context or None
         self.protocol = protocol
-        if protocol == "anthropic":
-            self.client = AnthropicClient(api_key, base_url or "https://api.anthropic.com/v1", auth)
-        else:
-            headers = {"x-api-key": api_key} if auth == "x-api-key" else None
-            self.client = OpenAI(api_key=api_key, base_url=base_url, default_headers=headers)
+        self._connection = api_key, base_url, auth
+        self.__dict__.pop("client", None)
         # the same name may mean another model
         self._sees, self._told, self._accepted, self._limits = {}, frozenset(), frozenset(), {}
 
-    @property
-    def estimated_cost(self) -> float | None:
-        """Rough cost estimate in USD, using the model that served each call."""
-        usage = getattr(self, "_usage_by_model", None)
-        if usage is not None:
-            with self._usage_lock:
-                model_usage = [(model, *counts) for model, counts in usage.items()]
-                if not model_usage:
-                    model_usage = [(self.model, self.total_prompt_tokens, self.total_completion_tokens, 0)]
-        else:
-            # Keep lightweight LLM.__new__ embedders and older pickled objects valid.
-            model_usage = [(self.model, self.total_prompt_tokens, self.total_completion_tokens, 0)]
-        pricing = _load_pricing()
-        cost = 0.0
-        for model, prompt_tokens, completion_tokens, cached in model_usage:
-            if not prompt_tokens and not completion_tokens:
-                continue
-            rates = pricing.get(model)
-            if rates is None:
-                return None
-            input_rate, output_rate = rates[:2]
-            cached_rate = rates[2] if len(rates) > 2 else input_rate
-            cost += ((prompt_tokens - cached) * input_rate + cached * cached_rate + completion_tokens * output_rate) / 1_000_000
-        return cost
-
-    def _check_budget(self, params: dict | None = None):
-        """Refuse when the money is gone or, given the request about to be
-        sent, when its worst case would go past the budget."""
-        budget = getattr(self, "max_cost_usd", None)
-        if budget is None:
-            return
-        cost = self.estimated_cost
-        if cost is None:
-            if self.total_prompt_tokens or self.total_completion_tokens:
-                raise BudgetExceededError(
-                    f"Estimated-cost budget ${budget:.6f} cannot be checked because pricing "
-                    "is missing for recorded model usage; add the model to pricing.json."
-                )
-            return
-        if cost >= budget:
-            raise BudgetExceededError(
-                f"Estimated cost ${cost:.6f} has reached the budget ${budget:.6f}; no further model calls are allowed."
-            )
-        rates = _load_pricing().get(params["model"]) if params else None
-        if rates is None:
-            return  # no price, no estimate; the recorded usage is caught above next time
-        input_tokens, output_tokens = estimate_request(params)
-        upcoming = (input_tokens * rates[0] + output_tokens * rates[1]) / 1_000_000
-        if cost + upcoming > budget:
-            raise BudgetExceededError(
-                f"Request not sent: it could cost up to ${upcoming:.6f} (~{input_tokens} input tokens, "
-                f"at most {output_tokens} output tokens on {params['model']}), and with ${cost:.6f} already "
-                f"spent that would exceed the budget ${budget:.6f}. Raise MINICODER_MAX_COST_USD "
-                "or lower MINICODER_MAX_TOKENS."
-            )
+    @cached_property
+    def client(self):
+        api_key, base_url, auth = self._connection
+        if self.protocol == "anthropic":
+            from .anthropic_api import AnthropicClient
+            return AnthropicClient(api_key, base_url or "https://api.anthropic.com/v1", auth)
+        from openai import OpenAI
+        headers = {"x-api-key": api_key} if auth == "x-api-key" else None
+        return OpenAI(api_key=api_key, base_url=base_url, default_headers=headers)
 
     @staticmethod
     def _is_transient_error(exc: Exception) -> bool:
+        from openai import APIConnectionError, APIError, APITimeoutError, RateLimitError
+
         if isinstance(exc, (RateLimitError, APITimeoutError, APIConnectionError)):
             return True
         return isinstance(exc, APIError) and (getattr(exc, "status_code", None) or 0) >= 500
 
     def _create_stream(self, params: dict):
         """Create one stream, adapting only parameters the provider names in a 400."""
+        from openai import BadRequestError
+
         while True:
             try:
                 return self._call_with_retry(params)
             except BadRequestError as e:
-                if self._learn_limit(params, e) or self._learn_effort(params, e) or _adapt_rejected_param(params, e):
+                if (self._learn_limit(params, e) or self._learn_effort(params, e) or self._drop_server_search(params, e)
+                        or _adapt_rejected_param(params, e)):
                     continue
                 if "stream_options" not in params:
                     raise
                 params.pop("stream_options")
 
+    def _drop_server_search(self, params: dict, exc: BadRequestError) -> bool:
+        """The service does not run the search tool after all: for this model, say, or since it
+        was tried. The conversation goes on without it, and web_fetch is still there."""
+        tool = self.server_search
+        if tool is None or not any(t is tool for t in params.get("tools") or ()):
+            return False
+        text = str(exc).lower()
+        if not any(word in text for word in ("tool", "web_search", str(tool.get("type")))):
+            return False
+        params["tools"] = [t for t in params["tools"] if t is not tool]
+        self.server_search = None
+        if self.on_server_search_lost is not None:
+            self.on_server_search_lost(" ".join(str(exc).split())[:300])
+        return True
+
     # -- sizes ---------------------------------------------------------------------
 
     def _key(self, model: str) -> str:
         """Under what name something about a model is remembered: another service may have another one."""
-        endpoint = getattr(self, "base_url", None) or getattr(getattr(self, "client", None), "base_url", None)
+        endpoint = getattr(self, "base_url", None) or getattr(self.__dict__.get("client"), "base_url", None)
+        if not endpoint and hasattr(self, "_connection"):
+            endpoint = self._connection[1] or ("https://api.anthropic.com/v1" if self.protocol == "anthropic" else "https://api.openai.com/v1")
         return limits.key_of(str(endpoint or ""), model)
 
     def _known(self, model: str) -> dict:
@@ -361,12 +330,15 @@ class LLM:
         sizes = [n for n in (self.window, self.model_window, self._known(model or self.model).get("context")) if n]
         return min(sizes) if sizes else None
 
-    def output_cap(self, wanted: int, model: str | None = None) -> int:
+    def output_cap(self, wanted: int, model: str | None = None, prompt: int | None = None) -> int:
         """Compaction begins when 80% of the context are full, see context.py, so the
-        other 20% are what a reply can always have."""
+        other 20% are what a reply can always have. A shorter request (prompt: its
+        estimated input) may use what is left of the window: an independent check
+        of a few thousand tokens must not be cut off in a small window."""
         model = model or self.model
         window = self.context_window(model)
-        return min(n for n in (wanted, self._known(model).get("output"), window and window // 5) if n)
+        room = window and max(window // 5, window - int((prompt or window) * 1.2) - 256)
+        return min(n for n in (wanted, self._known(model).get("output"), room) if n)
 
     def _learn_limit(self, params: dict, exc: BadRequestError) -> bool:
         """Was the request refused because of a size? True: it asked for too long a reply,
@@ -447,11 +419,18 @@ class LLM:
     def _with_thoughts(self, messages: list[dict], model: str) -> list[dict]:
         """Some services want more back than the text of the thinking, above all between the calls of
         one turn: Anthropic its signed blocks, OpenRouter `reasoning_details`, and Gemini a signature
-        with each call. Only who has written them can read them, so nobody else gets them."""
-        if not any("thoughts" in m for m in messages):
+        with each call. Only who has written them can read them, so nobody else gets them.
+
+        What the service searched for by itself is gone after the request, at DeepSeek: "only
+        the answer text" goes on. So the model would later deny that it has searched at all.
+        A line at the end of its reply keeps what it searched for and where it looked."""
+        if not any("thoughts" in m or "searches" in m for m in messages):
             return messages
         source, out = self._source(model), []
         for message in messages:
+            if searches := message.get("searches"):
+                message = {k: v for k, v in message.items() if k != "searches"}
+                message["content"] = f"{message.get('content') or ''}\n\n{search_note(searches)}".strip()
             if thoughts := message.get("thoughts"):
                 message = {k: v for k, v in message.items() if k != "thoughts"}
                 if thoughts["of"] == source and source not in self._no_thoughts:
@@ -483,6 +462,8 @@ class LLM:
 
     def _read_number(self, model: str) -> bool | None:
         """None: it names another number, so it has misread or made one up."""
+        from openai import BadRequestError
+
         messages, number = vision.question()
         params = {"model": model, "messages": messages, "stream": True, **self.extra, "stream_options": {"include_usage": True}}
         try:
@@ -498,6 +479,8 @@ class LLM:
         A picture the service rejects (damaged, too many pixels) would make it
         reject every later request too, since the history is sent again each
         time. So the new ones are taken out, for good, and the request is repeated."""
+        from openai import BadRequestError
+
         model = params["model"]
         blind = any(map(images, messages)) and not self.can_see(model)
         params["messages"], sent = to_api(messages, blind)
@@ -536,18 +519,23 @@ class LLM:
         on_reasoning=None,
         max_tokens: int | None = None,
     ) -> LLMResponse:
-        """Stream one response, enforcing the optional estimated-cost budget.
+        """Stream one response.
         max_tokens: how long this one may be, instead of the usual limit."""
-        if getattr(self, "max_cost_usd", None) is None:
-            return self._chat(messages, tools, on_token, on_reasoning, max_tokens)
-        lock = getattr(self, "_budget_lock", None)
-        if lock is None:
-            lock = self._budget_lock = threading.RLock()
-        # A shared LLM may serve several sub-agents. Keep the check, request and
-        # usage accounting in one critical section when a budget is configured.
-        with lock:
-            self._check_budget()
-            return self._chat(messages, tools, on_token, on_reasoning, max_tokens)
+        budget = getattr(self, "task_budget", None)
+        if budget:
+            budget.check()
+            remaining = budget.settings["max_tokens"] - budget.data["tokens"]
+            estimated, _ = estimate_request({"messages": messages, "tools": tools})
+            if estimated >= remaining:
+                from .runs import RunLimit
+                raise RunLimit("Estimated request exceeds remaining task token budget")
+            max_tokens = min(max_tokens or self.extra.get("max_tokens") or remaining, remaining - estimated)
+        response = self._chat(messages, tools, on_token, on_reasoning, max_tokens)
+        if budget and not response.prompt_tokens and not response.completion_tokens:
+            # A missing usage report must not silently buy unlimited requests.
+            budget.unmetered = True
+            budget.check()
+        return response
 
     def _chat(
         self,
@@ -563,6 +551,8 @@ class LLM:
         models. What has to go along with the following requests is kept:
         reasoning_content for DeepSeek and Kimi, for others see _with_thoughts().
         """
+        from openai import APIConnectionError, APIError, APITimeoutError, RateLimitError
+
         models = (self.model, *(m for m in self.fallback_models if m != self.model))
         last_err = None
         for model_index, model in enumerate(models):
@@ -575,9 +565,11 @@ class LLM:
             }
             if tools:
                 params["tools"] = tools
+                if self.server_search is not None and getattr(_purpose, "name", "chat") == "chat":
+                    params["tools"] = [*tools, self.server_search]
             params.update(self._thinking(model))
             if wanted := max_tokens or params.get("max_tokens"):
-                params["max_tokens"] = self.output_cap(wanted, model)
+                params["max_tokens"] = self.output_cap(wanted, model, estimate_request(params)[0])
 
             try:
                 stream = self._open_stream(params, self._with_thoughts(messages, model))
@@ -594,7 +586,7 @@ class LLM:
                 self.on_fallback(model)
             for attempt in range(3):
                 try:
-                    return self._drain(stream, on_token, on_reasoning, model=model)
+                    return self._drain(stream, on_token, on_reasoning, model=model, asked=estimate_request(params)[0])
                 except (RateLimitError, APITimeoutError, APIConnectionError) as e:
                     last_err = e
                 except APIError as e:
@@ -611,8 +603,8 @@ class LLM:
             raise last_err
         raise last_err
 
-    def _drain(self, stream, on_token, on_reasoning, model: str | None = None) -> LLMResponse:
-        """Consume one stream into an LLMResponse."""
+    def _drain(self, stream, on_token, on_reasoning, model: str | None = None, asked: int = 0) -> LLMResponse:
+        """Consume one stream into an LLMResponse. asked: the estimated input, for a stream stopped early."""
         content_parts: list[str] = []
         reasoning_parts: list[str] | None = None
         blocks, details, signatures, said = [], [], {}, 0
@@ -620,6 +612,8 @@ class LLM:
         prompt_tok = 0
         completion_tok = 0
         cached = finish = None
+        looped, checked, thought = False, 0, 0
+        searches: dict[str, dict] = {}
 
         for chunk in stream:
             # usage info comes in the final chunk; getattr-style reads stay safe
@@ -646,9 +640,21 @@ class LLM:
                 if reasoning_parts is None:
                     reasoning_parts = []
                 reasoning_parts.append(reasoning_content)
+                thought += len(reasoning_content)
             reasoning = reasoning_content or getattr(delta, "reasoning", None)
             if reasoning and on_reasoning:
                 on_reasoning(reasoning)
+
+            # searches that the service has made: DeepSeek's server_tool_calls, or what anthropic_api.py found
+            found_searches = [deepseek_search(call) for step in getattr(delta, "server_tool_calls", None) or ()
+                              for call in _plain(step).get("calls") or ()]
+            if search := getattr(delta, "server_search", None):
+                found_searches.append(search)
+            for search in found_searches:
+                if search and search["id"] not in searches:
+                    searches[search["id"]] = search
+                    if self.on_server_search is not None:
+                        self.on_server_search(search)
 
             if block := getattr(delta, "thinking_block", None):  # see anthropic_api.py
                 blocks.append({"at": said, "block": block})
@@ -662,6 +668,14 @@ class LLM:
                 said += len(delta.content)
                 if on_token:
                     on_token(delta.content)
+
+            # a reply that repeats itself would go on until max_tokens, minutes and many tokens later
+            grown = said + thought
+            if grown >= checked + LOOP_CHECK_EVERY:
+                checked = grown
+                if looping("".join(reasoning_parts or ())) or looping("".join(content_parts)):
+                    looped, finish = True, "length"
+                    break
 
             # accumulate tool calls across chunks
             if getattr(delta, "tool_calls", None):
@@ -689,6 +703,12 @@ class LLM:
                 args = {}
             parsed.append(ToolCall(id=raw["id"], name=raw["name"], arguments=args))
 
+        if looped:
+            with contextlib.suppress(Exception):
+                stream.close()  # the service stops generating, and no usage comes: count it ourselves
+            from .context import _approx_tokens
+            prompt_tok = prompt_tok or asked
+            completion_tok = completion_tok or _approx_tokens("".join(reasoning_parts or ()) + "".join(content_parts)) or 1
         self._count(model or self.model, prompt_tok, completion_tok, cached)
         kept = {"blocks": blocks, "details": details, "signatures": {tc_map[i]["id"]: extra for i, extra in signatures.items()}}
         kept = {name: value for name, value in kept.items() if value}
@@ -703,6 +723,8 @@ class LLM:
             ),
             thoughts={"of": self._source(model or self.model), **kept} if kept else None,
             cut_off=finish == "length",
+            looped=looped,
+            searches=list(searches.values()),
         )
 
     def _count(self, model: str, prompt: int, completion: int, cached: int | None) -> None:
@@ -711,10 +733,6 @@ class LLM:
             self.total_completion_tokens += completion
             if cached is not None:
                 self.total_cached_tokens = (self.total_cached_tokens or 0) + cached
-            if hasattr(self, "_usage_by_model"):
-                usage = self._usage_by_model.setdefault(model, [0, 0, 0])
-                for i, n in enumerate((prompt, completion, cached or 0)):
-                    usage[i] += n
             if hasattr(self, "usage_by_purpose"):
                 usage = self.usage_by_purpose.setdefault(getattr(_purpose, "name", "chat"), {"calls": 0, "prompt": 0, "completion": 0})
                 for name, n in (("calls", 1), ("prompt", prompt), ("completion", completion)):
@@ -725,11 +743,10 @@ class LLM:
 
     def _call_with_retry(self, params: dict, max_retries: int = 3):
         """Retry on transient errors with exponential backoff."""
+        from openai import APIConnectionError, APIError, APITimeoutError, RateLimitError
+
         for attempt in range(max_retries):
             try:
-                # here rather than in chat(): params names the model that will
-                # actually serve the call, including a fallback with its own price
-                self._check_budget(params)
                 return self.client.chat.completions.create(**params)
             except (RateLimitError, APITimeoutError, APIConnectionError):
                 if attempt == max_retries - 1:
@@ -765,7 +782,6 @@ class LiteLLM(LLM):
         base_url: str | None = None,
         fallback_models: list[str] | tuple[str, ...] | None = None,
         on_fallback=None,
-        max_cost_usd: float | None = None,
         **kwargs,
     ):
         # skip LLM.__init__ which creates an OpenAI client
@@ -774,14 +790,11 @@ class LiteLLM(LLM):
         self.base_url = base_url
         self.fallback_models = tuple(dict.fromkeys(m.strip() for m in fallback_models or () if m.strip()))
         self.on_fallback = on_fallback
-        self.max_cost_usd = max_cost_usd
         self.extra = kwargs
         self.total_prompt_tokens = 0
         self.total_completion_tokens = 0
-        self._usage_by_model: dict[str, list[int]] = {}  # model -> prompt, completion, of the prompt cached
         self.usage_by_purpose: dict[str, dict[str, int]] = {}
         self._usage_lock = threading.Lock()
-        self._budget_lock = threading.RLock()
 
     @staticmethod
     def _is_transient_error(exc: Exception) -> bool:
@@ -803,9 +816,6 @@ class LiteLLM(LLM):
 
         for attempt in range(max_retries):
             try:
-                # here rather than in chat(): params names the model that will
-                # actually serve the call, including a fallback with its own price
-                self._check_budget(params)
                 return litellm.completion(**params)
             except Exception as e:
                 if self._is_transient_error(e) and attempt < max_retries - 1:

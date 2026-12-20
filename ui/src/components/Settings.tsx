@@ -4,19 +4,24 @@ import type { Document, PermissionRules, RuleKind, SettingValues } from "../prot
 import { app, explain, useApp, type Prefs, type SettingsPage } from "../store.ts";
 import { describeRule } from "../tools.ts";
 import { Dialog, Icon, type IconName } from "./bits.tsx";
+import { McpServers, Skills } from "./Extensions.tsx";
 import { Providers } from "./Providers.tsx";
 
-const SWITCHES: [Exclude<keyof SettingValues, "mode" | "max_context">, string, string][] = [
-  ["web", "联网", "让它打开网页。每个新网站第一次都会先问你"],
+const SWITCHES: [Exclude<keyof SettingValues, "mode" | "max_context" | "efforts" | "disabled_skills">, string, string][] = [
+  ["web", "联网", "在后台读取公开网页，访问新网站时遵循权限设置"],
   ["browser", "浏览器", "用电脑上的 Chrome 或 Edge 打开和操作网页，适合检查你正在做的网站。登录状态和你平时的浏览器分开，外部网站先问你"],
   ["browser_check", "改完自动检查网页", "改了代码以后重新加载打开着的本机网页，有新的报错就让它接着修"],
-  ["memory", "跨对话记忆", "记住你的偏好和项目的约定，下次对话时用上"],
+
+  ["memory", "记住我的偏好", "记住你的习惯和要求，所有项目都会用上。项目自己的约定在项目设置里打开"],
   ["skills", "技能", "做法固定的任务按步骤来，比如 /commit 和 /init。也使用 ~/.minicoder/skills 和项目里的技能"],
   ["background", "后台命令", "长时间的命令放到后台，不占住对话"],
   ["code_search", "代码检索", "按相关程度搜索代码，适合大的仓库"],
 ];
 
-const PAGES: [SettingsPage, string, IconName][] = [["models", "模型供应商", "cube"], ["permissions", "权限", "shield"], ["behaviour", "行为", "bolt"], ["rules", "规则", "book"], ["look", "界面", "look"]];
+const PAGES: [SettingsPage, string, IconName][] = [
+  ["models", "模型供应商", "cube"], ["permissions", "权限", "shield"], ["behaviour", "行为", "bolt"], ["mcp", "MCP 服务器", "box"], ["skills", "技能", "plan"],
+  ["rules", "规则", "book"], ["look", "界面", "look"],
+];
 
 const TINTS: [Prefs["tint"], string][] = [["graphite", "石墨"], ["sand", "暖沙"], ["ocean", "海蓝"], ["pine", "松绿"]];
 
@@ -59,12 +64,33 @@ export function Settings() {
               <Choice label={t`上下文长度`} value={String(values.max_context)} disabled={Boolean(fixed.max_context)} onChoose={(tokens) => save({ max_context: Number(tokens) })}
                 options={[...new Set([128_000, 256_000, 512_000, 1_000_000, values.max_context])].sort((a, b) => a - b).map((n) => [String(n), n < 1_000_000 ? `${Math.round(n / 1000)}K` : `${n / 1_000_000}M`])} />
             </Field>
-            {SWITCHES.filter(([name]) => name !== "browser_check" || values.browser).map(([name, label, text]) => (
+            {values.web && <Field label={t`搜索服务`} hint={from("search") ?? t`“自动”用模型供应商的搜索，它有没有，看供应商卡片。也可以设置 TAVILY_API_KEY 或 MINICODER_SEARXNG_URL 后重启，改用 Tavily 或 SearXNG。关闭搜索仍可读取已知网址。`}>
+              <Choice label={t`搜索服务`} value={values.search ?? "auto"} disabled={Boolean(fixed.search)}
+                options={[["auto", t`自动`], ["off", t`关闭`], ...[...new Set([...(settings.searchAvailable ?? []), values.search])].filter((v): v is string => !!v && v !== "off" && v !== "auto").map((v): [string, string] => [v, v === "tavily" ? "Tavily" : "SearXNG"])]}
+                onChoose={(search) => save({ search })} />
+            </Field>}
+            <Field label={t`浏览器打开方式`} hint={from("browser_window") ?? t`内部仅在侧栏显示，外部使用独立窗口。关闭所有浏览器页面后生效。`}>
+              <Choice label={t`浏览器打开方式`} value={values.browser_window ? "external" : "internal"} disabled={Boolean(fixed.browser_window)}
+                options={[["internal", t`内部打开`], ["external", t`外部打开`]]} onChoose={(mode) => save({ browser_window: mode === "external" })} />
+            </Field>
+            {SWITCHES.filter(([name]) => !name.startsWith("browser_") || values.browser).map(([name, label, text]) => (
               <label key={name} className="switch">
                 <span>{t(label)}<small>{from(name) ?? t(text)}</small></span>
                 <input type="checkbox" role="switch" checked={Boolean(values[name])} disabled={Boolean(fixed[name])} onChange={(e) => save({ [name]: e.target.checked })} />
               </label>
             ))}
+          </>
+        )}
+        {page === "mcp" && (
+          <>
+            <header><div><h2>{t`MCP 服务器`}</h2><p>{t`让模型用别的程序提供的工具，比如 GitHub、数据库、设计稿。工具的说明会占用每次请求的 token，用不上的可以关掉`}</p></div></header>
+            <McpServers attempt={attempt} />
+          </>
+        )}
+        {page === "skills" && (
+          <>
+            <header><div><h2>{t`技能`}</h2><p>{t`写好的做法，模型遇到合适的任务时才读全文。系统提示词里每个技能只占一行`}</p></div></header>
+            <Skills attempt={attempt} on={values.skills} />
           </>
         )}
         {page === "rules" && (

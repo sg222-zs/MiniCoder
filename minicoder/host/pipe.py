@@ -1,8 +1,7 @@
 """minicoder-host: the protocol of sessions.py on stdin and stdout, as JSON lines.
 
-For a window that starts us as a child process. Compared with the web server
-there is no port, so no other program and no website can reach us, and there
-is no token to keep.
+For the desktop window, which starts us as a child process. There is no port,
+so no other program and no website can reach us, and there is no token to keep.
 
 The end of stdin means that the window is gone, however it ended: the system
 closes the pipe even if it was killed. All conversations are then stopped and
@@ -50,7 +49,7 @@ async def serve(reader, writer, host: Host | None = None) -> None:
             lines.put_nowait(None)
 
     threading.Thread(target=read, name="stdin", daemon=True).start()
-    client = Client(host, send, local=True)
+    client = Client(host, send)
     updates = asyncio.create_task(client.run())
     try:
         while (line := await lines.get()) is not None:

@@ -135,67 +135,21 @@ def test_list_sessions():
     assert isinstance(sessions, list)
 
 
-# --- Cost estimation ---
+# --- The size of a request ---
 
-def test_cost_estimation_known_model():
-    from minicoder.llm import LLM
-    llm = LLM.__new__(LLM)
-    llm.model = "gpt-5.4"
-    llm.total_prompt_tokens = 1_000_000
-    llm.total_completion_tokens = 500_000
-    cost = llm.estimated_cost
-    assert cost is not None
-    assert cost == 2.5 + 7.5  # $2.5/M in + $15/M out * 0.5M
-
-def test_cost_estimation_kimi_k3():
-    from minicoder.llm import LLM
-    llm = LLM.__new__(LLM)
-    llm.model = "kimi-k3"
-    llm.total_prompt_tokens = 1_000_000
-    llm.total_completion_tokens = 500_000
-    cost = llm.estimated_cost
-    assert cost is not None
-    assert cost == 3.0 + 7.5  # $3/M in + $15/M out * 0.5M
-
-
-def test_cost_estimation_unknown_model():
-    from minicoder.llm import LLM
-    llm = LLM.__new__(LLM)
-    llm.model = "some-custom-model"
-    llm.total_prompt_tokens = 1000
-    llm.total_completion_tokens = 500
-    assert llm.estimated_cost is None
-
-
-def _llm_at(model, prompt_tokens=1_000_000, completion_tokens=500_000):
-    from minicoder.llm import LLM
-    llm = LLM.__new__(LLM)
-    llm.model = model
-    llm.total_prompt_tokens = prompt_tokens
-    llm.total_completion_tokens = completion_tokens
-    return llm
-
-
-def test_pricing_json_overrides_and_extends_the_builtin_table(monkeypatch, tmp_path):
-    from minicoder import llm as llm_module
-    custom = tmp_path / "pricing.json"
-    custom.write_text(
-        json.dumps({"gpt-5.4": [100, 200], "my-own-model": [1, 2]}), encoding="utf-8"
-    )
-    monkeypatch.setattr(llm_module, "PRICING_FILE", custom)
-
-    assert _llm_at("gpt-5.4").estimated_cost == 100 + 100  # the override wins over (2.5, 15)
-    assert _llm_at("my-own-model").estimated_cost == 1 + 1  # a model the built-ins never heard of
-
-
-@pytest.mark.parametrize("content", ["{not json", '{"gpt-5.4": "cheap"}', '[1, 2]'])
-def test_a_broken_pricing_json_falls_back_to_the_builtin_table(monkeypatch, tmp_path, content):
-    from minicoder import llm as llm_module
-    broken = tmp_path / "pricing.json"
-    broken.write_text(content, encoding="utf-8")
-    monkeypatch.setattr(llm_module, "PRICING_FILE", broken)
-
-    assert _llm_at("gpt-5.4").estimated_cost == 2.5 + 7.5
+def test_request_estimate_counts_messages_tool_schemas_and_the_output_cap():
+    from minicoder.context import estimate_tokens
+    from minicoder.llm import estimate_request
+    hi = [{"role": "user", "content": "hi"}]
+    tools = [{"type": "function", "function": {"name": "bash", "description": "run a command " * 50}}]
+    bare, _ = estimate_request({"messages": hi})
+    with_tools, cap = estimate_request({"messages": hi, "tools": tools, "max_tokens": 1000})
+    assert bare == estimate_tokens(hi)
+    assert with_tools > bare + 100
+    assert cap == 1000
+    # the name _adapt_rejected_param switches to for newer OpenAI models
+    assert estimate_request({"messages": hi, "max_completion_tokens": 7})[1] == 7
+    assert estimate_request({"messages": hi})[1] == 0
 
 
 # --- Changed files tracking ---
@@ -951,7 +905,7 @@ class TestModelFallback:
         ]
         assert "fallback_models" not in llm.extra
         assert "on_fallback" not in llm.extra
-        assert llm.estimated_cost == pytest.approx((7 * 0.15 + 2 * 0.6) / 1_000_000)
+        assert (llm.total_prompt_tokens, llm.total_completion_tokens) == (7, 2)
 
     @staticmethod
     def _good_stream():

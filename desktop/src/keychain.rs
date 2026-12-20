@@ -1,5 +1,5 @@
-//! The API keys, in the keychain of the system: Keychain on macOS, Credential Manager
-//! on Windows, and on Linux what offers the Secret Service (GNOME Keyring, KWallet).
+//! The API keys, in the keychain of the system: Credential Manager on Windows, and on
+//! Linux what offers the Secret Service (GNOME Keyring, KWallet).
 //! One entry holds all of them, so the user is asked to unlock it only once.
 
 use std::collections::BTreeMap;
@@ -48,3 +48,4 @@ pub fn store(id: &str, key: Option<&str>) -> Result<(), String> {
         Err(e) => Err(e.to_string()),
     }
 }
+

@@ -1,14 +1,12 @@
 """The event stream of a turn (改造 I): events.py and Agent(on_event=...)."""
 
-import json
-import sys
 import time
 
 import pytest
 
-from minicoder import Agent, cli
+from minicoder import Agent
 from minicoder.demo import ScriptedLLM
-from minicoder.events import EventStream, RunStats, tool_status
+from minicoder.events import EventStream, tool_status
 from minicoder.llm import LLMResponse, ToolCall
 from minicoder.permissions import Permission
 from minicoder.tools.base import Tool
@@ -193,47 +191,3 @@ def test_end_turn_without_a_turn_is_silent():
 ])
 def test_tool_status(name, result, status):
     assert tool_status(name, result) == status
-
-
-# -- --stats-json ----------------------------------------------------------------
-
-
-def _one_shot(monkeypatch, tmp_path, script, *argv):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("OPENAI_API_KEY", "test")
-    monkeypatch.setattr(cli, "LLM", lambda **kw: ScriptedLLM(script, model=kw["model"]))
-    monkeypatch.setattr(cli, "load_mcp_tools", list)
-    monkeypatch.setattr(cli, "load_hooks", lambda: None)
-    path = tmp_path / "stats.json"
-    monkeypatch.setattr(sys, "argv", ["minicoder", "-m", "m1", "-p", "go", "--yes", "--stats-json", str(path), *argv])
-    try:
-        cli.main()
-    except SystemExit:
-        pass
-    return json.loads(path.read_text())
-
-
-def test_stats_json_counts_a_run(monkeypatch, tmp_path):
-    batch = LLMResponse(tool_calls=[
-        ToolCall(id="a", name="bash", arguments={"command": "true"}),
-        ToolCall(id="b", name="glob", arguments={"pattern": "*"}),
-    ])
-    stats = _one_shot(monkeypatch, tmp_path, [batch, LLMResponse(content="all done")])
-    assert stats == {
-        "model": "m1", "prompt_tokens": 0, "completion_tokens": 2, "estimated_cost_usd": None,
-        "assistant_turns": 2, "tool_calls": {"bash": 1, "glob": 1}, "exit": "done",
-    }
-
-
-def test_stats_json_is_written_for_failed_runs(monkeypatch, tmp_path):
-    assert _one_shot(monkeypatch, tmp_path, [])["exit"] == "error"
-
-
-def test_stats_json_reports_the_goal(monkeypatch, tmp_path):
-    verdict = LLMResponse(content='{"ok": false, "impossible": true, "reason": "no network"}')
-    stats = _one_shot(monkeypatch, tmp_path, [LLMResponse(content="cannot"), verdict], "--goal", "site is up")
-    assert stats["exit"] == "goal_impossible"
-
-
-def test_stats_without_a_finished_turn_are_an_error():
-    assert RunStats("m").report()["exit"] == "error"

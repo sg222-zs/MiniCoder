@@ -2,17 +2,18 @@
 
 The REPL prints as it goes, so three callbacks were enough for it. A web page,
 an eval script or a test needs more: which call finished and how, what is
-waiting for approval, what it cost so far. Agent(on_event=...) reports all of
+waiting for approval, how many tokens so far. Agent(on_event=...) reports all of
 that as plain dicts (see docs/mini桌面版方案.md section 4):
 
-    turn_started     turn_id, text, and attachments (id, name, kind) if there were any
+    turn_started     turn_id, text, and attachments (id, name, kind) if there were any, message_id: see serve.py
     attachments_read attachments, with `read`: all, part or failed. The documents
                      that the model was given before its first reply
+    message_added    id, text, attachments: a message that the user sent while the turn ran has joined it
     text_delta       text
     reasoning_delta  text
     tool_started     call_id, name, arguments
     tool_finished    call_id, name, status, result, duration_ms, and attachments: pictures it opened
-    usage            one per model reply: token totals, cost, how full the context is, the
+    usage            one per model reply: token totals, how full the context is, the
                      share that came from the service's cache (None: not reported), calls by purpose
     images_hidden    model, reason: the model gets a text instead of pictures
     page_checked     url, errors: the page in the browser was loaded again after changes. errors: new ones, or ""
@@ -35,7 +36,6 @@ import contextlib
 import re
 import threading
 import time
-from collections import Counter
 
 
 class EventStream:
@@ -114,6 +114,9 @@ class EventStream:
         self._sink({"seq": self._seq, "type": type, **fields})
 
 
+# the result of a call that was running when the program stopped, given when the conversation is opened again (U6c)
+STOPPED = "[stopped: the program ended while this ran, so it may have done only part of its work]"
+
 _BASH_FAILED = re.compile(
     r"\[exit code: -?\d+\]\Z"
     r"|\AError(: (timed out after|sandbox:|background task not started|bad arguments for) | (running command|executing bash): )"
@@ -121,45 +124,14 @@ _BASH_FAILED = re.compile(
 
 
 def tool_status(name: str, result: str) -> str:
-    """ok, error or denied, read off the result text: tools report failure to
-    the model as text and have no separate status. For bash only its own
-    markers count, since any command may print a line starting with "Error"."""
+    """ok, error or denied. A tool that knows says so (ToolResult.status); else
+    it is read off the text, as for saved conversations, which keep only that.
+    For bash only its own markers count, since any command may print a line
+    starting with "Error"."""
+    if getattr(result, "status", None):
+        return result.status
     if name == "bash":
         if result.startswith("⚠ Blocked: "):
             return "denied"  # the command blacklist
         return "error" if _BASH_FAILED.search(result) else "ok"
     return "error" if result.startswith(("Error", "Sub-agent error:")) else "ok"
-
-
-class RunStats:
-    """Event sink behind --stats-json: one run as numbers."""
-
-    def __init__(self, model: str):
-        self.model = model
-        self.turns = 0
-        self.tools: Counter = Counter()
-        self.status = "error"  # until a turn finishes
-        self.usage: dict = {}
-
-    def __call__(self, event: dict) -> None:
-        if event["type"] == "usage":
-            self.turns += 1
-        elif event["type"] == "tool_started":
-            self.tools[event["name"]] += 1
-        elif event["type"] == "turn_finished":
-            self.status = event["status"]
-            self.usage = event.get("usage") or {}
-
-    def report(self, goal=None) -> dict:
-        exit_ = self.status
-        if exit_ == "done" and goal is not None and goal.status in ("blocked", "impossible"):
-            exit_ = f"goal_{goal.status}"
-        return {
-            "model": self.model,
-            "prompt_tokens": self.usage.get("prompt_tokens", 0),
-            "completion_tokens": self.usage.get("completion_tokens", 0),
-            "estimated_cost_usd": self.usage.get("estimated_cost_usd"),
-            "assistant_turns": self.turns,
-            "tool_calls": dict(self.tools),
-            "exit": exit_,
-        }

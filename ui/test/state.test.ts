@@ -5,7 +5,7 @@ import { messages } from "./recorded.ts";
 
 type Reset = Extract<HostMessage, { type: "reset" }>;
 
-const RESET: Reset = { type: "reset", session_id: "s", stream: "x", cwd: "/w", project: "/w", models: [] };
+const RESET: Reset = { type: "reset", session_id: "s", stream: "x", cwd: "/w", project: "/w" };
 
 /** The logs of a conversation in the recording: it gets a new one when its engine starts again */
 function logs(id: string): [Reset, SessionEvent[]][] {
@@ -97,4 +97,19 @@ test("a finished list makes room with the next message, an unfinished one stays"
 
 test("an event of a newer version is left out", () => {
   expect(happened({ type: "something_new" }, { type: "text_delta", text: "x" }).turns[0]!.items).toHaveLength(1);
+});
+
+test("a message that joined a turn is part of it, and going back to it keeps what came before (U6b)", () => {
+  const s = happened(
+    { type: "turn_started", turn_id: "1", text: "one" }, { type: "text_delta", text: "a" },
+    { type: "message_added", id: "m2", text: "two" }, { type: "text_delta", text: "b" }, { type: "turn_finished", turn_id: "1", status: "done" },
+    { type: "turn_started", turn_id: "2", text: "three" }, { type: "turn_finished", turn_id: "2", status: "done" },
+  );
+  expect(s.turns).toHaveLength(2);
+  expect(s.turns[0]!.items.map((i) => i.kind)).toEqual(["text", "added", "text"]);
+  const back = reduce(s, at([{ type: "rewound", turns: 2, files: [], kept: [] }]));
+  expect(back.turns).toHaveLength(1);
+  expect(back.turns[0]!.items.map((i) => i.kind)).toEqual(["text"]);
+  expect(reduce(s, at([{ type: "rewound", turns: 1, files: [], kept: [] }])).turns).toHaveLength(1);
+  expect(reduce(s, at([{ type: "rewound", turns: 3, files: [], kept: [] }])).turns).toHaveLength(0);
 });

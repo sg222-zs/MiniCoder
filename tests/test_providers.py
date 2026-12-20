@@ -3,7 +3,6 @@
 import http.server
 import json
 import os
-import stat
 import threading
 
 import pytest
@@ -55,6 +54,7 @@ def clean(monkeypatch, tmp_path):
     for name in list(os.environ):
         if name.startswith(("MINICODER_", "OPENAI_")) or name.endswith("_API_KEY"):
             monkeypatch.delenv(name)
+    monkeypatch.setenv("MINICODER_BROWSER_WINDOW", "0")
     monkeypatch.setattr(engine, "LOG_DIR", tmp_path / "web")
     monkeypatch.chdir(tmp_path)
     return monkeypatch
@@ -138,7 +138,7 @@ def run(coroutine):
 
 
 def test_several_are_kept_and_one_is_used(clean):
-    host = Host(keep_keys=True)
+    host = Host()
     a = run(host.save_provider(A, "KA"))["saved"]
     b = run(host.save_provider({**A, "name": "B", "base_url": "https://b.example/v1", "protocol": "anthropic", "auth": "x-api-key"}, "KB"))["saved"]
     config = used(host.service())
@@ -148,24 +148,21 @@ def test_several_are_kept_and_one_is_used(clean):
     assert (shown["active"], [p["name"] for p in shown["providers"]]) == (a, ["A", "B"])
     assert used(host.service()).api_key == "KA"
     assert used(host.service(b)).api_key == "KB"  # for a conversation that has chosen it
-    # and all of it is still there next time
-    again = Host(keep_keys=True)
+    # next time the shell brings the keys from the keychain
+    again = Host()
+    assert again.service()["key"] is None
+    run(again.set_keys({a: "KA", b: "KB"}))
     assert again.service()["key"] == "KA"
     shown = run(again.remove_provider(a))
     assert (shown["active"], again.service()["key"]) == (b, "KB")
-    assert providers.load_keys() == {b: "KB"}
 
 
 def test_keys_are_private_and_never_shown(clean):
-    host = Host(keep_keys=True)
+    host = Host()
     shown = run(host.save_provider(A, "K-secret"))
-    assert "K-secret" not in json.dumps(shown) + providers.FILE.read_text()
+    assert "K-secret" not in json.dumps(shown) + providers.FILE.read_text()  # the keychain has it, see keychain.rs
     assert shown["providers"][0]["key"] is True
-    if os.name != "nt":
-        assert stat.S_IMODE(providers.KEYS.stat().st_mode) == 0o600
-    providers.KEYS.unlink()
-    run(Host().save_provider(A, "K-secret"))  # a window has another place for it
-    assert not providers.KEYS.exists()
+    assert "K-secret" not in "".join(p.read_text(errors="replace") for p in providers.FILE.parent.rglob("*") if p.is_file())
 
 
 def test_a_key_stays_with_its_address(clean, service):
@@ -201,13 +198,15 @@ def test_the_one_of_the_environment_can_be_edited_and_removed(clean):
     clean.setenv("MINICODER_API_KEY", "E-secret")
     clean.setenv("MINICODER_BASE_URL", "https://e.example/v1")
     form = {"id": "environment", "name": "Mine", "base_url": "https://e.example", "models": ["m"]}
-    host = Host(keep_keys=True)
+    host = Host()
     with pytest.raises(ValueError, match="重新填写"):
         run(host.save_provider({**form, "base_url": "https://evil.example"}))
     shown = run(host.save_provider(form))  # its key goes along
     assert [(p["name"], p["key"]) for p in shown["providers"]] == [("Mine", True)] and shown["hidden"]
+    # the shell takes keep_key out for the keychain before the page sees the answer, see main.rs
+    assert shown.pop("keep_key") == "E-secret"
     assert used(host.service()).api_key == "E-secret" and "E-secret" not in json.dumps(shown)
-    assert run(Host().save_provider({**form, "id": "environment"}))["keep_key"] == "E-secret"  # for the shell, not for the page
+    assert run(Host().save_provider({**form, "id": "environment"}))["keep_key"] == "E-secret"  # for the shell, to keep
     for p in providers.read()["providers"]:
         run(host.remove_provider(p["id"]))
     assert host.service() is None and used(None).api_key == ""  # removed means not used

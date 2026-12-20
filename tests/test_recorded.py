@@ -36,7 +36,8 @@ def test_the_recording_is_up_to_date(window, script, home, repo):  # noqa: F811
     messages, results = record(window, script, home)
     text = json.dumps([messages, results], ensure_ascii=False)
     # what is different in each run
-    for found, name in {str(home.resolve()): "/home/me", str(home.resolve().parent): "/home", **{i: f"session_{n}" for n, i in enumerate(dict.fromkeys(
+    for found, name in {str(Path(__file__).resolve().parent.parent): "/opt/minicoder",  # where the built-in skills are
+                        str(home.resolve()): "/home/me", str(home.resolve().parent): "/home", **{i: f"session_{n}" for n, i in enumerate(dict.fromkeys(
             re.findall(r"session_\d{8}_\d{6}_\w{8}", text)), 1)}}.items():
         text = text.replace(found, name)
     for n, stream in enumerate(dict.fromkeys(re.findall(r'"stream": "(\w+)"', text)), 1):
@@ -92,6 +93,10 @@ def record(window, script, home):  # noqa: F811
     ended = say("wait", 1)
     window.allow(session_id, 2)
     window.until(lambda: window.find(session_id, "approval_resolved", 2))
+    # while it runs: a message that waits, and is taken back (U6b)
+    window.send("user_message", session_id=session_id, text="never mind", id="w1")
+    window.send("withdraw_message", session_id=session_id, id="w1")
+    window.wait(session_id, "message_withdrawn")
     window.send("interrupt", session_id=session_id)
     ended()
     window.send("undo", session_id=session_id)
@@ -119,7 +124,7 @@ def record(window, script, home):  # noqa: F811
     window.send("user_message", session_id=session_id, text="see", attachments=[picture])
     window.wait(session_id, "message_refused")
     window.send("user_message", session_id=session_id, text="")
-    window.wait(session_id, "error")
+    window.wait(session_id, "message_refused", 1)
     window.send("undo", session_id="nobody")
     window.until(lambda: window.problems)
     say("why", 5)()
@@ -137,7 +142,6 @@ def record(window, script, home):  # noqa: F811
     for name in ("settings", "save_settings"):  # they have the port of this run
         results[name]["providers"][0] |= {"base_url": "https://api.example.com/v1", "endpoint": "https://api.example.com/v1"}
     ask("instructions", project=str(home / "cart"))
-    ask("folders", path=str(home))
 
     copy = window.open(worktree=True)
     ask("worktree", session_id=copy)

@@ -1,4 +1,4 @@
-"""Projects (改造 P): opening folders on the page, conversations by folder."""
+"""Projects (改造 P): opening folders in the window, conversations by folder."""
 
 import json
 import os
@@ -7,115 +7,102 @@ from pathlib import Path
 
 import pytest
 
-pytest.importorskip("fastapi")
-
 from minicoder import session
 from minicoder.host import projects
 
-from .test_web import Page, client, home, replies  # noqa: F401 -- fixtures
+from .test_host import home, repo, script, window  # noqa: F401 -- fixtures
 
 needs_symlinks = pytest.mark.skipif(os.name == "nt", reason="creating symlinks needs a privilege on Windows")
 
 
 @pytest.fixture
 def shop(home):  # noqa: F811
-    """A second project, next to the directory the server started in."""
-    folder = home.parent / "shop"
+    """A second project, next to the one the Host started in."""
+    folder = home / "shop"
     folder.mkdir()
     (folder / "price.txt").write_text("42")
     return folder
 
 
-def open_project(page, folder, session_id=None):
-    """Switch, and return the ready event of the new engine."""
-    return page.open(session_id, str(folder))
+def open_project(window, folder, session_id=None):  # noqa: F811
+    """As the window does it: the folder was chosen in the system's dialog. Returns the ready event."""
+    if session_id is None:
+        window.ask("add_project", path=str(folder))
+    else:
+        window.logs.pop(session_id, None)  # before: what it sends again may come before the answer
+    opened = window.ask("open_session", session_id=session_id, project=str(folder))["session_id"]
+    return window.wait(opened, "ready")
 
 
-# -- in the browser's place ------------------------------------------------------------
+def say(window, session_id, text, nth=0):  # noqa: F811
+    window.send("user_message", session_id=session_id, text=text)
+    return window.wait(session_id, "turn_finished", nth)
 
 
-def test_a_conversation_works_in_the_folder_that_was_opened(client, replies, home, shop):  # noqa: F811
-    read = [("read_file", {"file_path": "price.txt"})]
-    edit = [("write_file", {"file_path": "new.txt", "content": "x"})]
-    back = [("read_file", {"file_path": str(home / "a.txt")})]
-    (home / "a.txt").write_text("in the first project")
-    replies += [read, edit, back, "done"]
-    with Page(client) as page:
-        assert page.wait("ready")["cwd"] == str(home.resolve())
-        assert open_project(page, shop)["cwd"] == str(shop.resolve())
-        page.send("user_message", text="go")
-        for path in ("new.txt", str(home / "a.txt")):  # the first project is now outside
-            request = page.wait("approval_requested")
-            assert request["arguments"]["file_path"] == path
-            page.send("approval_response", request_id=request["request_id"], decision="once")
-        assert page.wait("turn_finished")["status"] == "done"
-        session_id = page.wait("session_saved")["session_id"]
-        changes = page.ask("changes", session_id=session_id)
-    results = [e["result"] for e in page.events if e["type"] == "tool_finished"]
+# -- in the window's place ------------------------------------------------------------
+
+
+def test_a_conversation_works_in_the_folder_that_was_opened(window, script, repo, shop):  # noqa: F811
+    script["go"] = [[("read_file", {"file_path": "price.txt"})], [("write_file", {"file_path": "new.txt", "content": "x"})],
+                    [("read_file", {"file_path": str(repo / "a.txt")})], "done"]
+    ready = open_project(window, shop)
+    assert ready["cwd"] == str(shop.resolve())
+    s = ready["session_id"]
+    window.send("user_message", session_id=s, text="go")
+    for nth, path in enumerate(("new.txt", str(repo / "a.txt"))):  # the first project is now outside
+        request = window.wait(s, "approval_requested", nth)
+        assert request["arguments"]["file_path"] == path
+        window.send("approval_response", session_id=s, request_id=request["request_id"], decision="once")
+    assert window.wait(s, "turn_finished")["status"] == "done"
+    results = [e["result"] for e in window.logs[s] if e["type"] == "tool_finished"]
     assert "42" in results[0]
-    assert (shop / "new.txt").read_text() == "x" and not (home / "new.txt").exists()
-    assert [c["path"] for c in changes] == [str(shop.resolve() / "new.txt")]
+    assert (shop / "new.txt").read_text() == "x" and not (repo / "new.txt").exists()
+    assert [c["path"] for c in window.ask("changes", session_id=s)] == [str(shop.resolve() / "new.txt")]
 
 
-def test_conversations_stay_with_their_project(client, replies, home, shop):  # noqa: F811
-    replies += ["first", "second", "third"]
-    with Page(client) as page:
-        page.say("one")
-        first = page.wait("session_saved")["session_id"]
-        open_project(page, shop)
-        page.say("two")
-        second = page.wait("session_saved")["session_id"]
-        assert {p["name"]: [s["id"] for s in p["sessions"]] for p in page.ask("projects")} == {"shop": [second], "work": [first]}
-        # the folder comes from the session, not from what the page sends with it
-        assert open_project(page, shop, session_id=first)["cwd"] == str(home.resolve())
+def test_conversations_stay_with_their_project(window, script, repo, shop):  # noqa: F811
+    script |= {"one": ["first"], "two": ["second"]}
+    first = window.open()
+    say(window, first, "one")
+    window.wait(first, "session_saved")
+    second = open_project(window, shop)["session_id"]
+    say(window, second, "two")
+    window.wait(second, "session_saved")
+    assert {p["name"]: [s["id"] for s in p["sessions"]] for p in window.ask("projects")} == {"shop": [second], "cart": [first]}
+    # the folder comes from the session, not from what the window sends with it
+    assert open_project(window, shop, session_id=first)["cwd"] == str(repo)
 
 
-def test_a_folder_that_cannot_be_opened_leaves_the_current_conversation(client, replies, home, shop):  # noqa: F811
-    replies += ["first", "still here"]
-    with Page(client) as page:
-        open_project(page, shop)
-        page.say("one")
-        gone = page.wait("session_saved")["session_id"]
-        open_project(page, home)
-        page.request("close_session", session_id=gone)  # while it is open it can still be read
-        shutil.rmtree(shop)
-        for command in ({"project": str(shop)}, {"project": "relative"}, {"project": str(Path(__file__))}, {"project": 5},
-                        {"project": "a\0b"}, {"session_id": gone}):
-            page.request("open_session", **command)
-            assert page.refusal()
-        page.say("go")
-        assert page.texts() == ["go", "still here"]
-        missing = next(p for p in page.ask("projects") if p["name"] == "shop")
-        assert not missing["exists"] and [s["id"] for s in missing["sessions"]] == [gone]
+def test_a_folder_that_cannot_be_opened_leaves_the_others(window, script, repo, shop):  # noqa: F811
+    script |= {"one": ["first"], "go": ["still here"]}
+    gone = open_project(window, shop)["session_id"]
+    say(window, gone, "one")
+    window.wait(gone, "session_saved")
+    here = window.open()
+    window.ask("close_session", session_id=gone)  # while it is open it can still be read
+    shutil.rmtree(shop)
+    for command in ({"project": str(shop)}, {"project": "relative"}, {"project": str(Path(__file__))}, {"project": 5},
+                    {"project": "a\0b"}, {"session_id": gone}):
+        with pytest.raises(ValueError):
+            window.ask("open_session", **command)
+    say(window, here, "go")
+    assert [e["text"] for e in window.logs[here] if e["type"] in ("turn_started", "text_delta")] == ["go", "still here"]
+    missing = next(p for p in window.ask("projects") if p["name"] == "shop")
+    assert not missing["exists"] and [s["id"] for s in missing["sessions"]] == [gone]
 
 
-def test_a_removed_project_comes_back_when_it_is_opened(client, replies, home, shop):  # noqa: F811
-    replies += ["first"]
-    with Page(client) as page:
-        open_project(page, shop)
-        page.say("one")
-        saved = page.wait("session_saved")["session_id"]
-        open_project(page, home)
-        page.ask("remove_project", path=str(shop.resolve()))
-        assert [p["name"] for p in page.ask("projects")] == ["work"]
-        assert shop.exists() and session.read_session(saved)  # nothing is deleted
-        open_project(page, shop)
-        assert [(p["name"], len(p["sessions"])) for p in page.ask("projects")] == [("shop", 1), ("work", 0)]
-
-
-def test_walking_to_a_folder(home, shop):  # noqa: F811
-    for name in ("b", "A", ".hidden"):
-        (shop / name).mkdir()
-    found = projects.list_folders(str(shop))
-    assert found == {"path": str(shop.resolve()), "parent": str(shop.resolve().parent), "folders": ["A", "b"],
-                     "contains_home": False}  # price.txt is there too, but only folders are named
-    (home.parent / "home").mkdir(exist_ok=True)
-    assert projects.list_folders("~")["path"] == str((home.parent / "home").resolve())
-    for path in (home.parent, home.parent / "home"):
-        assert projects.list_folders(str(path))["contains_home"]
-    for bad in (str(shop / "missing"), str(shop / "price.txt"), "relative", "~nobody-has-this-name", "a\0b"):
-        with pytest.raises(ValueError, match=":"):
-            projects.list_folders(bad)
+def test_a_removed_project_comes_back_when_it_is_opened(window, script, repo, shop):  # noqa: F811
+    script["one"] = ["first"]
+    saved = open_project(window, shop)["session_id"]
+    say(window, saved, "one")
+    window.wait(saved, "session_saved")
+    window.open()  # somewhere else
+    window.ask("close_session", session_id=saved)
+    window.ask("remove_project", path=str(shop.resolve()))
+    assert [p["name"] for p in window.ask("projects")] == ["cart"]
+    assert shop.exists() and session.read_session(saved)  # nothing is deleted
+    window.ask("add_project", path=str(shop))  # chosen again in the system's dialog
+    assert sorted((p["name"], len(p["sessions"])) for p in window.ask("projects")) == [("cart", 0), ("shop", 1)]  # nothing was said in the other one
 
 
 # -- the list ----------------------------------------------------------------------------
@@ -129,7 +116,8 @@ def _save(folder, number, saved_at):
 
 
 def test_folders_with_conversations_are_projects_already(home):  # noqa: F811
-    base = home.parent.resolve()
+    base = home.resolve()
+    (base / "work").mkdir()
     for name in ("x/app", "y/app", "lib"):
         (base / name).mkdir(parents=True)
     _save(base / "x" / "app", 1, "2026-01-01 00:00:00")
@@ -138,7 +126,7 @@ def test_folders_with_conversations_are_projects_already(home):  # noqa: F811
     _save(base / "x" / "app", 4, "2026-01-04 00:00:00")
     _save(None, 5, "2026-01-05 00:00:00")  # from an old version, without a folder
     _save(base / "undated", 6, None)
-    found = projects.list_projects(str(home.resolve()))
+    found = projects.list_projects(str(base / "work"))
     assert [(p["name"], len(p["sessions"])) for p in found][:3] == [("x/app", 2), ("lib", 1), ("y/app", 1)]
     assert {p["name"] for p in found[3:]} == {"work", "undated"}
     assert [s["saved_at"][:10] for s in found[0]["sessions"]] == ["2026-01-04", "2026-01-01"]
@@ -146,16 +134,16 @@ def test_folders_with_conversations_are_projects_already(home):  # noqa: F811
 
 @needs_symlinks
 def test_a_link_and_its_target_are_one_project(home, shop):  # noqa: F811
-    (home.parent / "link").symlink_to(shop)
-    assert projects.resolve_folder(str(home.parent / "link")) == str(shop.resolve())
-    _save(home.parent / "link", 1, "2026-01-01 00:00:00")
+    (home / "link").symlink_to(shop)
+    assert projects.resolve_folder(str(home / "link")) == str(shop.resolve())
+    _save(home / "link", 1, "2026-01-01 00:00:00")
     _save(shop, 2, "2026-01-02 00:00:00")
     assert [p["name"] for p in projects.list_projects(str(shop.resolve()))] == ["shop"]
 
 
 @pytest.mark.parametrize("content", ["{ nope", "[]", '{"/x": 5, "/y": {"used": 1}}'])
 def test_a_damaged_list_is_started_again(home, content):  # noqa: F811
-    projects.PROJECTS_FILE.parent.mkdir(parents=True)
+    projects.PROJECTS_FILE.parent.mkdir(parents=True, exist_ok=True)
     projects.PROJECTS_FILE.write_text(content)
     current = str(home.resolve())
     assert [p["path"] for p in projects.list_projects(current)] == [current]

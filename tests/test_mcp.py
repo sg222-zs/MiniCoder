@@ -21,7 +21,6 @@ from minicoder.hooks import Hooks
 from minicoder.llm import LLMResponse, ToolCall
 from minicoder.mcp import MCPError, load_mcp_tools
 from minicoder.permissions import Permission
-from tests.conftest import repl_with
 
 FAKE_SERVER = """
 import json, os, sys, time
@@ -322,28 +321,7 @@ def test_hooks_match_mcp_tool_names(mcp_config):
     assert "mcp frozen" in agent.messages[2]["content"]
 
 
-def test_mcp_command_lists_each_server_and_its_state(mcp_config, monkeypatch, capsys):
-    agent = _agent([], load_mcp_tools(mcp_config))
-
-    repl_with(monkeypatch, agent, ["/mcp", "quit"])
-
-    out = capsys.readouterr().out
-    assert "fake" in out and "alive" in out and "4 tools" in out
-
-
-def test_mcp_command_marks_a_dead_server_with_its_error(mcp_config, monkeypatch, capsys):
-    tools = load_mcp_tools(mcp_config)
-    crash = next(t for t in tools if t.name == "mcp__fake__crash")
-    with pytest.raises(MCPError, match="exited"):
-        crash.execute()
-
-    repl_with(monkeypatch, _agent([], tools), ["/mcp", "quit"])
-
-    out = capsys.readouterr().out
-    assert "dead" in out and "exited" in out and "/mcp reconnect fake" in out
-
-
-def test_mcp_reconnect_revives_a_dead_server(mcp_config, monkeypatch, capsys):
+def test_mcp_reconnect_revives_a_dead_server(mcp_config):
     tools = load_mcp_tools(mcp_config)
     echo = next(t for t in tools if t.name == "mcp__fake__echo")
     crash = next(t for t in tools if t.name == "mcp__fake__crash")
@@ -352,14 +330,13 @@ def test_mcp_reconnect_revives_a_dead_server(mcp_config, monkeypatch, capsys):
     with pytest.raises(MCPError, match="exited"):
         echo.execute(text="while dead")
 
-    repl_with(monkeypatch, _agent([], tools), ["/mcp reconnect fake", "quit"])
+    mcp._live_clients[0].reconnect()
 
-    assert "Reconnected" in capsys.readouterr().out
     # the tool object the agent grabbed before the crash works again untouched
     assert echo.execute(text="back") == "echo: back"
 
 
-def test_mcp_reconnect_failure_keeps_the_server_dead(mcp_config, monkeypatch, capsys):
+def test_mcp_reconnect_failure_keeps_the_server_dead(mcp_config):
     tools = load_mcp_tools(mcp_config)
     crash = next(t for t in tools if t.name == "mcp__fake__crash")
     with pytest.raises(MCPError, match="exited"):
@@ -367,19 +344,8 @@ def test_mcp_reconnect_failure_keeps_the_server_dead(mcp_config, monkeypatch, ca
     client = mcp._live_clients[0]
     client._command = "not-a-real-binary-xyz"  # the server can no longer be spawned
 
-    repl_with(monkeypatch, _agent([], tools), ["/mcp reconnect fake", "quit"])
-
-    assert "Reconnect failed" in capsys.readouterr().out
+    with pytest.raises((MCPError, OSError)):
+        client.reconnect()
     assert client.error is not None
 
 
-def test_mcp_command_with_no_servers_or_bad_arguments(monkeypatch, capsys):
-    agent = _agent([], [])
-
-    repl_with(monkeypatch, agent, ["/mcp", "/mcp reconnect ghost", "/mcp frobnicate", "quit"])
-
-    out = capsys.readouterr().out
-    assert "No MCP servers running" in out
-    assert "No MCP server named 'ghost'" in out
-    assert "Usage: /mcp" in out
-    assert agent.messages == []  # none of it reached the model

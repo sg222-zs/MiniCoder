@@ -1,14 +1,13 @@
 """Conversations that run side by side, and who is looking at which.
 
-Host has the conversations. Client is one page or one window; it may show
-several of them. Both ways to connect, the WebSocket (web/app.py) and the pipe
-(pipe.py), hand JSON messages to a Client and send what it gives them, so there
-is one protocol:
+Host has the conversations. Client is the desktop window; it may show
+several of them. The pipe (pipe.py) hands it JSON messages and sends what it
+gives back:
 
 to us
     {"type": "request", "id": 1, "method": "open_session", ...}    answered, see Client._methods
     {"type": "user_message", "session_id": "...", "text": "..."}   for the engine, see serve.py; also
-        approval_response, interrupt, set_plan_mode, set_mode, set_model, undo, undo_turn, rewind, set_effort, compact, stop_task and side_question.
+        withdraw_message, send_now, approval_response, interrupt, set_plan_mode, set_mode, set_model, undo, undo_turn, rewind, set_effort, compact, stop_task, to_background and side_question.
         set_model may name a `provider`, if the model is that of another service
     {"type": "browser_input", "session_id": "...", "tab": 1, "kind": "down", ...}   for a tab of its browser, see Tab.input
 
@@ -36,45 +35,48 @@ it has been idle and others are in use, and starts again when it is opened.
 import asyncio
 import base64
 import contextlib
-import json
 import os
 import threading
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
-from .. import attachments, limits, trust
+from .. import attachments, limits, searchsource, trust
+from .. import skills as skills_module
 from ..background import read_log
 from ..browser import chrome, servers
 from ..browser.chrome import BrowserError
 from ..browser.manager import Browser
 from ..effort import LEVELS, supported
-from ..llm import PRICING_FILE
-from ..session import _new_session_id, read_session
+from ..memory import Memory
+from ..runs import WorkspaceWriter
+from ..session import _new_session_id, delete_session, read_session, set_session_archived, set_session_pinned, set_session_title
 from ..skills import SkillLoader
-from . import files, projects, providers, settings, worktrees
-from .changes import session_changes
+from . import branches, files, mcp_config, projects, providers, settings, worktrees
+from .changes import revert, session_changes
 from .engine import Engine, coalesce, effort_of, service_of, set_effort, set_service
 
 PROTOCOL_VERSION = 3
 MAX_IDLE = 4  # processes that wait although nobody looks; each takes about 60 MB
-FORWARDED = {"user_message", "approval_response", "interrupt", "set_plan_mode", "set_mode", "set_model", "undo", "undo_turn", "stop_task", "side_question", "rewind", "set_effort", "compact"}
+FORWARDED = {"check_version", "finish_task", "user_message", "withdraw_message", "send_now", "remember", "approval_response", "interrupt", "set_plan_mode", "set_mode", "set_model", "undo", "undo_turn", "stop_task", "to_background", "side_question", "rewind", "set_effort", "compact"}
 
 
 class Host:
     """Its methods raise ValueError or OSError with a text for the user."""
 
-    def __init__(self, cwd: str | None = None, command: list[str] | None = None, keep_keys: bool = False):
-        """keep_keys: in a file. A window has the keychain for that, and brings them along."""
+    def __init__(self, cwd: str | None = None, command: list[str] | None = None):
         self.cwd = os.path.realpath(cwd or os.getcwd())  # the project, if none is named
         self.sessions: dict[str, Engine] = {}
         self.last: str | None = None  # opened last
         self.bell = asyncio.Event()  # rings once for every change, see ring()
-        self.keys: dict[str, str] = providers.load_keys() if keep_keys else {}  # of providers.py. Only engines get them
-        self._keep_keys = keep_keys
+        # of providers.py, from the keychain of the system, which the shell has. Only engines get them
+        self.keys: dict[str, str] = {}
         self._environment_models: list[str] = []
-        self.browser = Browser(chrome.PROFILE, self._browser_changed)  # starts with the first page
+        self.browser = Browser(chrome.PROFILE, self._browser_changed, hand_over=True,  # starts with the first page
+                               folder=lambda owner: e.cwd if (e := self.sessions.get(owner)) is not None else None,
+                               window=lambda: settings.read()["browser_window"])
         self._loop: asyncio.AbstractEventLoop | None = None
         self._chosen: dict[str, str] = {}  # session ID -> provider, if the user has chosen one for it
+        self._probing: dict[str, asyncio.Task] = {}  # host and model -> finding out which search it has
         self._command = command
         self._closing: dict[str, asyncio.Task] = {}
 
@@ -183,6 +185,7 @@ class Host:
 
     def listing(self) -> list[dict]:
         return [{"session_id": e.session_id, "project": e.project, "cwd": e.cwd, "status": e.status, "provider": e.provider,
+                 **({"task": e.task} if e.task else {}),
                  "browser": self.browser.state(e.session_id),
                  "server": server.state() if (server := self.browser.servers.get(e.session_id)) is not None else None,
                  "preview": e.preview and e.preview[:80], "finished": e.finished} for e in self.sessions.values()]
@@ -192,7 +195,7 @@ class Host:
         in_use = {e.project for e in self.sessions.values() if e.watchers or e.status in ("running", "waiting")}
         found = await asyncio.to_thread(projects.list_projects, *in_use)
         for project in found:
-            listed = {s["id"] for s in project["sessions"]}
+            listed = {s["id"] for s in (*project["sessions"], *project["archived"])}
             # saved, and so in the list, only after the first turn
             project["sessions"][:0] = [{"id": e.session_id, "saved_at": "", "preview": (e.preview or "")[:80]}
                                        for e in begun if e.project == project["path"] and e.session_id not in listed]
@@ -205,6 +208,22 @@ class Host:
         if last_turn and engine.before_turn is None:
             return []
         return await asyncio.to_thread(session_changes, session_id, engine.before_turn if last_turn else None)
+
+    async def revert_file(self, session_id, path) -> dict:
+        """Put one file of the changes panel back as it was before this conversation (U6f). Not while
+        it runs, since a tool may be writing it. The engine is told, so that its undo leaves the file
+        alone and the model knows. Returns {"deleted": the conversation had made it, so it is gone}."""
+        engine = self.engine(session_id)
+        if engine.status != "idle":
+            raise ValueError("the conversation is running: stop it first" if self._busy(session_id) else "the engine is not running")
+        if not isinstance(path, str):
+            raise TypeError("path must be a string")
+        def guarded_revert():
+            with WorkspaceWriter(engine.cwd):
+                return revert(engine.session_id, path)
+        deleted = await asyncio.to_thread(guarded_revert)
+        await engine.send({"type": "file_reverted", "path": path})
+        return {"deleted": deleted}
 
     async def branch(self, session_id) -> str | None:
         return await asyncio.to_thread(worktrees.branch, self.engine(session_id).cwd)
@@ -239,6 +258,99 @@ class Host:
             return {"branch": None}  # nothing was ever said there, so it has gone with its session
         return await asyncio.to_thread(worktrees.remove, record, discard)
 
+    # -- managing conversations and projects (U6d) -----------------------------------
+
+    def _busy(self, session_id: str) -> bool:
+        engine = self.sessions.get(session_id)
+        return engine is not None and engine.status in ("running", "waiting")
+
+    def _check_idle(self, session_id: str) -> None:
+        if self._busy(session_id):
+            raise ValueError("the conversation is running: stop it first")
+
+    async def rename_session(self, session_id, title: str) -> None:
+        """An empty title gives it back the one of its first words."""
+        await asyncio.to_thread(set_session_title, session_id, title)  # a running engine keeps it when it saves
+        self.ring()
+
+    async def pin_session(self, session_id, pinned: bool) -> None:
+        await asyncio.to_thread(set_session_pinned, session_id, bool(pinned))
+        self.ring()
+
+    async def archive_session(self, session_id, archived: bool) -> None:
+        if archived:
+            self._check_idle(session_id)
+        await asyncio.to_thread(set_session_archived, session_id, bool(archived))
+        self.ring()
+
+    async def delete_preview(self, session_id) -> dict:
+        """What the user is to know before deleting it: {"running", "worktree": its status() or None}."""
+        record = await asyncio.to_thread(worktrees.find, session_id)
+        return {"running": self._busy(session_id),
+                "worktree": await asyncio.to_thread(worktrees.status, record) if record is not None else None}
+
+    async def delete_session(self, session_id, worktree: str = "ask") -> None:
+        """The conversation and all it keeps, see session.delete_session. Its copy (worktree): "remove" it, "keep"
+        it with its branch, or "ask": remove it, unless it has work that is in no commit or on no other branch.
+        Then ValueError, and the user chooses. Raises ValueError, OSError."""
+        if worktree not in ("ask", "remove", "keep"):
+            raise ValueError("worktree is ask, remove or keep")
+        self._check_idle(session_id)
+        record = await asyncio.to_thread(worktrees.find, session_id)
+        if record is not None and worktree == "ask" and os.path.isdir(record["path"]):
+            found = await asyncio.to_thread(worktrees.status, record)
+            if found["uncommitted"] or found["commits"]:
+                raise ValueError(f"its copy {record['path']} has work in it: keep the copy, or delete it as well")
+        engine = self.sessions.get(session_id)
+        if engine is not None:
+            self.close_session(session_id)  # or what it holds would be saved again
+        await self._closed(session_id)
+        if record is not None and worktree != "keep" and os.path.isdir(record["path"]):
+            await asyncio.to_thread(worktrees.remove, record, True)  # a branch with commits stays
+        try:
+            await asyncio.to_thread(delete_session, session_id)
+        except FileNotFoundError:
+            if engine is None or not engine.empty:
+                raise
+        self.ring()
+
+    async def project_preview(self, path) -> dict:
+        """Before it is taken off the list: {"sessions": how many, archived ones too, "running", "unsaved": copies with work}."""
+        found = await asyncio.to_thread(projects.sessions_of, path)
+        unsaved = 0
+        for s in found:
+            copy = s.get("worktree")
+            if copy and copy["exists"]:
+                status = await asyncio.to_thread(worktrees.status, await asyncio.to_thread(worktrees.find, s["id"]))
+                unsaved += bool(status["uncommitted"] or status["commits"])
+        running = any(e.project == path and e.status in ("running", "waiting") for e in self.sessions.values())
+        return {"sessions": len(found), "running": running, "unsaved": unsaved}
+
+    async def remove_project(self, path, delete_sessions: bool = False, worktree: str = "ask") -> None:
+        """Off the list. The folder stays, always. delete_sessions: its conversations go too, each as with
+        delete_session(worktree). Nothing is deleted if one of them runs or, with "ask", has work in its copy."""
+        if delete_sessions:
+            found = await asyncio.to_thread(projects.sessions_of, path)
+            if any(e.project == path and e.status in ("running", "waiting") for e in self.sessions.values()):
+                raise ValueError("a conversation of this project is running: stop it first")
+            if worktree == "ask":
+                for s in found:
+                    record = await asyncio.to_thread(worktrees.find, s["id"]) if s.get("worktree") else None
+                    if record is not None and os.path.isdir(record["path"]):
+                        status = await asyncio.to_thread(worktrees.status, record)
+                        if status["uncommitted"] or status["commits"]:
+                            raise ValueError(f"the copy {record['path']} has work in it: keep the copies, or delete them as well")
+            for engine in [e for e in self.sessions.values() if e.project == path]:
+                self.close_session(engine.session_id)
+            for s in found:
+                await self.delete_session(s["id"], "remove" if worktree == "ask" else worktree)
+        await asyncio.to_thread(projects.remove, path)
+        self.ring()
+
+    async def restore_project(self, path) -> None:
+        await asyncio.to_thread(projects.restore, path)
+        self.ring()
+
     # -- model services ----------------------------------------------------------------
 
     def service(self, wanted: str | None = None) -> dict | None:
@@ -250,7 +362,73 @@ class Host:
 
     def _environment_for(self, session_id: str) -> dict[str, str]:
         effort = effort_of(session_id)
-        return {**settings.environment(self._service_for(session_id)), **({"MINICODER_EFFORT": effort} if effort is not None else {})}
+        service = self._service_for(session_id)
+        found = settings.environment(service)
+        if source := self._search_source(service, probe=True):
+            found["MINICODER_SEARCH_SOURCE"] = source
+        engine = self.sessions.get(session_id)
+        if engine is not None and "MINICODER_PROJECT_MEMORY" not in os.environ:
+            preferences = found.get("MINICODER_MEMORY", os.environ.get("MINICODER_MEMORY", "")) in ("1", "true", "yes", "on")
+            found["MINICODER_PROJECT_MEMORY"] = "1" if projects.memory_of(engine.project, preferences) else "0"
+        return {**found, **({"MINICODER_EFFORT": effort} if effort is not None else {})}
+
+    # -- branches of a conversation (U7b) ----------------------------------------------------
+
+    async def fork_preview(self, session_id, turns, text=None) -> dict:
+        """running: the conversation runs, so its files cannot be taken back now."""
+        engine = self.sessions.get(session_id)
+        found = await asyncio.to_thread(branches.preview, session_id, turns, text)
+        return {**found, "running": engine is not None and engine.status in ("running", "waiting")}
+
+    async def fork_session(self, session_id, turns, text=None, name="", files="keep", with_draft=False) -> dict:
+        """A new conversation from what is saved of this one. One that runs goes on undisturbed, unless
+        the files are to go back: they are its files too, so that waits until it has stopped."""
+        engine = self.sessions.get(session_id)
+        if files == "rewind" and engine is not None:
+            if engine.status in ("running", "waiting"):
+                raise ValueError("the session is still running")
+            self.close_session(session_id)  # what it holds in memory would not have the note of what went back
+            await self._closed(session_id)
+        made = await asyncio.to_thread(branches.branch, session_id, turns, text, name, files, with_draft=with_draft is True)
+        self.ring()
+        return made
+
+    # -- projects and what they remember (U7) ------------------------------------------------
+
+    async def project_settings(self, project) -> dict:
+        """Its name, whether its conversations share a memory, and what is kept: of the project, and
+        the user's preferences, which hold in all projects."""
+        def read() -> dict:
+            values = settings.describe()["values"]
+            store = Memory(project)
+            return {**projects.describe(project), "memory": projects.memory_of(project, values["memory"]), "preferences": values["memory"],
+                    "records": [{"store": r.store, "file": r.filename, "name": r.name, "kind": r.type, "description": r.description, "body": r.body}
+                                for r in store.project.records() + store.user.records()]}
+        return await asyncio.to_thread(read)
+
+    async def save_project(self, project, name=None, memory=None) -> dict:
+        """Turning the memory off keeps what was kept: it is only no longer read or added to."""
+        await asyncio.to_thread(projects.change, project, name, memory)
+        return {**await self.renew(), "project": await self.project_settings(project)}
+
+    async def forget_memory(self, project, store, file) -> dict:
+        def forget() -> None:
+            if store not in ("user", "project") or not isinstance(file, str):
+                raise ValueError("no such memory")
+            memory = Memory(project)
+            if not (memory.user if store == "user" else memory.project).delete(file):
+                raise ValueError("no such memory")
+        await asyncio.to_thread(forget)
+        return await self.project_settings(project)
+
+    async def forget_project(self, project) -> dict:
+        """Everything the project's conversations have kept. The user's preferences stay."""
+        def forget() -> None:
+            memory = Memory(project)
+            for record in memory.project.records():
+                memory.project.delete(record.filename)
+        await asyncio.to_thread(forget)
+        return await self.project_settings(project)
 
     async def set_effort(self, session_id, effort, model=None) -> bool:
         """For this conversation. model: new ones with this one begin with the same."""
@@ -281,6 +459,8 @@ class Host:
     async def set_model(self, session_id, model, provider) -> bool:
         """Another model, perhaps of another service, for one conversation."""
         engine = self.engine(session_id)
+        if engine.task and engine.task["status"] == "running" and engine.task["settings"]["unattended"]:
+            raise ValueError("Stop the unattended task before changing providers")
         service = self.service(provider) if isinstance(provider, str) else None
         if service is None or service["id"] != provider:
             raise ValueError("这个供应商配置已经不在了")
@@ -313,11 +493,69 @@ class Host:
             await self._set_key(made["id"], key)
         if activate:
             await asyncio.to_thread(providers.activate, made["id"])
+            # when it is first used: which search it has. Again if its address or key are new
+            if (service := self.service(made["id"])) and service["key"]:
+                if key:
+                    await asyncio.to_thread(searchsource.forget, service["endpoint"], service["model"])
+                self._search_source(service, probe=True)
         if copied:
             await asyncio.to_thread(providers.hide_environment, True)
         # the shell keeps the keys, and knows only those that were typed. It takes this one out
-        kept = {"keep_key": key} if copied and not self._keep_keys else {}
+        kept = {"keep_key": key} if copied else {}
         return {**await self.renew(), "saved": made["id"], **kept}
+
+    # -- which search the model service has, see searchsource.py --------------------------------
+
+    def _search_source(self, service: dict | None, probe: bool = False) -> str | None:
+        """api, server, none, or None if not known yet. probe: then find out, in the background:
+        this conversation reads pages without search, the next ones get it."""
+        if not service or not service.get("key") or not service.get("endpoint"):
+            return None
+        found = searchsource.recall(service["endpoint"], service["model"])
+        if found is None and probe:
+            self._probe_search(service)
+        return found
+
+    def _probing_key(self, service: dict) -> str:
+        return limits.key_of(service["endpoint"], service["model"])
+
+    def _probe_search(self, service: dict) -> asyncio.Task | None:
+        """Started once per service and model. When it is done, conversations that wait for
+        nothing take it up at once, and the page hears of it."""
+        name = self._probing_key(service)
+        if name in self._probing:
+            return self._probing[name]
+        if os.environ.get("MINICODER_SEARCH_PROBE") == "0":  # tests, and whoever wants no such requests
+            return None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:  # no loop: in a test that calls this directly
+            return None
+
+        async def find_out():
+            try:
+                await asyncio.to_thread(searchsource.probe, service["endpoint"], service["protocol"], service["auth"],
+                                        service["key"], service["model"])
+            finally:
+                self._probing.pop(name, None)
+            await self.renew()
+
+        task = self._probing[name] = loop.create_task(find_out())
+        return task
+
+    async def detect_search(self, provider_id: str) -> dict:
+        """Find out again, for the button on the page. Waits for the answer."""
+        service = self.service(provider_id)
+        if service is None or service["id"] != provider_id:
+            raise ValueError("没有这个配置")
+        if not service["key"]:
+            raise ValueError(f"{service['name']} 还没有 API Key")
+        if self._probing_key(service) not in self._probing:
+            await asyncio.to_thread(searchsource.forget, service["endpoint"], service["model"])
+        task = self._probe_search(service)
+        if task is not None:
+            await asyncio.shield(task)
+        return await self.settings()
 
     async def remove_provider(self, provider_id: str) -> dict:
         if provider_id == providers.ENVIRONMENT:
@@ -333,6 +571,7 @@ class Host:
 
     async def activate_provider(self, provider_id: str) -> dict:
         await asyncio.to_thread(providers.activate, provider_id)
+        self._search_source(self.service(provider_id), probe=True)  # if not known yet
         return await self.renew()
 
     async def test_provider(self, provider, key: str | None = None) -> dict:
@@ -365,20 +604,26 @@ class Host:
 
     async def _set_key(self, id: str, key: str | None) -> None:
         self.keys = {**{k: v for k, v in self.keys.items() if k != id}, **({id: key} if key else {})}
-        if self._keep_keys:
-            await asyncio.to_thread(providers.store_keys, self.keys)
 
     def _settings(self) -> dict:
         store, environment, known = providers.read(), providers.from_environment(), limits.read_json(limits.FILE)
         listed = [*([environment] if environment and not store["hidden"] else []), *store["providers"]]
         active = providers.choose(store)
         shown = [{**{k: v for k, v in p.items() if k != "key"}, "key": bool(p.get("key") or self.keys.get(p["id"])),
-                  "models": self._environment_models if p["id"] == providers.ENVIRONMENT else p["models"]} for p in listed]
+                  "models": self._environment_models if p["id"] == providers.ENVIRONMENT else p["models"],
+                  "search": self._search_shown(p)} for p in listed]
         for p in shown:  # how long each of its models can think. null: nobody knows
             p["efforts"] = {m: supported(m, limits.recall(limits.key_of(p["endpoint"] or p["base_url"], m), known).get("efforts"))
                             for m in dict.fromkeys([*p["models"], p["model"]]) if m}
         return {**settings.describe(), "providers": shown, "active": active and active["id"],
                 "hidden": bool(environment and store["hidden"])}
+
+    def _search_shown(self, provider: dict) -> str | None:
+        """For its card: api, server, none, checking, or None if not known."""
+        service = {**provider, "key": provider.get("key") or self.keys.get(provider["id"])}
+        if service["key"] and service.get("endpoint") and self._probing_key(service) in self._probing:
+            return "checking"
+        return self._search_source(service)
 
     async def settings(self) -> dict:
         return await asyncio.to_thread(self._settings)
@@ -396,6 +641,74 @@ class Host:
         await asyncio.to_thread(settings.remove_rule, kind, rule)
         busy = (await self.renew(force=True))["busy"] if kind != "allow" else 0
         return {**await self.rules(), "busy": busy}
+
+    # -- MCP servers and skills (U6e) ----------------------------------------------------
+
+    async def mcp_config(self, project=None) -> dict:
+        """What is written down. What the servers do, only engines know: see `mcp` in the event ready."""
+        return await asyncio.to_thread(mcp_config.describe, project and projects.resolve_folder(project))
+
+    async def _changed_mcp(self) -> dict:
+        """Open conversations start again with what is written now; those that are busy, when they are opened next."""
+        return {"busy": (await self.renew(force=True))["busy"]}
+
+    async def save_mcp_server(self, name, spec, old_name=None) -> dict:
+        await asyncio.to_thread(mcp_config.save, name, spec, old_name)
+        return await self._changed_mcp()
+
+    async def change_mcp_server(self, name, enabled=None, disabled_tools=None, always_load=None) -> dict:
+        fields = {k: v for k, v in (("enabled", enabled), ("disabled_tools", disabled_tools), ("alwaysLoad", always_load)) if v is not None}
+        await asyncio.to_thread(mcp_config.change, name, **fields)
+        return await self._changed_mcp()
+
+    async def remove_mcp_server(self, name) -> dict:
+        await asyncio.to_thread(mcp_config.remove, name)
+        return await self._changed_mcp()
+
+    async def paste_mcp(self, text) -> dict:
+        names = await asyncio.to_thread(mcp_config.paste, text)
+        return {"names": names, **await self._changed_mcp()}
+
+    async def agree_project_mcp(self, project) -> dict:
+        await asyncio.to_thread(mcp_config.agree, projects.resolve_folder(project))
+        return await self._changed_mcp()
+
+    async def set_skill(self, name, enabled: bool) -> dict:
+        off = set(settings.read()["disabled_skills"])
+        off = off - {name} if enabled else off | {name}
+        await asyncio.to_thread(settings.save, {"disabled_skills": sorted(off)})
+        return {"busy": (await self.renew())["busy"]}
+
+    async def new_skill(self, name) -> dict:
+        """A SKILL.md to fill in, in the user's skills. Returns its path, for the shell to show."""
+        def make() -> str:
+            if not isinstance(name, str) or not skills_module.NAME_RE.match(name):
+                raise ValueError("a skill's name has lowercase letters, digits, ., - and _, and begins with a letter or digit")
+            folder = skills_module.USER_SKILLS_DIR / name
+            if folder.exists():
+                raise ValueError(f"{folder} is there already")
+            folder.mkdir(parents=True)
+            (folder / skills_module.MANIFEST).write_text(SKILL_TEMPLATE.format(name=name), encoding="utf-8")
+            return str(folder / skills_module.MANIFEST)
+
+        path = await asyncio.to_thread(make)
+        await self.renew()
+        return {"path": path}
+
+    async def delete_skill(self, name) -> dict:
+        """Only one of the user's own: the built-in ones can be turned off, and a project's belong to it."""
+        def delete() -> None:
+            import shutil
+
+            for folder in (skills_module.USER_SKILLS_DIR, skills_module.USER_AGENTS_DIR):
+                found = next((s for s in skills_module.scan_dir(folder, "user") if s.name == name), None)
+                if found is not None and found.directory.parent.resolve() == folder.resolve():
+                    shutil.rmtree(found.directory)
+                    return
+            raise ValueError(f"{name} is not one of your own skills")
+
+        await asyncio.to_thread(delete)
+        return {"busy": (await self.renew())["busy"]}
 
     async def renew(self, force: bool = False) -> dict:
         """Open conversations go on with the new settings. Those that are busy
@@ -415,15 +728,31 @@ class Host:
         return path
 
 
+SKILL_TEMPLATE = """---
+name: {name}
+description: One sentence: what this skill does, and when to use it. The model reads only this line until it needs the skill.
+# disable-model-invocation: true   only you can start it, by writing /{name}
+---
+
+# {name}
+
+What to do, step by step. Write it as you would for a capable colleague who does not know your habits:
+
+1. ...
+2. ...
+
+Files next to this one (scripts, templates, examples) can be named here; the model reads them when it needs them.
+"""
+
+
 class Client:
-    """One page or window: which conversations it shows, and how far it has read.
+    """The desktop window: which conversations it shows, and how far it has read.
 
     A slow one does not slow anybody else down: what happens while it is busy
-    waits in the logs, and reaches it as one larger batch.
+    waits in the logs, and reaches it as one larger batch. It is on this machine,
+    so it may name files of it, see attach_file."""
 
-    local: the other end may name files of this machine, see attach_file."""
-
-    def __init__(self, host: Host, send: Callable[[dict], Awaitable[None]], local: bool = False):
+    def __init__(self, host: Host, send: Callable[[dict], Awaitable[None]]):
         self._host, self._send = host, send
         self._sending = asyncio.Lock()
         self._watching: dict[str, tuple[Engine, str | None, int]] = {}  # with stream and after
@@ -433,28 +762,34 @@ class Client:
         self._inputs: asyncio.Queue[dict] = asyncio.Queue()
         self._methods = {
             "open_session": self._open, "unwatch": self._unwatch, "close_session": self._close,
-            "projects": host.projects, "remove_project": self._remove_project, "folders": self._folders,
-            "changes": host.changes, "worktree": host.worktree, "remove_worktree": host.remove_worktree,
+            "projects": host.projects, "remove_project": host.remove_project, "restore_project": host.restore_project,
+            "mcp_config": host.mcp_config, "save_mcp_server": host.save_mcp_server, "change_mcp_server": host.change_mcp_server,
+            "remove_mcp_server": host.remove_mcp_server, "paste_mcp": host.paste_mcp, "agree_project_mcp": host.agree_project_mcp,
+            "set_skill": host.set_skill, "new_skill": host.new_skill, "delete_skill": host.delete_skill,
+            "project_preview": host.project_preview, "rename_session": host.rename_session, "pin_session": host.pin_session,
+            "archive_session": host.archive_session, "delete_preview": host.delete_preview, "delete_session": host.delete_session,
+            "changes": host.changes, "revert_file": host.revert_file, "worktree": host.worktree, "remove_worktree": host.remove_worktree,
             "branch": host.branch, "show_file": host.show_file, "show_picture": host.show_picture, "find_files": self._find_files, "list_folder": self._list_folder, "task_log": self._task_log, "project_branch": self._project_branch,
             "settings": host.settings, "save_settings": host.save_settings, "rules": host.rules, "remove_rule": host.remove_rule,
             "activate_provider": host.activate_provider, "test_provider": host.test_provider, "refresh_models": host.refresh_models,
-            "restore_environment": host.restore_environment,
+            "restore_environment": host.restore_environment, "detect_search": host.detect_search,
             "browser_watch": self._browser_watch, "browser_go": self._browser_go, "browser_dialog": self._browser_dialog,
             "browser_copy": self._browser_copy, "browser_close": self._browser_close, "browser_forget": self._browser_forget,
-            "browser_pick": self._browser_pick, "browser_show": self._browser_show, "browser_picture": self._browser_picture, "skills": self._skills, "server_options": self._server_options, "server_start": self._server_start,
+            "browser_pick": self._browser_pick, "browser_show": self._browser_show, "browser_reveal": self._browser_reveal, "browser_control": self._browser_control, "browser_continue": self._browser_continue, "browser_picture": self._browser_picture, "skills": self._skills, "skipped_skills": self._skipped_skills, "server_options": self._server_options, "server_start": self._server_start,
             "server_log": self._server_log, "server_stop": self._server_stop,
             "instructions": self._instructions, "save_instructions": self._save_instructions,
-        }
-        self._local = local
-        if local:
             # no port, so no HTTP for what is large
-            self._methods |= {"upload": self._upload, "picture": self._picture}
-            # the window must keep these to itself. A page that may name a file can
-            # read every file, and the folders are chosen in the system's own dialog
-            self._methods |= {"attach_file": self._attach_file, "add_project": self._add_project,
-                              "set_keys": host.set_keys}
-        # these two change which keys there are. In a window it goes through the shell, which keeps the keys
-        self._methods |= {"save_provider": host.save_provider, "remove_provider": host.remove_provider}
+            "upload": self._upload, "picture": self._picture,
+            # folders are chosen in the system's own dialog
+            "attach_draft": self._attach_draft, "attach_file": self._attach_file, "add_project": self._add_project, "check_folder": self._check_folder, "set_keys": host.set_keys,
+            "project_settings": self._project_settings, "save_project": self._save_project,
+            "fork_preview": host.fork_preview, "fork_session": host.fork_session,
+            "forget_memory": self._forget_memory, "forget_project": self._forget_project,
+            # for the shell, which opens a terminal there (U13). The page may ask too: it only learns a folder it knows
+            "terminal_folder": self._terminal_folder,
+            # these two change which keys there are. They come through the shell, which keeps the keys
+            "save_provider": host.save_provider, "remove_provider": host.remove_provider,
+        }
 
     async def send(self, message: dict) -> None:
         async with self._sending:
@@ -489,7 +824,7 @@ class Client:
             stream, after = engine.stream, 0
             self._watching[session_id] = (engine, stream, after)
             await self.send({"type": "reset", "session_id": session_id, "stream": stream, "cwd": engine.cwd,
-                             "project": engine.project, "models": _priced_models()})
+                             "project": engine.project})
             if self._watching.get(session_id) != (engine, stream, after) or stream != engine.stream:
                 return  # opened again or started anew meanwhile, which has rung the bell
         if after < len(engine.log):
@@ -542,6 +877,8 @@ class Client:
                 elif kind == "set_model" and command.get("provider") is not None:
                     sent = await self._host.set_model(session_id, command.get("model"), command["provider"])
                 else:
+                    if kind in ("interrupt", "send_now"):  # the model may wait for the user in the browser
+                        self._host.browser.resume(session_id, stopped=True)
                     sent = await self._host.engine(session_id).send(command)
                 if not sent:
                     problem = "the engine is not running"
@@ -626,6 +963,20 @@ class Client:
         self._host.engine(session_id)
         await asyncio.to_thread(self._host.browser.show, session_id, tab)
 
+    async def _browser_reveal(self, session_id, tab=None) -> None:
+        """The real window of the tab in front of the others (U9)."""
+        self._host.engine(session_id)
+        await asyncio.to_thread(self._host.browser.reveal, session_id, tab)
+
+    async def _browser_control(self, session_id, manual) -> None:
+        self._host.engine(session_id)
+        await asyncio.to_thread(self._host.browser.control, session_id, manual)
+
+    async def _browser_continue(self, session_id, approval=None, accept=True) -> None:
+        """The user has done what the model handed over: it goes on."""
+        self._host.engine(session_id)
+        self._host.browser.resume(session_id, stopped=not accept, approval=approval)
+
     async def _browser_picture(self, session_id, tab=None, x=0, y=0, width=0, height=0) -> str:
         """What is in sight of the page, or a part of it: a JPEG in base64."""
         self._host.engine(session_id)
@@ -650,13 +1001,22 @@ class Client:
         self._host.engine(session_id)
         return await asyncio.to_thread(lambda: self._host.browser.tab(session_id, tab).pick(x, y))
 
-    async def _skills(self, session_id=None, project=None) -> list[dict]:
-        """What the user can start with /name."""
-        if not settings.describe()["values"]["skills"]:
+    async def _skills(self, session_id=None, project=None, all=False) -> list[dict]:
+        """What the user can start with /name. all: those that are off too, and also when skills are off, for the settings page."""
+        values = settings.describe()["values"]
+        if not values["skills"] and not all:
             return []
-        where = self._host.engine(session_id).cwd if session_id is not None else projects.resolve_folder(project)
-        found = await asyncio.to_thread(SkillLoader, where)
-        return [{"name": s.name, "description": s.description, "source": s.source} for s in found.skills.values()]
+        where = self._host.engine(session_id).cwd if session_id is not None else projects.resolve_folder(project) if project else self._host.cwd
+        found = await asyncio.to_thread(SkillLoader, where, None, values["disabled_skills"])
+        return [{"name": s.name, "description": s.description, "source": s.source, "enabled": s.name in found.skills,
+                 "by_model": s.by_model, "path": str(s.path)} for s in (found.all if all else found.skills).values()]
+
+    async def _skipped_skills(self, session_id=None, project=None) -> list[dict]:
+        """The SKILL.md files that are not used, and why (U6f): {path, source, reason, name?, by?, by_path?}.
+        reason: unreadable, too_large, bad_name, no_description, outside_project, or shadowed by
+        one of the same name `by` that source. Only shown: what the model sees stays as it is."""
+        where = self._host.engine(session_id).cwd if session_id is not None else projects.resolve_folder(project) if project else self._host.cwd
+        return (await asyncio.to_thread(SkillLoader, where)).skipped
 
     async def _server_options(self, session_id) -> list[dict]:
         """new: it is from a file of the project that the user has not agreed to yet, see trust.py"""
@@ -700,16 +1060,63 @@ class Client:
 
     async def _check_project(self, path: str | None) -> None:
         """With a window, a folder becomes a project only through add_project."""
-        if self._local and path not in (None, self._host.cwd) and not await asyncio.to_thread(projects.known, path):
+        if path not in (None, self._host.cwd) and not await asyncio.to_thread(projects.known, path):
             raise ValueError(f"{path} is not one of the projects")
 
-    async def _add_project(self, path, chosen=True) -> dict:
-        """chosen: by the user, not just the folder that the window was started in."""
+    async def _add_project(self, path, chosen=True, name=None, memory=None) -> dict:
+        """chosen: by the user, not just the folder that the window was started in.
+        name, memory: chosen when it was created, see ProjectDialog. Without them nothing changes."""
         folder = await asyncio.to_thread(projects.resolve_folder, path)
         home = projects.contains_home(folder)
         if chosen or not home:
             await asyncio.to_thread(projects.touch, folder)
+        if name is not None or memory is not None:
+            await asyncio.to_thread(projects.change, folder, name, memory)
         return {"path": folder, "contains_home": home}
+
+    async def _check_folder(self, path) -> dict:
+        """A folder that the user has picked, before it becomes a project. known: it is one already."""
+        folder = await asyncio.to_thread(projects.resolve_folder, path)
+        known = await asyncio.to_thread(projects.known, folder)
+        return {"path": folder, "contains_home": projects.contains_home(folder), "known": known,
+                "git": await asyncio.to_thread(projects.in_repository, folder)}
+
+    async def _terminal_folder(self, session_id=None, project=None) -> dict:
+        """Where a conversation works, in its worktree too, even when it is not open; or the folder of a
+        project. One that has gone is an error: no other folder takes its place."""
+        if session_id is not None:
+            def where() -> str | None:
+                engine = self._host.sessions.get(session_id)
+                if engine is not None:
+                    return engine.cwd
+                record = worktrees.find(session_id)
+                return worktrees.folder(record) if record is not None else read_session(session_id).cwd
+            try:
+                path = await asyncio.to_thread(where)
+            except (FileNotFoundError, ValueError) as e:
+                raise ValueError(f"no such conversation: {e}") from None
+        else:
+            await self._check_project(project)
+            path = project or self._host.cwd
+        if not path or not await asyncio.to_thread(os.path.isdir, path):
+            raise ValueError(f"the folder is gone: {path}")
+        return {"path": os.path.realpath(path)}
+
+    async def _project_settings(self, project) -> dict:
+        await self._check_project(project)
+        return await self._host.project_settings(project)
+
+    async def _save_project(self, project, name=None, memory=None) -> dict:
+        await self._check_project(project)
+        return await self._host.save_project(project, name, memory)
+
+    async def _forget_memory(self, project, store, file) -> dict:
+        await self._check_project(project)
+        return await self._host.forget_memory(project, store, file)
+
+    async def _forget_project(self, project) -> dict:
+        await self._check_project(project)
+        return await self._host.forget_project(project)
 
     async def _folder(self, session_id, project) -> str:
         if session_id is not None:
@@ -739,14 +1146,23 @@ class Client:
         await self._check_project(project)
         await asyncio.to_thread(settings.save_instructions, text, project)
 
-    async def _remove_project(self, path) -> None:
-        await asyncio.to_thread(projects.remove, path)
-
-    async def _folders(self, path="~") -> dict:
-        return await asyncio.to_thread(projects.list_folders, path)
-
     async def _upload(self, session_id, name, data) -> dict:
         return await self._host.upload(session_id, base64.b64decode(data, validate=True), name)
+
+    async def _attach_draft(self, session_id, file, name) -> dict:
+        """A branch may send the discarded message again. Copy its attachment only on submit."""
+        def read():
+            child = read_session(session_id)
+            if not child.forked_from or file not in child.forked_from.get("draft_files", []):
+                raise ValueError("This file was not attached to the selected draft")
+            parent = read_session(child.forked_from["session_id"])
+            path = attachments.stored(file, attachments.folder(parent.session_id))
+            if path is None or path.is_symlink() or path.stat().st_size > attachments.MAX_DOCUMENT:
+                raise ValueError("The original attachment is unavailable")
+            return path.read_bytes()
+
+        self._host.engine(session_id)
+        return await self._host.upload(session_id, await asyncio.to_thread(read), name)
 
     async def _attach_file(self, session_id, path) -> dict:
         def read() -> bytes:
@@ -764,10 +1180,3 @@ class Client:
         path = self._host.picture(session_id, file)
         data = await asyncio.to_thread(path.read_bytes)
         return {"type": attachments.MIME[path.suffix], "data": base64.b64encode(data).decode()}
-
-
-def _priced_models() -> list[str]:
-    """Suggestions for the model field: what the user keeps prices for."""
-    with contextlib.suppress(OSError, ValueError, TypeError):
-        return sorted(json.loads(PRICING_FILE.read_text(encoding="utf-8")))
-    return []

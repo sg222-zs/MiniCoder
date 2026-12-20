@@ -21,7 +21,6 @@ class RoleLLM:
 
     total_prompt_tokens = 0
     total_completion_tokens = 0
-    estimated_cost = None
 
     def chat(self, messages, tools=None, on_token=None, on_reasoning=None):
         prompt = messages[-1]["content"]

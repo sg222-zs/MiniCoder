@@ -6,7 +6,9 @@ scripts or reference files the instructions point to (see docs/改造方案.md
 section 8.E; modelled on learn-claude-code s07).
 
     minicoder/builtin/<name>/SKILL.md              those that we bring along
+    ~/.agents/skills/<name>/SKILL.md               user skills of the open standard, which other tools write too
     ~/.minicoder/skills/<name>/SKILL.md            user skills, every project
+    <project root>/.agents/skills/<name>/SKILL.md      committed with the repo, the open standard
     <project root>/.minicoder/skills/<name>/SKILL.md   committed with the repo
 
 Only "name: description" lines go into the system prompt, so twenty skills
@@ -14,8 +16,10 @@ cost a few hundred tokens instead of twenty documents. The model calls
 load_skill(name) when a task matches; the file is read again at that moment,
 so an edit made during the session is picked up.
 
-Of two with the same name the more specific one wins: project, user, built-in. So
-whoever does not like one of ours writes their own. One that comes with the project
+Of two with the same name the more specific one wins: project, user, built-in, and at one
+level .minicoder before .agents. So whoever does not like one of ours writes their own. The
+user can also turn single skills off (U6e): they are left out of the catalog, of / and of
+load_skill, as if they were not there. One that comes with the project
 is shown to the user before its first use, see trust.py.
 
 The user starts a skill with /name, followed by what it is about. With
@@ -33,7 +37,9 @@ from pathlib import Path
 
 BUILTIN_DIR = Path(__file__).parent / "builtin"
 USER_SKILLS_DIR = Path.home() / ".minicoder" / "skills"
+USER_AGENTS_DIR = Path.home() / ".agents" / "skills"
 PROJECT_SKILLS_SUBDIR = Path(".minicoder") / "skills"
+PROJECT_AGENTS_SUBDIR = Path(".agents") / "skills"
 MANIFEST = "SKILL.md"
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -137,20 +143,21 @@ def project_root(cwd: str) -> Path:
     return Path(root)
 
 
-def _read_skill(manifest: Path, source: str) -> Skill | None:
+def _read_skill(manifest: Path, source: str) -> Skill | dict:
+    """The skill, or why it is none: {"reason", "name"?}, for the settings page (U6f)."""
     try:
         if manifest.stat().st_size > MAX_MANIFEST_BYTES:
-            return None
+            return {"reason": "too_large"}
         text = manifest.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
-        return None
+        return {"reason": "unreadable"}
     meta, body = parse_frontmatter(text)
     name = (meta.get("name") or manifest.parent.name).strip().lower()
     if not NAME_RE.match(name):
-        return None
+        return {"reason": "bad_name", "name": name}
     description = meta.get("description") or _first_prose_line(body)
     if not description.strip():
-        return None  # a catalog entry with no description cannot be chosen
+        return {"reason": "no_description", "name": name}  # a catalog entry with no description cannot be chosen
     return Skill(
         name=name,
         description=_one_line(description, MAX_DESCRIPTION),
@@ -160,11 +167,12 @@ def _read_skill(manifest: Path, source: str) -> Skill | None:
     )
 
 
-def scan_dir(skills_dir: Path, source: str, confine_to: Path | None = None) -> list[Skill]:
+def scan_dir(skills_dir: Path, source: str, confine_to: Path | None = None, skipped: list[dict] | None = None) -> list[Skill]:
     """Every <skills_dir>/*/SKILL.md that parses. With confine_to, a manifest
     whose real path leaves that directory (a symlink out of the repo) is
     skipped: a cloned repository must not be able to point load_skill at
-    ~/.ssh. User skills are not confined; symlinking them in is normal."""
+    ~/.ssh. User skills are not confined; symlinking them in is normal.
+    skipped: gets those that are left out, {"path", "source", "reason", "name"?}."""
     if not skills_dir.is_dir():
         return []
     confine = confine_to.resolve() if confine_to is not None else None
@@ -173,30 +181,51 @@ def scan_dir(skills_dir: Path, source: str, confine_to: Path | None = None) -> l
         if not manifest.is_file():
             continue
         if confine is not None and not manifest.resolve().is_relative_to(confine):
-            continue
-        skill = _read_skill(manifest, source)
-        if skill is not None:
-            found.append(skill)
+            read: Skill | dict = {"reason": "outside_project"}
+        else:
+            read = _read_skill(manifest, source)
+        if isinstance(read, Skill):
+            found.append(read)
+        elif skipped is not None:
+            skipped.append({"path": str(manifest), "source": source, **read})
     return found
 
 
 class SkillLoader:
     """The user and project skill directories, merged by name."""
 
-    def __init__(self, cwd: str, user_dir: Path | None = None):
+    def __init__(self, cwd: str, user_dir: Path | None = None, disabled=()):
         self.user_dir = Path(user_dir) if user_dir is not None else USER_SKILLS_DIR
         root = project_root(cwd)
         self.project_dir = root / PROJECT_SKILLS_SUBDIR
         self._project_root = root
+        self.disabled = set(disabled)  # names the user has turned off
+        self.all: dict[str, Skill] = {}  # those that are off too, for the settings page
         self.skills: dict[str, Skill] = {}
+        self.skipped: list[dict] = []  # those that are not there and why, for the settings page too (U6f)
         self.scan()
 
     def scan(self) -> None:
-        merged = {skill.name: skill for skill in scan_dir(BUILTIN_DIR, "builtin")}
-        merged |= {skill.name: skill for skill in reversed(scan_dir(self.user_dir, "user"))}
-        for skill in scan_dir(self.project_dir, "project", confine_to=self._project_root):
-            merged[skill.name] = skill  # project overrides user
-        self.skills = dict(sorted(merged.items()))
+        skipped: list[dict] = []
+        merged: dict[str, Skill] = {}
+
+        def add(skill: Skill) -> None:  # the later one wins
+            if (old := merged.get(skill.name)) is not None:
+                skipped.append({"path": str(old.path), "source": old.source, "reason": "shadowed", "name": skill.name,
+                                "by": skill.source, "by_path": str(skill.path)})
+            merged[skill.name] = skill
+
+        for skill in scan_dir(BUILTIN_DIR, "builtin", skipped=skipped):
+            add(skill)
+        for folder in (USER_AGENTS_DIR, self.user_dir):
+            for skill in reversed(scan_dir(folder, "user", skipped=skipped)):  # of two in one folder, the first
+                add(skill)
+        for sub in (PROJECT_AGENTS_SUBDIR, PROJECT_SKILLS_SUBDIR):
+            for skill in scan_dir(self._project_root / sub, "project", confine_to=self._project_root, skipped=skipped):
+                add(skill)  # project overrides user
+        self.skipped = skipped
+        self.all = dict(sorted(merged.items()))
+        self.skills = {name: skill for name, skill in self.all.items() if name not in self.disabled}
 
     def catalog(self, max_chars: int = MAX_CATALOG_CHARS) -> str:
         """One `- name: description` line per skill, cut to max_chars with a

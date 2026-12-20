@@ -13,6 +13,10 @@ docs/改造方案.md section 8.F; modelled on learn-claude-code s11).
   carries only its head and tail.
 - A task never outlives the session: every one has a timeout, and close()
   kills what is left, whole process group included.
+- Foreground commands run here too (foreground=True): the bash tool waits for
+  them, and meanwhile a page can show what they write, stop them, or move them
+  to the background, like Ctrl+B in Claude Code. They are no notice: their
+  result is the tool's, unless they were moved.
 """
 
 from __future__ import annotations
@@ -49,6 +53,7 @@ class Task:
     status: str = "running"  # running | completed | failed | timed out | stopped by the user
     seconds: float = 0.0
     done: bool = False  # the process has ended and status is final
+    foreground: bool = False  # a bash call waits for it; its result is that call's
 
 
 def is_notice(message: dict) -> bool:
@@ -76,11 +81,8 @@ def read_log(path: Path, head: int = NOTICE_HEAD, tail: int = NOTICE_TAIL) -> st
 class BackgroundManager:
     """The background tasks of one session."""
 
-    def __init__(self, runner, wait_at_end: bool = False, on_event=None, max_running: int = MAX_RUNNING):
+    def __init__(self, runner, on_event=None, max_running: int = MAX_RUNNING):
         self.runner = runner
-        # one-shot runs exit after the last answer, so they must wait for
-        # results; the REPL hands control back and delivers them next turn
-        self.wait_at_end = wait_at_end
         self.on_event = on_event  # callback(str) for one-line status messages
         self.on_change = lambda tasks: None  # callback(describe()) when one begins, ends or goes. From any thread
         self.max_running = max_running
@@ -96,11 +98,12 @@ class BackgroundManager:
 
     # -- starting and finishing ------------------------------------------------
 
-    def start(self, command: str, cwd: str, timeout: int = DEFAULT_TIMEOUT, runner=None) -> Task:
+    def start(self, command: str, cwd: str, timeout: int = DEFAULT_TIMEOUT, runner=None, foreground: bool = False) -> Task:
         """Spawn the command, on `runner` if it is not the usual one. Raises
-        BackgroundError, SandboxError or OSError."""
+        BackgroundError, SandboxError or OSError. One in the foreground has no limit:
+        the model waits for it."""
         with self._changed:
-            if len(self.running()) >= self.max_running:
+            if not foreground and len([t for t in self.running() if not t.foreground]) >= self.max_running:
                 raise BackgroundError(
                     f"{self.max_running} background tasks are already running; wait for one to finish"
                 )
@@ -111,14 +114,14 @@ class BackgroundManager:
             log = self._log_dir / f"{task_id}.log"
             with log.open("wb") as out:
                 proc, kill = (runner or self.runner).spawn(command, cwd=cwd, timeout=timeout, stdout=out)
-            task = self._tasks[task_id] = Task(task_id, command, timeout, log, proc, kill)
+            task = self._tasks[task_id] = Task(task_id, command, timeout, log, proc, kill, foreground=foreground)
         threading.Thread(target=self._watch, args=(task,), name=task_id, daemon=True).start()
         self.on_change(self.describe())
         return task
 
     def describe(self) -> list[dict]:
         """For a page: those that run, and those that have ended and the model does not know it yet."""
-        return [{"id": t.id, "command": t.command, "status": t.status, "log": str(t.log),
+        return [{"id": t.id, "command": t.command, "status": t.status, "log": str(t.log), "foreground": t.foreground,
                  "seconds": round(t.seconds if t.done else time.monotonic() - t.started)} for t in self.tasks()]
 
     def _watch(self, task: Task) -> None:
@@ -136,7 +139,7 @@ class BackgroundManager:
             task.done = True
             self._changed.notify_all()
         self.on_change(self.describe())
-        if self._tasks.get(task.id) is task:
+        if self._tasks.get(task.id) is task and not task.foreground:
             self._notify(f"{task.id} {task.status} after {task.seconds:.0f}s: {_short(task.command)}")
 
     # -- state -------------------------------------------------------------------
@@ -150,25 +153,29 @@ class BackgroundManager:
 
     def finished(self) -> list[Task]:
         """Done, and the model has not been told yet."""
-        return [t for t in self.tasks() if t.done]
+        return [t for t in self.tasks() if t.done and not t.foreground]
 
     def wait_all(self) -> None:
-        """Block until nothing is running. Bounded by the task timeouts."""
+        """Block until nothing is running in the background. Bounded by the task timeouts."""
+        def running():
+            return [t for t in self.running() if not t.foreground]
         with self._changed:
-            running = self.running()
-            if not running:
+            if not running():
                 return
-            self._notify(f"waiting for {', '.join(t.id for t in running)}")
-            while self.running():
+            self._notify(f"waiting for {', '.join(t.id for t in running())}")
+            while running():
                 self._changed.wait(0.5)  # a bounded wait keeps Ctrl+C working on Windows
 
-    def collect(self) -> list[str]:
+    def collect(self, on_finished=None) -> list[str]:
         """Notices for every finished task, each handed out once."""
         with self._changed:
             done = self.finished()
             for task in done:
                 del self._tasks[task.id]
         if done:
+            if on_finished:
+                for task in done:
+                    on_finished(task)
             self.on_change(self.describe())
         return [self._notice(t) for t in done]
 
@@ -182,6 +189,33 @@ class BackgroundManager:
             f"Full log: {task.log}\n"
             f"Output:\n{read_log(task.log) or '(no output)'}"
         )
+
+    # -- the foreground ------------------------------------------------------------
+
+    def wait_foreground(self, task: Task) -> bool:
+        """Until it ends, or the user moves it to the background: then True."""
+        with self._changed:
+            while task.foreground and not task.done:
+                self._changed.wait(0.5)
+            return not task.foreground
+
+    def to_background(self, task_id: str) -> bool:
+        """The user does not want to wait for it: the bash call returns, and the result comes as a notice."""
+        with self._changed:
+            task = self._tasks.get(task_id)
+            if task is None or not task.foreground or task.done:
+                return False
+            task.foreground = False
+            self._changed.notify_all()
+        self.on_change(self.describe())
+        return True
+
+    def forget(self, task: Task) -> None:
+        """A command in the foreground has ended, and its call has its result."""
+        with self._changed:
+            if self._tasks.get(task.id) is task:
+                del self._tasks[task.id]
+        self.on_change(self.describe())
 
     # -- stopping ------------------------------------------------------------------
 

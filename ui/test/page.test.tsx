@@ -1,11 +1,25 @@
 // The whole page, on a connection that answers what the test wants.
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { Window } from "../src/components/Window.tsx";
 import type { Attachment, HostMessage, Method, SessionEvent } from "../src/protocol.ts";
 import { App, NEW, setApp } from "../src/store.ts";
 import { Transport, type Handlers, type Shell } from "../src/transport.ts";
 import { messages, results } from "./recorded.ts";
+
+/** xterm.js draws on a canvas, which jsdom has not: a terminal that only remembers */
+const terminals: { written: (string | Uint8Array)[]; type: (data: string) => void }[] = [];
+vi.mock("@xterm/xterm", () => ({
+  Terminal: class {
+    cols = 80; rows = 24; written: (string | Uint8Array)[] = []; typed: (data: string) => void = () => {};
+    constructor() { terminals.push({ written: this.written, type: (d) => this.typed(d) }); }
+    open() {} loadAddon() {} focus() {} dispose() {}
+    write(data: string | Uint8Array) { this.written.push(typeof data === "string" ? data : new TextDecoder().decode(data)); }
+    onData(f: (data: string) => void) { this.typed = f; return { dispose() {} }; }
+    onResize() { return { dispose() {} }; }
+  },
+}));
+vi.mock("@xterm/addon-fit", () => ({ FitAddon: class { fit() {} } }));
 
 class Fake extends Transport {
   sent: Record<string, unknown>[] = [];
@@ -62,7 +76,7 @@ const write = (text: string) => act(() => fireEvent.change(field(), { target: { 
 
 async function open() {
   await say({ type: "connected", protocol: 2, cwd: "/w", last: "s" });
-  await say({ type: "reset", session_id: "s", stream: "x", cwd: "/w", project: "/w", models: [] });
+  await say({ type: "reset", session_id: "s", stream: "x", cwd: "/w", project: "/w" });
   await happen(READY);
 }
 
@@ -82,14 +96,31 @@ test("Enter sends, once, and not while a word is being picked", async () => {
   expect(host.commands()).toEqual([]);
   await enter();
   await enter();
-  expect(host.commands()).toEqual([{ type: "user_message", session_id: "s", text: "你好", attachments: [] }]);
+  expect(host.commands()).toEqual([{ type: "user_message", session_id: "s", text: "你好", attachments: [], id: expect.any(String) }]);
   expect(field().value).toBe("");
   await happen({ type: "turn_started", turn_id: "1", text: "你好" });
+  expect(screen.getByRole("button", { name: "停止" })).toBeTruthy(); // the field is empty
   write("more");
-  await enter(); // would be "stop" if it pressed the button
-  expect(host.commands()).toHaveLength(1);
+  expect(screen.queryByRole("button", { name: "停止" })).toBeNull(); // with something in it, the button sends
+  await enter(); // never "stop": it goes to the turn that runs
+  expect(host.commands()[1]).toMatchObject({ type: "user_message", text: "more" });
   fireEvent.click(screen.getByRole("button", { name: "停止" }));
-  expect(host.commands()[1]).toEqual({ type: "interrupt", session_id: "s" });
+  expect(host.commands()[2]).toEqual({ type: "interrupt", session_id: "s" });
+});
+
+test("an existing conversation shows the submission while awaiting acknowledgement", async () => {
+  await open();
+  await happen({ type: "turn_started", turn_id: "1", text: "old" }, { type: "turn_finished", turn_id: "1", status: "done", duration_ms: 5 });
+  write("follow-up");
+  fireEvent.click(screen.getByRole("button", { name: "发送" }));
+  expect(field().value).toBe("");
+  expect(screen.getByRole("log").textContent).toContain("follow-up");
+  expect(screen.getByRole("button", { name: "发送" }).querySelector(".spinner")).toBeNull();
+  write("next draft");
+  await waitFor(() => expect(host.commands()).toHaveLength(1));
+  await happen({ type: "turn_started", turn_id: "2", text: "follow-up", message_id: host.commands()[0]!.id });
+  expect(screen.getByRole("log").textContent?.match(/follow-up/g)).toHaveLength(1);
+  expect(field().value).toBe("next draft");
 });
 
 test("a message that was refused comes back, before what was written since", async () => {
@@ -156,10 +187,15 @@ test("a conversation begins with the first message, with what was chosen for it"
   host.answers.open_session = { session_id: "s" };
   await enter();
   expect(host.requests("open_session")).toMatchObject([{ session_id: null, project: "/w", worktree: true }]);
+  expect(field().value).toBe("");
+  expect(screen.getByRole("log").textContent).toContain("start");
+  write("next draft");
   expect(host.commands()).toEqual([]);
-  await say({ type: "reset", session_id: "s", stream: "x", cwd: "/copy", project: "/w", models: [] });
+  await say({ type: "reset", session_id: "s", stream: "x", cwd: "/copy", project: "/w" });
   await happen(READY);
   expect(host.commands().map((c) => c.type)).toEqual(["set_mode", "user_message"]);
+  expect(host.commands()[1]).toMatchObject({ text: "start" });
+  expect(field().value).toBe("next draft");
 });
 
 test("a first message survives an engine that cannot start", async () => {
@@ -167,7 +203,7 @@ test("a first message survives an engine that cannot start", async () => {
   write("start");
   host.answers.open_session = { session_id: "s" };
   await enter();
-  await say({ type: "reset", session_id: "s", stream: "x", cwd: "/w", project: "/w", models: [] });
+  await say({ type: "reset", session_id: "s", stream: "x", cwd: "/w", project: "/w" });
   await happen({ type: "engine_stopped", code: 1, stderr: "No API key found." });
   expect(field().value).toBe("start");
   expect(screen.getByRole("button", { name: "打开设置" })).toBeTruthy();
@@ -374,7 +410,9 @@ test("the browser opens when the model has a page, and passes on what the user d
   await listing(null);
   expect(screen.queryByRole("tab", { name: "浏览器" })).toBeNull();
   const page = { id: 1, url: "http://localhost:3000/", title: "Shop", loading: false, crashed: false, dialog: null };
-  await listing(page);
+  await say({ type: "sessions", sessions: [{ session_id: "s", project: "/w", cwd: "/w", status: "idle", preview: "p", provider: null, browser: { front: 1, present: 0, tabs: [{ ...page, url: "https://example.org/" }] }, finished: 0 }] } as HostMessage);
+  expect(host.requests("browser_watch")).toHaveLength(0);
+  await say({ type: "sessions", sessions: [{ session_id: "s", project: "/w", cwd: "/w", status: "idle", preview: "p", provider: null, browser: { front: 1, present: 1, tabs: [page] }, finished: 0 }] } as HostMessage);
   expect(screen.getByRole("tab", { name: "浏览器" }).getAttribute("aria-selected")).toBe("true");
   expect(host.requests("browser_watch")).toMatchObject([{ session_id: "s", on: true, width: 600, height: 400 }]);
   const view = screen.getByRole("img", { name: "网页" }), keys = screen.getByRole("textbox", { name: "在网页里输入" });
@@ -382,6 +420,7 @@ test("the browser opens when the model has a page, and passes on what the user d
   fireEvent.keyDown(keys, { key: "Escape", keyCode: 27 }); // for the page, and does not stop the turn
   fireEvent.compositionStart(keys);
   fireEvent.keyDown(keys, { key: "n", keyCode: 229 });
+  fireEvent.keyDown(keys, { key: "Enter", keyCode: 13, isComposing: true });
   fireEvent.compositionEnd(keys, { data: "你好" });
   expect(host.commands()).toMatchObject([{ kind: "down", x: 30, y: 40, button: "left" }, { kind: "key", key: "Escape" }, { kind: "text", text: "你好" }]);
   await say({ type: "browser_list", session_id: "s", tab: 1, x: 1, y: 2, width: 50, index: 0, options: [{ label: "Small", disabled: false }, { label: "Large", disabled: false }] });
@@ -408,7 +447,7 @@ test("an element of the page gets a remark that goes along with the message", as
   const listing = (more: object) => say({ type: "sessions", sessions: [{ session_id: "s", project: "/w", cwd: "/w", status: "idle", preview: "p", provider: null, browser: null, server: null, finished: 0, ...more }] } as HostMessage);
   await listing({});
   await act(async () => { app.browse(); await new Promise((r) => setTimeout(r, 5)); });
-  await act(async () => { fireEvent.click(screen.getByRole("button", { name: /npm run dev/ })); await new Promise((r) => setTimeout(r, 5)); });
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "dev" })); await new Promise((r) => setTimeout(r, 5)); });
   expect(host.requests("server_start")).toMatchObject([{ name: "dev" }]); // not a command: that is for the host to know
   expect(screen.getByRole("alert").textContent).toContain("服务启动后退出了");
   await listing({ browser: { front: 1, tabs: [{ id: 1, url: "http://localhost:3000/", title: "", loading: false, crashed: false, dialog: null }] }, server: { command: "npm run dev", url: "http://localhost:3000/", running: true } });
@@ -437,12 +476,12 @@ test("the answer stays in sight when the page was checked after it", async () =>
 
 test("the ring says how full the context is and what was saved", async () => {
   await open();
-  const usage = { type: "usage", prompt_tokens: 900_000, completion_tokens: 4000, estimated_cost_usd: 0.0123, context_ratio: 0.3027, context_tokens: 155_000, context_fixed: 16_000, context_limit: 512_000 };
-  await happen({ ...usage, cache_hit_ratio: 0.914, by_purpose: { chat: { calls: 9, prompt: 1, completion: 1 }, review: { calls: 2, prompt: 3000, completion: 100 } } });
+  const usage = { type: "usage", prompt_tokens: 900_000, completion_tokens: 4000, context_ratio: 0.3027, context_tokens: 155_000, context_fixed: 16_000, context_limit: 512_000 };
+  await happen({ ...usage, cache_hit_ratio: 0.914, cached_tokens: 820_000, by_purpose: { chat: { calls: 9, prompt: 1, completion: 1 }, review: { calls: 2, prompt: 3000, completion: 100 } } });
   fireEvent.click(screen.getByRole("button", { name: "上下文用了 30%" }));
   const said = () => screen.getByRole("dialog", { name: "上下文和用量" }).textContent;
-  expect(said()).toBe("上下文压缩已用 30%155k / 512k token说明和工具16k对话内容139k空闲357k这个对话的用量输入缓存命中 91%900k输出4k其中自动审查2 次3k大约花费$0.0123");
-  await happen({ ...usage, cache_hit_ratio: null, estimated_cost_usd: null });
+  expect(said()).toBe("上下文压缩已用 30%155k / 512k token说明和工具16k对话内容139k空闲357k这个对话的用量输入对话缓存命中 91%900k其中命中缓存820k输出4k其中自动审查2 次输入 3k · 输出 100");
+  await happen({ ...usage, cache_hit_ratio: null, cached_tokens: null });
   expect(said()).not.toMatch(/缓存|\$/);
 });
 
@@ -482,15 +521,17 @@ test("the start page leads everywhere and shows what is running", async () => {
   expect(host.commands().at(-1)).toEqual({ type: "stop_task", session_id: "s", id: "bg_1" });
   host.answers.task_log = "3 passed";
   await act(async () => { fireEvent.click(screen.getAllByRole("button", { name: "输出" })[0]!); await new Promise((r) => setTimeout(r, 5)); });
-  expect(screen.getByRole("dialog").textContent).toContain("3 passed");
-  fireEvent.click(screen.getByRole("button", { name: "关闭" }));
+  expect(host.requests("task_log").at(-1)).toMatchObject({ session_id: "s", task_id: "bg_1" });
+  expect(screen.getByRole("tab", { name: "pytest -q" })).toBeTruthy(); // in a tab of the panel, as it writes
+  expect(screen.getByText("3 passed")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "起始页" }));
   const field = screen.getByRole("textbox", { name: "打开网址" });
   fireEvent.change(field, { target: { value: "localhost:3000" } });
   await act(async () => { fireEvent.submit(field); await new Promise((r) => setTimeout(r, 5)); });
   expect(host.requests("browser_go")).toMatchObject([{ action: "open", url: "http://localhost:3000" }]);
   await happen(READY);
   fireEvent.click(screen.getByRole("button", { name: "起始页" }));
-  expect(screen.queryByText("pytest -q")).toBeNull(); // it has ended with the process before
+  expect(document.querySelector(".home")!.textContent).not.toContain("pytest -q"); // it has ended with the process before
 });
 
 test("the user has the conversation compacted, and it is blocked meanwhile", async () => {
@@ -502,10 +543,10 @@ test("the user has the conversation compacted, and it is blocked meanwhile", asy
   await happen({ type: "compact_started" });
   expect(screen.getByText(/正在压缩对话/)).toBeTruthy();
   write("next");
-  await enter();
-  expect(host.commands()).toHaveLength(1);
+  await enter(); // it waits until the summary is done, see serve.py
+  expect(host.commands()[1]).toMatchObject({ type: "user_message", text: "next" });
   fireEvent.click(screen.getByRole("button", { name: "停止" }));
-  expect(host.commands()[1]).toEqual({ type: "interrupt", session_id: "s" });
+  expect(host.commands()[2]).toEqual({ type: "interrupt", session_id: "s" });
   await happen({ type: "compact_finished", status: "failed", error: "no connection", before: 9, after: 9, summary: false });
   expect(screen.getByText(/没能压缩，对话保持原样/)).toBeTruthy();
   await happen({ type: "compact_started" }, { type: "compact_finished", status: "done", error: null, before: 410000, after: 12000, summary: true });
@@ -716,7 +757,7 @@ test("how long the model thinks has four levels, whatever the model calls them",
   write("start");
   host.answers.open_session = { session_id: "s" };
   await enter();
-  await say({ type: "reset", session_id: "s", stream: "x", cwd: "/w", project: "/w", models: [] });
+  await say({ type: "reset", session_id: "s", stream: "x", cwd: "/w", project: "/w" });
   await happen({ ...READY, effort: { chosen: "medium", used: "high", levels: ["low", "high", "max"] } });
   expect(host.commands().map((c) => [c.type, c.effort])).toEqual([["set_effort", "low"], ["user_message", undefined]]);
   await happen({ type: "effort_changed", effort: { chosen: "low", used: "low", levels: ["low", "high", "max"] } });
@@ -739,4 +780,408 @@ test("the menu beside the field leads to files, names and actions", async () => 
   fireEvent.click(screen.getByRole("button", { name: "添加" }));
   expect(screen.getByRole("menuitem", { name: /^操作和技能/ }).hasAttribute("disabled")).toBe(true); // only at the beginning
   expect(screen.queryByRole("menuitem", { name: /^网页截图/ })).toBeNull();
+});
+
+test("while a turn runs, a message waits in grey, can be taken back, and joins the turn at its next step (U6b)", async () => {
+  await open();
+  await happen({ type: "turn_started", turn_id: "1", text: "fix it" }, { type: "tool_started", call_id: "t", name: "read_file", arguments: { file_path: "/w/a.py" } });
+  write("not that file");
+  await enter();
+  const first = host.commands()[0]!;
+  expect(first).toMatchObject({ type: "user_message", text: "not that file" });
+  expect(field().value).toBe("");
+  const waiting = () => screen.queryByRole("region", { name: "等待发送的消息" });
+  expect(waiting()?.textContent).toContain("not that file");
+  fireEvent.click(screen.getByRole("button", { name: "立即发送" }));
+  expect(host.commands()[1]).toEqual({ type: "send_now", session_id: "s" });
+
+  write("and add a test");
+  await enter();
+  write("typed since");
+  const second = host.commands()[2]!;
+  fireEvent.click(screen.getAllByRole("button", { name: "编辑" })[1]!);
+  expect(host.commands()[3]).toEqual({ type: "withdraw_message", session_id: "s", id: second.id });
+  await happen({ type: "message_withdrawn", id: second.id, text: "and add a test", attachments: [] });
+  expect(field().value).toBe("and add a test\ntyped since"); // in front of what was written since
+
+  await happen({ type: "tool_finished", call_id: "t", name: "read_file", status: "ok", result: "", duration_ms: 1 }, { type: "message_added", id: first.id, text: "not that file" });
+  expect(waiting()).toBeNull();
+  await happen({ type: "text_delta", text: "done" }, { type: "turn_finished", turn_id: "1", status: "done", duration_ms: 5 });
+  expect(screen.getByRole("log").textContent).toMatch(/fix it.*not that file.*done/);
+  // it has no snapshot of its own: going back to it leaves the files
+  fireEvent.click(screen.getByRole("button", { name: "撤销到这里（不恢复文件）" }));
+  expect(host.commands().at(-1)).toEqual({ type: "rewind", session_id: "s", turns: 1, text: "not that file", preview: true });
+  await happen({ type: "rewind_planned", turns: 1, files: [], kept: [], commands: false, known: true, added: true });
+  expect(screen.getByRole("dialog").textContent).toContain("没有自己的文件快照");
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "撤销" })));
+  await happen({ type: "rewound", turns: 1, files: [], kept: [] });
+  expect(screen.getByRole("log").textContent).toContain("fix it");
+  expect(screen.getByRole("log").textContent).not.toMatch(/not that file|done/);
+});
+
+test("a message that waits can be deleted; one that is refused, or whose engine stops, comes back", async () => {
+  await open();
+  await happen({ type: "turn_started", turn_id: "1", text: "go" });
+  for (const text of ["one", "two", "three"]) {
+    write(text);
+    await enter();
+  }
+  const [one, two, three] = host.commands();
+  fireEvent.click(screen.getAllByRole("button", { name: "删除" })[0]!);
+  await happen({ type: "message_withdrawn", id: one!.id, text: "one", attachments: [] });
+  expect(field().value).toBe("");
+  await happen({ type: "message_refused", id: three!.id, text: "three", attachments: [], reason: "no file was uploaded under this id", model: "m" });
+  expect(field().value).toBe("three");
+  await happen({ type: "engine_stopped", code: 1, stderr: "" });
+  expect(field().value).toBe("two\nthree");
+  expect(two).toMatchObject({ text: "two" });
+});
+
+test("Escape stops the turn also while something is being written, and it stays", async () => {
+  await open();
+  await happen({ type: "turn_started", turn_id: "1", text: "go" });
+  write("half a sen");
+  act(() => { fireEvent.keyDown(field(), { key: "Escape" }); });
+  expect(host.commands()).toEqual([{ type: "interrupt", session_id: "s" }]);
+  expect(field().value).toBe("half a sen");
+});
+
+function shell(more: Partial<Shell> = {}): Record<string, ReturnType<typeof vi.fn>> {
+  const fake = { pickFolder: vi.fn(), createProject: vi.fn(), openTerminal: vi.fn(async () => {}), setBusy: vi.fn(), notify: vi.fn(), setLanguage: vi.fn(), ...more };
+  host.shell = fake as unknown as Shell;
+  return fake as unknown as Record<string, ReturnType<typeof vi.fn>>;
+}
+
+const PROJECT = { path: "/w", name: "w", exists: true, used: "", git: true, memory: false, archived: [], sessions: [{ id: "s", saved_at: "2026-12-18 10:00:00", preview: "go" }] };
+
+test("a folder becomes a project with a name and a memory of its own, unless it is one already (U7)", async () => {
+  const fake = shell();
+  await open();
+  fake.pickFolder!.mockResolvedValueOnce({ path: "/home/me/cart", contains_home: false, known: false, git: true });
+  fake.createProject!.mockResolvedValueOnce({ path: "/home/me/cart", contains_home: false });
+  fireEvent.click(screen.getByRole("button", { name: "创建项目" }));
+  const dialog = screen.getByRole("dialog", { name: "创建项目" });
+  expect(screen.getByRole("button", { name: "创建" })).toHaveProperty("disabled", true); // no folder yet
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "选择…" })));
+  expect(screen.getByRole<HTMLInputElement>("textbox", { name: "文件夹" }).value).toBe("/home/me/cart");
+  const memory = screen.getByRole<HTMLInputElement>("checkbox", { name: /共享记忆/ });
+  expect(memory.checked).toBe(false); // off unless chosen
+  expect(dialog.textContent).toContain("同一个 git 仓库");
+  fireEvent.click(memory);
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "创建" })));
+  expect(fake.createProject).toHaveBeenCalledWith("cart", true);
+  expect(app.state.fresh.project).toBe("/home/me/cart");
+  // one that is a project already is opened at once
+  fake.pickFolder!.mockResolvedValueOnce({ path: "/w", contains_home: false, known: true });
+  fireEvent.click(screen.getByRole("button", { name: "创建项目" }));
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "选择…" })));
+  expect(screen.queryByRole("dialog", { name: "创建项目" })).toBeNull();
+  expect(fake.createProject).toHaveBeenCalledTimes(1);
+});
+
+test("what a project remembers can be seen and forgotten, where it was said too (U7)", async () => {
+  shell();
+  host.answers.projects = [PROJECT];
+  const record = { name: "uses-pnpm", kind: "project", store: "project", file: "uses-pnpm.md", description: "uses pnpm", body: "这个项目用 pnpm" };
+  host.answers.project_settings = { name: "w", memory: true, preferences: false, records: [record] };
+  host.answers.forget_memory = { name: "w", memory: true, preferences: false, records: [] };
+  host.answers.save_project = { busy: 1, project: { name: "w", memory: false, preferences: false, records: [] } };
+  await open();
+  await act(() => app.refreshProjects());
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "w 的更多操作" })));
+  await act(async () => fireEvent.click(screen.getByRole("menuitem", { name: "项目设置" })));
+  expect(screen.getByRole("dialog", { name: "项目设置" }).textContent).toContain("这个项目用 pnpm");
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "忘掉 uses pnpm" })));
+  expect(host.requests("forget_memory")).toMatchObject([{ project: "/w", store: "project", file: "uses-pnpm.md" }]);
+  expect(screen.getByRole("dialog", { name: "项目设置" }).textContent).not.toContain("这个项目用 pnpm");
+  await act(async () => fireEvent.click(screen.getByRole("checkbox", { name: /共享记忆/ })));
+  expect(host.requests("save_project")).toMatchObject([{ project: "/w", memory: false }]);
+  fireEvent.click(screen.getByRole("button", { name: "关闭" }));
+  // kept during a turn: said where it happened, and deleted from there
+  await happen({ type: "turn_started", turn_id: "1", text: "go" }, { type: "memory_saved", ...record }, { type: "turn_finished", turn_id: "1", status: "done" });
+  const fold = screen.getByText(/已记住：uses pnpm/).closest("details")!;
+  await act(async () => { fold.open = true; fireEvent(fold, new Event("toggle")); });
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "忘掉这一条" })));
+  expect(host.requests("forget_memory")).toHaveLength(2);
+  write("/remember 提交信息用中文");
+  await enter();
+  expect(host.commands().at(-1)).toEqual({ type: "remember", session_id: "s", text: "提交信息用中文" });
+  expect(field().value).toBe("");
+});
+
+test("a conversation is renamed, archived and found again, and deleted only after a question (U6d)", async () => {
+  shell();
+  const other = { id: "t", saved_at: "2026-12-18 09:00:00", preview: "older" };
+  host.answers.projects = [{ ...PROJECT, sessions: [...PROJECT.sessions, other] }];
+  host.answers.delete_preview = { running: false, worktree: null };
+  await open();
+  await act(() => app.refreshProjects());
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "《older》的更多操作" })));
+  await act(async () => fireEvent.click(screen.getByRole("menuitem", { name: "重命名" })));
+  fireEvent.change(screen.getByRole("textbox", { name: "重命名对话" }), { target: { value: "New name" } });
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "保存" })));
+  expect(host.requests("rename_session")).toMatchObject([{ session_id: "t", title: "New name" }]);
+
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "《older》的更多操作" })));
+  await act(async () => fireEvent.click(screen.getByRole("menuitem", { name: "归档" })));
+  expect(host.requests("archive_session")).toMatchObject([{ session_id: "t", archived: true }]);
+  host.answers.projects = [{ ...PROJECT, archived: [{ ...other, archived_at: "2026-12-19T00:00:00Z" }] }];
+  await act(() => app.refreshProjects());
+  expect(screen.queryByRole("button", { name: /older/ })).toBeNull();
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "已归档 1 个" })));
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "《older》的更多操作" })));
+  expect(screen.getByRole("menuitem", { name: "取消归档" })).toBeTruthy();
+  await act(async () => fireEvent.click(screen.getByRole("menuitem", { name: "删除…" })));
+  expect(screen.getByRole("dialog").textContent).toContain("不能恢复");
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "取消" })));
+  expect(host.requests("delete_session")).toHaveLength(0); // nothing without a yes
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "《older》的更多操作" })));
+  await act(async () => fireEvent.click(screen.getByRole("menuitem", { name: "删除…" })));
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "删除" })));
+  expect(host.requests("delete_session")).toMatchObject([{ session_id: "t", worktree: "remove" }]);
+});
+
+test("a copy with work in it asks what becomes of it (U6d)", async () => {
+  shell();
+  host.answers.projects = [PROJECT];
+  host.answers.delete_preview = { running: false, worktree: { project: "/w", repo: "/w", path: "/copy", branch: "mc/s", base: "abc", left_behind: 0, exists: true, commits: 2, uncommitted: 0 } };
+  await open();
+  await act(() => app.refreshProjects());
+  await act(async () => void app.deleteSession("s"));
+  expect(screen.getByRole("dialog").textContent).toContain("分支 mc/s 上 2 个新提交");
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "保留副本" })));
+  expect(host.requests("delete_session")).toMatchObject([{ session_id: "s", worktree: "keep" }]);
+});
+
+test("a project leaves the list with its conversations only if that is ticked, and comes back (U6d)", async () => {
+  shell();
+  host.answers.projects = [PROJECT];
+  host.answers.project_preview = { sessions: 1, running: false, unsaved: 0 };
+  await open();
+  await act(() => app.refreshProjects());
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "w 的更多操作" })));
+  await act(async () => fireEvent.click(screen.getByRole("menuitem", { name: "从列表移除…" })));
+  const box = screen.getByRole<HTMLInputElement>("checkbox", { name: /同时删除这个项目的 1 个对话/ });
+  expect(box.checked).toBe(false);
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "移除" })));
+  expect(host.requests("remove_project")).toMatchObject([{ path: "/w" }]);
+  expect(host.requests("remove_project")[0]).not.toHaveProperty("delete_sessions");
+  const toast = screen.getByRole("status", { hidden: true }); // a popover, which jsdom does not show
+  expect(toast.textContent).toContain("重新创建这个文件夹的项目就能找回对话");
+  await act(async () => fireEvent.click(within(toast).getByRole("button", { name: "撤销", hidden: true })));
+  expect(host.requests("restore_project")).toMatchObject([{ path: "/w" }]);
+
+  await act(async () => void app.removeProject("/w"));
+  fireEvent.click(screen.getByRole("checkbox", { name: /同时删除/ }));
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "移除" })));
+  expect(host.requests("remove_project").at(-1)).toMatchObject({ path: "/w", delete_sessions: true, worktree: "remove" });
+});
+
+test("the terminal is in the panel, with the commands the conversation has started (U13)", async () => {
+  const fake = shell();
+  let output: (bytes: Uint8Array | null) => void = () => {};
+  fake.openTerminal!.mockImplementation(async (_id: string, _cols: number, _rows: number, out: typeof output) => { output = out; return { id: 7, shell: "/bin/bash", cwd: "/w" }; });
+  fake.writeTerminal = vi.fn();
+  fake.closeTerminal = vi.fn();
+  await open();
+  await happen({ type: "turn_started", turn_id: "1", text: "go" }, { type: "tool_started", call_id: "b", name: "bash", arguments: { command: "npm test" } },
+    { type: "tasks_changed", tasks: [{ id: "bg_1", command: "npm run dev", status: "running", seconds: 75 }] });
+  await act(async () => app.openTab("terminal"));
+  expect(fake.openTerminal).toHaveBeenCalledWith("s", 80, 24, expect.any(Function));
+  expect(screen.getByText("bash")).toBeTruthy();
+  const jobs = screen.getByLabelText("这个对话启动的命令");
+  expect(jobs.textContent).toMatch(/npm test.*运行中.*npm run dev.*1 分 15 秒/);
+  fireEvent.click(screen.getByRole("button", { name: "停止 npm run dev" }));
+  expect(host.commands().at(-1)).toEqual({ type: "stop_task", session_id: "s", id: "bg_1" });
+  // a command in the background opens: its output in a tab, which can stop it too
+  host.answers.task_log = "ready on :5173";
+  await act(async () => { fireEvent.click(screen.getByTitle("打开输出：npm run dev")); await new Promise((r) => setTimeout(r, 5)); });
+  expect(screen.getByRole("tab", { name: "npm run dev" }).getAttribute("aria-selected")).toBe("true");
+  expect(screen.getByText("ready on :5173")).toBeTruthy();
+  fireEvent.click(document.querySelector<HTMLElement>(".job-output .bar button")!);
+  expect(host.commands().at(-1)).toEqual({ type: "stop_task", session_id: "s", id: "bg_1" });
+  await act(async () => app.openTab("terminal"));
+  await act(async () => output(new TextEncoder().encode("$ ")));
+  expect(terminals.at(-1)!.written.join("")).toContain("$ ");
+  act(() => terminals.at(-1)!.type("ls\r"));
+  expect(fake.writeTerminal).toHaveBeenCalledWith(7, "ls\r");
+  // drawn again: what it said is still there
+  await act(async () => app.openTab("start"));
+  await act(async () => app.openTab("terminal"));
+  expect(fake.openTerminal).toHaveBeenCalledTimes(1);
+  expect(terminals.at(-1)!.written.join("")).toContain("$ ");
+  await act(async () => output(null));
+  expect(screen.getByRole("button", { name: "重新打开" })).toBeTruthy();
+  act(() => app.closeTab("terminal")); // its tab is the terminal: it goes too
+  expect(app.state.terminals.s).toBeUndefined();
+});
+
+const PLAN = { turns: 1, files: [{ path: "/w/a.py", add: 1, del: 2 }], kept: [], commands: true, known: true, added: false, latest: false, running: false, name: "go（分支 1）", git: true, worktree: false };
+
+test("a branch goes another way from a message, and the original stays (U7b)", async () => {
+  await open();
+  await happen({ type: "turn_started", turn_id: "1", text: "first" }, { type: "text_delta", text: "one" }, { type: "turn_finished", turn_id: "1", status: "done" },
+    { type: "turn_started", turn_id: "2", text: "second", attachments: [{ id: "a.png", name: "shot.png", kind: "image" }] }, { type: "text_delta", text: "two" }, { type: "turn_finished", turn_id: "2", status: "done" });
+  host.answers.fork_preview = PLAN;
+  host.answers.fork_session = { session_id: "s2", files: [], kept: [] };
+  // only answers have it, as in other apps; a message of the user is not where one branches
+  expect(screen.getAllByRole("button", { name: "从这里分支" })).toHaveLength(2);
+  // after the reply of the first turn: at once, that turn goes along, and nothing goes into the field
+  await act(async () => fireEvent.click(screen.getAllByRole("button", { name: "从这里分支" })[0]!));
+  expect(host.requests("fork_preview")).toMatchObject([{ session_id: "s", turns: 1, text: "second" }]);
+  expect(screen.queryByRole("dialog", { name: "分支对话" })).toBeNull();
+  expect(host.requests("fork_session")).toMatchObject([{ session_id: "s", turns: 1, text: "second", name: "go（分支 1）", files: "keep" }]);
+  expect(app.state.view).toBe("s2");
+  expect(app.draft("s2").text).toBe("");
+  // before a message, from the dialog of undo: the dialog, where the files can go back too
+  act(() => app.show("s"));
+  await act(async () => app.askBranch("s", app.state.sessions.s!.turns[1], "before"));
+  const dialog = screen.getByRole("dialog", { name: "分支对话" });
+  expect(screen.getByRole<HTMLInputElement>("textbox", { name: "名称" }).value).toBe("go（分支 1）");
+  fireEvent.click(screen.getByRole("radio", { name: /退回到那条消息之前/ }));
+  expect(dialog.textContent).toContain("a.py");
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "创建并打开" })));
+  expect(host.requests("fork_session").at(-1)).toMatchObject({ session_id: "s", turns: 1, text: "second", name: "go（分支 1）", files: "rewind" });
+  expect(app.draft("s2")).toMatchObject({ text: "second", files: [{ name: "shot.png", from: { fromParent: true } }] }); // to be changed and sent
+  act(() => app.show("s"));
+  // /branch: from the latest point, with its name
+  host.answers.fork_preview = { ...PLAN, turns: 0, latest: true };
+  write("/branch 换个做法");
+  await enter();
+  expect(host.requests("fork_preview").at(-1)).toEqual(expect.objectContaining({ turns: 0 }));
+  expect(screen.getByRole<HTMLInputElement>("textbox", { name: "名称" }).value).toBe("换个做法");
+  expect(screen.getByRole<HTMLInputElement>("radio", { name: /退回/ }).disabled).toBe(true);
+});
+
+test("a command in the overview opens its output in the panel", async () => {
+  await open();
+  await happen({ type: "tasks_changed", tasks: [{ id: "bg_1", command: "sleep 20", status: "running", seconds: 3 }] });
+  host.answers.task_log = "tick 1";
+  const row = within(screen.getByRole("complementary", { name: "概览" })).getByTitle("打开输出：sleep 20");
+  await act(async () => { fireEvent.click(row); await new Promise((r) => setTimeout(r, 5)); });
+  expect(app.state.panel).toEqual({ job: "bg_1", command: "sleep 20" });
+  expect(screen.getByRole("tab", { name: "sleep 20" }).getAttribute("aria-selected")).toBe("true");
+  expect(screen.getByText("tick 1")).toBeTruthy();
+});
+
+test("a command that runs now shows what it writes, and can go to the background", async () => {
+  await open();
+  await happen({ type: "turn_started", turn_id: "1", text: "go" }, { type: "tool_started", call_id: "b", name: "bash", arguments: { command: "sleep 20; echo done" } },
+    { type: "tasks_changed", tasks: [{ id: "bg_1", command: "sleep 20; echo done", status: "running", seconds: 2, foreground: true }] });
+  // listed once, not as a call and again as a task
+  const overview = screen.getByRole("complementary", { name: "概览" });
+  expect(within(overview).getAllByText("sleep 20; echo done")).toHaveLength(1);
+  host.answers.task_log = "waiting…";
+  await act(async () => { fireEvent.click(within(overview).getByTitle("打开输出：sleep 20; echo done")); await new Promise((r) => setTimeout(r, 5)); });
+  expect(screen.getByText("waiting…")).toBeTruthy();
+  expect(screen.getByText("命令的输出")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "转到后台" }));
+  expect(host.commands().at(-1)).toEqual({ type: "to_background", session_id: "s", id: "bg_1" });
+  // in the conversation, the call itself leads there as well
+  expect(document.querySelector(".tool summary .job-link")).toBeTruthy();
+});
+
+test("the overview keeps every command and every sub-agent, and opens them", async () => {
+  await open();
+  await happen({ type: "turn_started", turn_id: "1", text: "go" },
+    { type: "tasks_changed", tasks: [{ id: "bg_1", command: "npm test", status: "running", seconds: 0, foreground: true }] },
+    { type: "tasks_changed", tasks: [{ id: "bg_1", command: "npm test", status: "completed", seconds: 3, foreground: true }] },
+    { type: "tasks_changed", tasks: [] }, // its call has its result: the engine forgets it, the page does not
+    { type: "subagent_started", id: "sub_1", name: "scout", task: "find the parser", mode: "research" },
+    { type: "subagent_tool_started", id: "sub_1", call_id: "c1", name: "grep", arguments: { pattern: "parse" } },
+    { type: "subagent_tool_finished", id: "sub_1", call_id: "c1", name: "grep", status: "ok", result: "src/p.py:1", duration_ms: 5 },
+    { type: "subagent_text", id: "sub_1", text: "It is in **src/p.py**." },
+    { type: "subagent_finished", id: "sub_1", status: "done", report: "It is in src/p.py.", duration_ms: 2000 });
+  const overview = screen.getByRole("complementary", { name: "概览" });
+  expect(within(overview).getByRole("button", { name: /^终端任务/ }).getAttribute("aria-expanded")).toBe("true");
+  expect(within(overview).getByTitle("打开输出：npm test").textContent).toContain("已完成");
+  fireEvent.click(within(overview).getByRole("button", { name: /scout/ }));
+  expect(screen.getByRole("tab", { name: "scout" }).getAttribute("aria-selected")).toBe("true");
+  const panel = document.querySelector(".subagent")!;
+  expect(panel.textContent).toContain("只读");
+  expect(panel.querySelector(".tool")).toBeTruthy();
+  expect(panel.querySelector("strong")?.textContent).toBe("src/p.py");
+  // a new engine: the list stays, but the output of its commands went with the old one
+  await happen(READY);
+  act(() => app.set({ panel: null }));
+  const again = screen.getByRole("complementary", { name: "概览" });
+  expect(within(again).queryByTitle("打开输出：npm test")).toBeNull();
+  expect(within(again).getByTitle("这条命令属于之前那次运行，输出已经不在了").textContent).toContain("npm test");
+  expect(within(again).getByRole("button", { name: /scout/ })).toBeTruthy();
+});
+
+test("task settings apply to one draft, Alt+Enter leaves a follow-up", async () => {
+  await open();
+  fireEvent.click(screen.getByRole("button", { name: "任务" }));
+  fireEvent.change(screen.getByLabelText("总 Token 预算"), { target: { value: "12000" } });
+  fireEvent.click(screen.getByLabelText("无人值守"));
+  fireEvent.change(screen.getByLabelText("验收条件"), { target: { value: "check" } });
+  write("prepare");
+  await enter();
+  expect(host.commands()[0]).toMatchObject({ task: { max_tokens: 12000, timeout_s: 1800, unattended: true, acceptance: "check" } });
+  await happen({ type: "turn_started", turn_id: "1", text: "prepare" });
+  write("later");
+  await enter({ altKey: true });
+  expect(host.commands()[1]).toMatchObject({ type: "user_message", text: "later", follow_up: true });
+  expect(host.commands()[1]).not.toHaveProperty("task");
+  expect(screen.getByRole("region", { name: "等待发送的消息" }).textContent).toContain("下一轮执行");
+});
+
+test("resume a stopped task by ID, then mark the reviewed task ended", async () => {
+  await open();
+  const task = { id: "T", status: "attention", purpose: "prepare", reason: "unknown", tokens: 100, elapsed: 10,
+    settings: { acceptance: "check result", max_tokens: 12000, timeout_s: 120, unattended: true } };
+  await happen({ type: "turn_started", turn_id: "1", text: "prepare" }, { type: "turn_finished", turn_id: "1", status: "interrupted", task });
+  expect(screen.getByText("上次操作结果未知，继续时只读核查。")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "继续任务" }));
+  await waitFor(() => expect(host.commands()[0]).toMatchObject({ resume_task: "T" }));
+  await happen({ type: "turn_started", turn_id: "2", text: "继续" },
+    { type: "turn_finished", turn_id: "2", status: "done", task: { ...task, status: "review", reason: "done" } });
+  fireEvent.click(screen.getByRole("button", { name: "标记结束" }));
+  expect(host.commands()[1]).toMatchObject({ type: "finish_task", id: "T" });
+});
+
+test("pinned constraints follow the session and unpin never overwrites a draft", async () => {
+  shell();
+  await open();
+  await happen({ type: "pins_changed", pins: [{ name: "退款", text: "不能改退款逻辑", id: "u1" }] });
+  fireEvent.click(screen.getByText("固定约束 · 1"));
+  expect(screen.getByText(/不能改退款逻辑/)).toBeTruthy();
+  const remove = screen.getByRole("button", { name: "准备解除" });
+  write("keep draft");
+  fireEvent.click(remove);
+  expect(field().value).toBe("keep draft");
+  write("");
+  fireEvent.click(remove);
+  expect(field().value).toBe("/unpin 退款");
+  await happen({ type: "pins_changed", pins: [] });
+  expect(screen.queryByText("固定约束 · 1")).toBeNull();
+});
+
+test("verification criteria and required command travel with the task and a changed version loses its badge", async () => {
+  await open();
+  fireEvent.click(screen.getByRole("button", { name: "任务" }));
+  fireEvent.change(screen.getByLabelText("检查命令"), { target: { value: "pytest -q" } });
+  fireEvent.change(screen.getByLabelText("验收条件"), { target: { value: "all tests pass" } });
+  write("fix");
+  await enter();
+  expect(host.commands()[0]).toMatchObject({ task: { check_command: "pytest -q", acceptance: "all tests pass" } });
+  const task = { id: "job", purpose: "fix", status: "running", settings: host.commands()[0]!.task, tokens: 90, elapsed: 2 };
+  const report = { status: "checking", checks: 1, reason: "", version: "abcd123456def", changes: 1,
+    sources: [{ tool: "bash", batch: 1, ok: true, exit_code: 0, required: true }] };
+  await happen({ type: "turn_started", turn_id: "1", text: "fix", task },
+    { type: "task_updated", task: { ...task, verification: report } });
+  expect(screen.getByText("独立验收中")).toBeTruthy();
+  await happen({ type: "task_updated", task: { ...task, verification: { ...report, status: "retry", reason: "missing tests" } } },
+    { type: "text_delta", text: "fixed" }, { type: "turn_finished", status: "done", turn_id: "1", task: { ...task, status: "verified",
+      verification: { ...report, status: "met", checks: 2, reason: "2 passed" } } });
+  expect(screen.getByText(/验收未通过，继续处理/)).toBeTruthy();
+  expect(screen.getByText("已验收")).toBeTruthy();
+  expect(screen.getByText(/退出码 0/)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "核对版本" }));
+  expect(host.commands()[1]).toMatchObject({ type: "check_version", id: "job" });
+  await happen({ type: "task_updated", task: { ...task, status: "attention", verification: { ...report, status: "stale" } } });
+  expect(screen.queryByText("已验收")).toBeNull();
+  expect(screen.getByText(/工作区已变化/)).toBeTruthy();
+  expect(screen.getByRole("button", { name: "继续任务" })).toBeTruthy();
 });

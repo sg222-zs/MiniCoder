@@ -7,6 +7,9 @@ use to read pages and cookies. And when we are gone, however that happened, the
 pipe closes and Chrome ends.
 
 It has a profile of its own. The user's logins are not in it.
+
+The desktop starts a window only in external mode. An explicit
+MINICODER_BROWSER_WINDOW=0 selects headless mode using the same profile.
 """
 
 import itertools
@@ -27,20 +30,46 @@ from ..local_sandbox import SECRET_NAMES
 PROFILE = Path.home() / ".minicoder" / "browser"
 NAMES = ("google-chrome-stable", "google-chrome", "chromium", "chromium-browser", "microsoft-edge-stable", "microsoft-edge", "brave-browser")
 PLACES = (
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
     *(os.path.join(os.environ.get(root, ""), *rest) for root in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA")
       for rest in (("Google", "Chrome", "Application", "chrome.exe"), ("Microsoft", "Edge", "Application", "msedge.exe"))
       if os.environ.get(root)),
 )
 SIZE = (1280, 800)
 FLAGS = (
-    "--headless=new", "--remote-debugging-pipe", "--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-extensions",
+    "--remote-debugging-pipe", "--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-extensions",
     "--disable-background-networking", "--disable-component-update", "--mute-audio", "--hide-scrollbars",
-    # or it would ask for the password of the user's keychain
-    "--password-store=basic", "--use-mock-keychain",
-    f"--window-size={SIZE[0]},{SIZE[1]}",
+    # or it would ask for the password of the user's keyring
+    "--password-store=basic",
 )
+
+
+def windowed(wanted: bool = False) -> bool:
+    said = os.environ.get("MINICODER_BROWSER_WINDOW", "").strip()
+    return said == "1" if said in ("0", "1") else wanted
+
+
+def language() -> str:
+    """The language of the system as websites want it, like zh-CN. en-US if it cannot be found."""
+    if os.name == "nt":
+        import ctypes
+
+        found = ctypes.create_unicode_buffer(85)
+        if ctypes.windll.kernel32.GetUserDefaultLocaleName(found, 85):
+            return found.value or "en-US"
+        return "en-US"
+    for name in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        value = os.environ.get(name, "").split(".")[0].split("@")[0]
+        if value and value not in ("C", "POSIX"):
+            return value.replace("_", "-")
+    return "en-US"
+
+
+def flags(window: bool) -> list[str]:
+    lang = language()
+    # zh-CN wants zh as well, and English after it: many sites have nothing else
+    accept = ",".join(dict.fromkeys([lang, lang.split("-")[0], "en-US", "en"]))
+    return [*FLAGS, f"--lang={lang}", f"--accept-lang={accept}",
+            *(["--no-startup-window"] if window else ["--headless=new", f"--window-size={SIZE[0]},{SIZE[1]}"])]
 
 
 class BrowserError(RuntimeError):
@@ -64,13 +93,14 @@ class Chrome:
     """One process. on_event(method, params, session) is called by the thread
     that reads, so it must not wait for an answer: it uses post(), not call()."""
 
-    def __init__(self, on_event: Callable[[str, dict, str | None], None], profile: Path | None = None):
+    def __init__(self, on_event: Callable[[str, dict, str | None], None], profile: Path | None = None, window: bool = False):
         self._on_event = on_event
         self._ids = itertools.count(1)
         self._waiting: dict[int, queue.SimpleQueue] = {}
         self._lock = threading.Lock()  # one writer at a time
         self._temporary: str | None = None
         self.closed = False
+        self.window = windowed(window)  # False: headless
         program = find()
         try:
             self._start(program, profile)
@@ -78,17 +108,20 @@ class Chrome:
             if profile is None:
                 raise
             self._start(program, None)  # the profile is in use by another minicoder
-        self.call("Browser.setDownloadBehavior", behavior="deny")
+        # each in a folder of its own named by its guid, until we know whose it is (manager.py)
+        self.downloads = tempfile.mkdtemp(prefix="minicoder-downloads-")
+        self.call("Browser.setDownloadBehavior", behavior="allowAndName", downloadPath=self.downloads, eventsEnabled=True)
 
     def _start(self, program: str, profile: Path | None) -> None:
         if profile is None:
             self._temporary = tempfile.mkdtemp(prefix="minicoder-browser-")
         else:
             profile.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _no_passwords(Path(profile or self._temporary))
         self.closed = False
         theirs_in, ours_out = os.pipe()
         ours_in, theirs_out = os.pipe()
-        argv = [program, *FLAGS, f"--user-data-dir={profile or self._temporary}", "about:blank"]
+        argv = [program, *flags(self.window), f"--user-data-dir={profile or self._temporary}", "about:blank"]
         options: dict = {}
         if os.name == "nt":
             import msvcrt
@@ -116,7 +149,9 @@ class Chrome:
         self._out = ours_out
         threading.Thread(target=self._read, args=(ours_in,), name="chrome", daemon=True).start()
         try:
-            self.version = self.call("Browser.getVersion", timeout=20)["product"]
+            version = self.call("Browser.getVersion", timeout=20)
+            self.version = version["product"]
+            self.ua = version["userAgent"].replace("HeadlessChrome/", "Chrome/")
         except BrowserError:
             self.close()
             raise
@@ -211,6 +246,8 @@ class Chrome:
             except subprocess.TimeoutExpired:
                 if give_up is not None:
                     give_up()
+        if getattr(self, "downloads", None):  # not there if it never started
+            shutil.rmtree(self.downloads, ignore_errors=True)
         if self._temporary is not None:
             for _ in range(10):  # its helpers may still be writing
                 shutil.rmtree(self._temporary, ignore_errors=True)
@@ -218,6 +255,26 @@ class Chrome:
                     break
                 time.sleep(0.1)
             self._temporary = None
+
+
+def _no_passwords(profile: Path) -> None:
+    """Chrome does not offer to keep the passwords that the user types here: autofill would then put them into
+    fields for the model, which must never have them. Its settings are read when it starts."""
+    file = profile / "Default" / "Preferences"
+    try:
+        settings = json.loads(file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        settings = {}
+    if not isinstance(settings, dict):
+        settings = {}
+    settings["credentials_enable_service"] = False
+    settings.setdefault("profile", {})["password_manager_enabled"] = False
+    settings.setdefault("autofill", {})["profile_enabled"] = False  # addresses and the like, for the same reason
+    try:
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(json.dumps(settings), encoding="utf-8")
+    except OSError:
+        pass  # then it asks, and the user says no
 
 
 _MOVE = """\

@@ -1,11 +1,10 @@
 """The services that models come from: several can be kept, one is in use.
 
     ~/.minicoder/providers.json      {"active": id, "providers": [...]}, without keys
-    ~/.minicoder/credentials.json    {id: key}, readable by the user only
 
-Only the web server writes the second file. The desktop window keeps the keys in the
-keychain of the system and hands them to the Host, see desktop/src/keychain.rs. No
-method returns a key.
+The keys are in the keychain of the system, which the desktop window hands to the
+Host, see desktop/src/keychain.rs. No method returns a key. (An older
+~/.minicoder/credentials.json of the web server is left alone, and not read.)
 
 A key and the address it is sent to belong together. So a key is dropped when its
 address becomes another one, and a test sends a key that is already saved only
@@ -20,6 +19,8 @@ Which models there are is for the service to say: probe() asks it for /models, w
 also shows that the address and the key are right.
 """
 
+from __future__ import annotations
+
 import contextlib
 import json
 import os
@@ -29,11 +30,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .. import effort, limits
-from ..anthropic_api import auth_headers, httpx
-from ..config import Config
+from ..config import API_KEYS, Config
 
 FILE = Path.home() / ".minicoder" / "providers.json"
-KEYS = Path.home() / ".minicoder" / "credentials.json"
 ENVIRONMENT = "environment"
 OPENAI = "https://api.openai.com/v1"
 PROTOCOLS = ("openai", "anthropic")
@@ -42,7 +41,7 @@ AUTHS = ("bearer", "x-api-key")
 TEXTS = ("name", "supplier", "base_url", "remark", "model", "endpoint")
 MAX_CONTEXT = 10_000_000  # tokens, more is a slip of the finger
 MAX_MODELS = 1000
-KEY_NAMES = ("MINICODER_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY")
+KEY_NAMES = API_KEYS
 
 
 class ProviderError(ValueError):
@@ -185,21 +184,6 @@ def origin(address: str) -> tuple:
     return found
 
 
-# -- keys in a file, for the web server ---------------------------------------------------
-
-
-def load_keys() -> dict[str, str]:
-    try:
-        stored = json.loads(KEYS.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return {k: v for k, v in stored.items() if isinstance(v, str)} if isinstance(stored, dict) else {}
-
-
-def store_keys(keys: dict[str, str]) -> None:
-    _replace(KEYS, keys)
-
-
 def _replace(file: Path, content) -> None:
     file.parent.mkdir(parents=True, exist_ok=True)
     temporary = file.with_name(f".{file.name}.{uuid.uuid4().hex}.tmp")
@@ -236,6 +220,8 @@ def probe(provider: dict, key: str) -> dict:
         raise ProviderError("请填写上游请求地址")
     if not key or not key.isascii() or not key.isprintable():
         raise ProviderError("请填写 API Key" if not key else "API Key 里有不该有的字符，请重新复制")
+    from ..anthropic_api import auth_headers, httpx
+
     headers = auth_headers(key, provider["protocol"], provider["auth"])
     problem = None
     # no redirects: the key is for this address, not for where it points
@@ -260,7 +246,7 @@ def probe(provider: dict, key: str) -> dict:
     raise problem
 
 
-def _models(http: httpx.Client, endpoint: str, protocol: str) -> list[str]:
+def _models(http, endpoint: str, protocol: str) -> list[str]:
     body = _send(http, "GET", f"{endpoint}/models" + ("?limit=1000" if protocol == "anthropic" else ""))
     listed = body.get("data") if isinstance(body, dict) else body
     listed = [m for m in listed if isinstance(m, dict) and isinstance(m.get("id"), str)] if isinstance(listed, list) else []
@@ -273,13 +259,15 @@ def _models(http: httpx.Client, endpoint: str, protocol: str) -> list[str]:
     return sorted(dict.fromkeys(names))[:MAX_MODELS]
 
 
-def _say_hi(http: httpx.Client, endpoint: str, provider: dict) -> None:
+def _say_hi(http, endpoint: str, provider: dict) -> None:
     path = "messages" if provider["protocol"] == "anthropic" else "chat/completions"
     _send(http, "POST", f"{endpoint}/{path}",
           json={"model": provider["model"], "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]})
 
 
-def _send(http: httpx.Client, method: str, url: str, **more):
+def _send(http, method: str, url: str, **more):
+    from ..anthropic_api import httpx
+
     try:
         response = http.request(method, url, **more)
     except httpx.TimeoutException:
@@ -306,7 +294,7 @@ def _final(text: str) -> ProviderError:
     return error
 
 
-def _reason(response: httpx.Response) -> str:
+def _reason(response) -> str:
     try:
         error = response.json().get("error")
         text = error.get("message") if isinstance(error, dict) else error

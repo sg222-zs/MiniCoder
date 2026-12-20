@@ -70,14 +70,22 @@ export function ModelMenu({ session, disabled }: { session: Session | undefined;
   const { ref, onKeyDown } = useMenu(open, () => setOpen(false));
   const providers = settings?.providers ?? [], active = providers.find((p) => p.id === settings?.active);
   const provider = isNew ? fresh?.provider ?? active?.id : used ?? active?.id;
-  const model = (isNew ? fresh?.model ?? active?.model : session?.model) ?? "";
+  const savedModel = useApp((s) => {
+    if (s.view === NEW || session?.model) return;
+    for (const project of s.projects ?? []) {
+      const chat = project.sessions.find((item) => item.id === s.view);
+      if (chat) return chat.model;
+    }
+    return undefined;
+  });
+  const model = isNew ? fresh?.model ?? active?.model ?? "" : session?.model || savedModel || providers.find((p) => p.id === provider)?.model || "";
   const wanted = search.trim().toLowerCase(), total = providers.reduce((n, p) => n + p.models.length, 0);
   const current = (p: string | undefined, m: string) => p === provider && m === model;
   /** of the one in use, or what another one would have */
   const effortOf = (p: string | undefined, m: string): Thinking => {
     if (current(p, m) && !isNew && session?.effort) return session.effort;
     const levels = providers.find((x) => x.id === p)?.efforts[m] ?? null;
-    const chosen = isNew ? (current(p, m) ? picked : null) ?? settings?.values.efforts[m] ?? "medium" : session?.effort?.chosen ?? "medium";
+    const chosen = (isNew ? (current(p, m) ? picked : null) : session?.effort?.chosen) ?? settings?.values.efforts[m] ?? "medium";
     return { chosen, levels };
   };
   const effort = effortOf(provider, model), pointed = at && effortOf(at.provider, at.model);

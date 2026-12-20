@@ -51,7 +51,7 @@ File rules bind the file tools only. bash reads files too, and no pattern on
 a command line can prevent that. The sandbox can: protected() tells it which
 files the deny rules mean.
 
-When there is nobody to ask (one-shot -p mode, or a library embedding with
+When there is nobody to ask (start.build without a server, or a library embedding with
 no callback), a call that needs a yes is refused instead of blocking on input
 that can never arrive. The refusal travels back as an ordinary tool result, so
 the loop survives and the model can route around it.
@@ -70,6 +70,8 @@ from pathlib import Path
 from . import trust
 from .review import Verdict
 from .sandbox import SandboxError
+from .tools.git import LOOKS as GIT_LOOKS
+from .tools.git import destructive as git_destructive
 from .webpage import host_of, is_local
 
 DEFAULT_STORE = Path.home() / ".minicoder" / "permissions.json"
@@ -136,7 +138,7 @@ class Permission:
     decides for itself. If the rules file cannot be understood, `problem` says
     why and no rule is in force; whoever passed the path has to check it."""
 
-    READ_ONLY = frozenset({"read_file", "read_document", "glob", "grep", "search_code", "load_skill", "todo_write",
+    READ_ONLY = frozenset({"read_file", "read_document", "glob", "grep", "search_code", "load_skill", "todo_write", "tool_search", "history_search",
                            "web_search", "browser_read", "browser_screenshot", "browser_console"})
     # browser_read and the like show a page that was agreed to when it was opened.
     # What plan mode and research sub-agents may use. web_fetch changes nothing
@@ -146,6 +148,7 @@ class Permission:
     def __init__(self, ask=None, allow_all: bool = False, persist_path: Path | None = None,
                  workspace: str | Path | None = None, readable=None, mode: str = "review"):
         # ask(tool_name, arguments) -> "once" | "always" | "deny"
+        self.unattended = False
         self.ask = ask
         self.mode = "full" if allow_all else mode
         self.sandboxed = False  # bash has a sandbox that is good enough to run in without a question
@@ -184,7 +187,7 @@ class Permission:
     def confined(self, outside_sandbox=False) -> bool:
         """Does a bash call with this argument run in the sandbox? BashTool asks
         the same question, so what was not approved never runs outside."""
-        return self.sandboxed and self.mode != "full" and not outside_sandbox
+        return (self.sandboxed or self.sandbox.get("sandbox") == "MXC") and self.mode != "full" and not outside_sandbox
 
     def _needs_no_question(self, tool_name: str, arguments: dict) -> bool:
         """The default of the current mode, for a call that no rule covers."""
@@ -192,7 +195,14 @@ class Permission:
             return not self.outside(tool_name, arguments) and not _holds_secrets(tool_name, arguments)
         if tool_name == "bash":
             # the sandbox lets a command write in the working directory, so also delete all of it
-            return self.confined(arguments.get("outside_sandbox")) and not _deletes_everything(arguments.get("command"))
+            return self.sandboxed and self.confined(arguments.get("outside_sandbox")) and not _deletes_everything(arguments.get("command"))
+        if tool_name == "git":  # tools/git.py: local only, nothing it runs comes from the sandbox
+            args = arguments.get("args") or [""]
+            if args[0] in GIT_LOOKS:
+                return True
+            return self.mode == "auto" and self.workspace is not None and not git_destructive(args)
+        if tool_name == "browser_act" and arguments.get("action") in ("wait", "resize", "handoff"):
+            return True  # they change nothing on the site: handoff gives it to the user, who decides
         if tool_name in ("browser_open", "browser_act"):
             return is_local(self._host(tool_name, arguments))  # the user's own projects
         if self.mode != "auto":
@@ -216,9 +226,29 @@ class Permission:
         of auto mode is told about the conversation, see review.history()."""
         with self._lock:
             self._catch_up()
+            if self.unattended:
+                return self._unattended(tool_name, arguments)
             if tool_name == "preview_server" and arguments.get("action") != "start":
                 return None  # its own server
             return self._check(tool_name, arguments, history)
+
+    def _unattended(self, tool_name, arguments):
+        """No approval fallback, including saved broad grants and model reviews."""
+        if self.allow_all or self.workspace is None:
+            return "Permission denied: unattended tasks require a workspace and restricted permissions."
+        if blocked := self._forbidden(tool_name, arguments):
+            return blocked
+        if self._stopped_by("ask", tool_name, arguments) or self._new_skill(tool_name, arguments):
+            return "Permission denied: this action needs interactive approval."
+        if tool_name == "bash":
+            if not self.sandboxed or arguments.get("outside_sandbox"):
+                return "Permission denied: unattended commands require an offline sandbox."
+        elif tool_name not in FILE_WRITERS | {"git", "read_file", "read_document", "glob", "grep", "search_code",
+                                              "todo_write", "load_skill", "tool_search", "history_search"}:
+            return "Permission denied: external actions and delegation are disabled for unattended tasks."
+        if not self._needs_no_question(tool_name, arguments):
+            return "Permission denied: outside unattended permissions. Report this step if it is required."
+        return None
 
     def _check(self, tool_name: str, arguments: dict, history) -> str | None:
         refusal = self._forbidden(tool_name, arguments)
@@ -232,7 +262,8 @@ class Permission:
         if self._stopped_by("ask", tool_name, arguments) is None:
             if self._needs_no_question(tool_name, arguments):
                 return None
-            if any(self._allows(rule, tool_name, arguments) and not self._too_broad(rule) for rule in self.rules["allow"]):
+            if not (tool_name == "bash" and self.sandbox.get("sandbox") == "MXC") and any(
+                    self._allows(rule, tool_name, arguments) and not self._too_broad(rule) for rule in self.rules["allow"]):
                 return None
             if self._reviews() and not self._only_the_user(tool_name, arguments):
                 if tool_name == "bash" and self.only_looks(arguments.get("command")):
@@ -339,6 +370,8 @@ class Permission:
     def only_looks(self, command) -> bool:
         """Is it obvious that a command changes nothing and stays in the working
         directory? Doubtful ones are not: then somebody has a look at it."""
+        if self.sandbox.get("sandbox") == "MXC":
+            return False  # POSIX shortcuts do not describe PowerShell
         if not isinstance(command, str) or self.workspace is None or re.search(r"[<>`$\\\r\n(){}*?\[\]#!]|(?<!&)&(?!&)", command) \
                 or any(rule.tool in FILE_READERS for rule in (*self.rules["deny"], *self.rules["ask"])):
             return False  # with a rule for files, what it reads is not our guess to make
@@ -376,14 +409,14 @@ class Permission:
                 reason = "would read a file that is there for its secrets"
             elif tool_name in self.READ_ONLY:
                 reason = "needs the user's approval"
-            elif tool_name == "bash" and self.sandboxed and arguments.get("outside_sandbox"):
+            elif tool_name == "bash" and self.confined() and arguments.get("outside_sandbox"):
                 reason = "would leave the sandbox"
             else:
                 reason = "mutates state"
             return (
                 f"Permission denied: {tool_name} {reason} and this session is "
-                "non-interactive, so nobody can approve it. Rerun with --yes, or "
-                "tell the user the exact step so they can run it themselves."
+                "non-interactive, so nobody can approve it. Continue within the current "
+                "permissions or report the blocked step. Do not bypass the restriction."
             )
         verdict = self.ask(tool_name, arguments)
         if verdict == "always":

@@ -3,12 +3,11 @@
 import os
 import shutil
 import subprocess
-import sys
 import textwrap
 
 import pytest
 
-from minicoder import Agent, Config, cli
+from minicoder import Agent, Config
 from minicoder import repomap as repomap_module
 from minicoder.demo import ScriptedLLM
 from minicoder.llm import LLMResponse, ToolCall
@@ -19,6 +18,7 @@ from minicoder.tools import ALL_TOOLS
 from minicoder.tools.agent import AgentTool
 from minicoder.tools.search_code import SearchCodeTool
 from minicoder.tools.write import WriteFileTool
+from tests.conftest import build_agent
 
 needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
 
@@ -345,24 +345,16 @@ def test_config_flags(monkeypatch):
 
 def _run_main(monkeypatch, repo, **env):
     monkeypatch.chdir(repo)
-    monkeypatch.setenv("MINICODER_API_KEY", "test-key")
-    for name, value in env.items():
-        monkeypatch.setenv(name, value)
-    monkeypatch.setattr(sys, "argv", ["minicoder", "-p", "hi"])
-    monkeypatch.setattr(cli, "load_mcp_tools", list)
-    captured = {}
-    monkeypatch.setattr(cli, "_run_once", lambda agent, prompt: captured.setdefault("agent", agent))
-    cli.main()
-    return captured["agent"]
+    return build_agent(monkeypatch, **env)
 
 
-def test_cli_default_has_no_search_and_no_map(monkeypatch, repo):
+def test_engine_default_has_no_search_and_no_map(monkeypatch, repo):
     agent = _run_main(monkeypatch, repo)
     assert "search_code" not in agent._tool_by_name
     assert "# Repository map" not in agent._system
 
 
-def test_cli_adds_search_code_and_repo_map(monkeypatch, repo):
+def test_engine_adds_search_code_and_repo_map(monkeypatch, repo):
     agent = _run_main(monkeypatch, repo, MINICODER_CODE_SEARCH="1", MINICODER_REPO_MAP="1")
     names = [t.name for t in agent.tools]
     assert names == [t.name for t in ALL_TOOLS] + ["search_code"]
@@ -371,7 +363,7 @@ def test_cli_adds_search_code_and_repo_map(monkeypatch, repo):
     assert agent._tool_by_name["search_code"].index.root == os.path.realpath(repo)
 
 
-def test_cli_repo_map_alone_adds_no_tool(monkeypatch, repo):
+def test_engine_repo_map_alone_adds_no_tool(monkeypatch, repo):
     agent = _run_main(monkeypatch, repo, MINICODER_REPO_MAP="1")
     assert "search_code" not in agent._tool_by_name
     assert "# Repository map" in agent._system

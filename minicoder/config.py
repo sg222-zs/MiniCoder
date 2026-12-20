@@ -1,6 +1,5 @@
 """Configuration - env vars and defaults."""
 
-import math
 import os
 import re
 import sys
@@ -14,7 +13,7 @@ API_KEYS = ("MINICODER_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY")
 # what a .env may set: settings and keys of model services, not LD_PRELOAD or PATH
 _DOTENV_NAMES = re.compile(r"(MINICODER|OPENAI)_|\w+_API_")
 # ... and of those, not the one that decides what needs the user's approval
-_DOTENV_REFUSED = {"MINICODER_MODE"}
+_DOTENV_REFUSED = {"MINICODER_MODE", "MINICODER_MXC"}
 
 
 def _load_dotenv():
@@ -45,19 +44,6 @@ def _load_dotenv():
                   "so the address it is sent to must come from there too.", file=sys.stderr)
             continue
         os.environ[name] = value
-
-
-def _optional_budget():
-    raw = os.getenv("MINICODER_MAX_COST_USD")
-    if raw is None or not raw.strip():
-        return None
-    try:
-        value = float(raw)
-    except ValueError as exc:
-        raise ValueError("MINICODER_MAX_COST_USD must be a non-negative finite number") from exc
-    if not math.isfinite(value) or value < 0:
-        raise ValueError("MINICODER_MAX_COST_USD must be a non-negative finite number")
-    return value
 
 
 def _choice(name: str, default: str, allowed: tuple[str, ...]) -> str:
@@ -108,7 +94,6 @@ class Config:
     protocol: str = "openai"  # openai | anthropic
     auth: str = "bearer"  # bearer | x-api-key
     fallback_models: tuple[str, ...] = ()
-    max_cost_usd: float | None = None
     # A, N: what confines bash. "auto": what the operating system offers
     sandbox: str = "auto"  # auto | docker | off
     sandbox_image: str = "python:3.12-slim"
@@ -116,14 +101,18 @@ class Config:
     # C: retrieval-based code search and the optional repository map
     code_search: bool = False
     repo_map: bool = False
-    # D: goal loop (the goal itself comes from --goal or /goal)
+    # D: goal loop (the goal itself comes from start.new_goal)
     goal_max_blocks: int = 5  # consecutive "not yet" verdicts before handing back
     judge_model: str | None = None  # None: the judge reuses the main model
     review_model: str | None = None  # judges the actions of auto mode, see review.py. None: the main model
-    # B: cross-session memory (recall every turn; extract only in the REPL)
+    # B: cross-session memory (recall and extract every turn). memory: the user's preferences, in
+    # every project. project_memory: what the conversations of this project share (U7)
     memory: bool = False
+    project_memory: bool = False
     # E: skills catalog in the system prompt, full SKILL.md via load_skill
     skills: bool = True
+    disabled_skills: tuple = ()
+    defer_tools: bool = True  # MCP tools and the browser's are loaded on demand, see tools/tool_search.py  # names the user has turned off on the settings page (U6e)
     # F: bash accepts run_in_background; results arrive as notices
     background: bool = False
     # I: save the conversation after every turn, always under the same session ID
@@ -132,14 +121,16 @@ class Config:
     project_doc: bool = False
     # K: web_fetch, and web_search if a search service is configured
     web: bool = False
-    search: str = "off"  # off | tavily | searxng
+    # auto: what the model service offers, see searchsource.py. search_source: what the host has found out
+    search: str = "auto"  # auto | off | tavily | searxng
+    search_source: str = ""  # api | server | none | "" (not known yet)
     searxng_url: str | None = None
     # T: browser_open and so on, a Chrome that the agent drives
     browser: bool = False
     browser_check: bool = True  # load its page again after changes, and tell the agent of new errors
     # K: read_document for PDF, Word and Excel files
     docs: bool = False
-    # O: read_file opens pictures, read_document is there, --serve takes attachments
+    # O: read_file opens pictures, read_document is there, messages take attachments
     uploads: bool = False
     # N: how often the user is asked, see permissions.py
     mode: str = "review"  # review | auto | full
@@ -170,7 +161,6 @@ class Config:
                 for model in os.getenv("MINICODER_FALLBACK_MODELS", "").split(",")
                 if model.strip()
             ),
-            max_cost_usd=_optional_budget(),
             sandbox=_choice("MINICODER_SANDBOX", "auto", ("auto", "docker", "off")),
             sandbox_image=os.getenv("MINICODER_SANDBOX_IMAGE") or "python:3.12-slim",
             # "host" is deliberately not offered: it would undo the isolation
@@ -181,12 +171,16 @@ class Config:
             judge_model=(os.getenv("MINICODER_JUDGE_MODEL") or "").strip() or None,
             review_model=(os.getenv("MINICODER_REVIEW_MODEL") or "").strip() or None,
             memory=_flag("MINICODER_MEMORY"),
+            project_memory=_flag("MINICODER_PROJECT_MEMORY"),
             skills=(os.getenv("MINICODER_SKILLS") or "1").strip() != "0",
+            defer_tools=(os.getenv("MINICODER_DEFER_TOOLS") or "1").strip() != "0",
+            disabled_skills=tuple(n.strip() for n in (os.getenv("MINICODER_DISABLED_SKILLS") or "").split(",") if n.strip()),
             background=_flag("MINICODER_BACKGROUND"),
             autosave=_flag("MINICODER_AUTOSAVE"),
             project_doc=_flag("MINICODER_PROJECT_DOC"),
-            web=_flag("MINICODER_WEB"),
-            search=_choice("MINICODER_SEARCH", "off", ("off", "tavily", "searxng")),
+            web=_flag("MINICODER_WEB") if "MINICODER_WEB" in os.environ else _flag("MINICODER_BROWSER"),
+            search=_choice("MINICODER_SEARCH", "auto", ("auto", "off", "tavily", "searxng")),
+            search_source=(os.getenv("MINICODER_SEARCH_SOURCE") or "").strip(),
             searxng_url=(os.getenv("MINICODER_SEARXNG_URL") or "").strip() or None,
             browser=_flag("MINICODER_BROWSER"),
             browser_check=os.getenv("MINICODER_BROWSER_CHECK", "1").strip() != "0",

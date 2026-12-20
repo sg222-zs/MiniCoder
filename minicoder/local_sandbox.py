@@ -1,4 +1,4 @@
-"""The light sandbox: bubblewrap on Linux, Seatbelt (sandbox-exec) on macOS.
+"""The light sandbox: bubblewrap on Linux. Windows MXC is in mxc.py.
 
 Commands run with the tools, virtualenvs and paths of this machine, without a
 container or an image, but they cannot do lasting damage. That is why they may
@@ -19,9 +19,9 @@ run without a question (permissions.py), and why each line here matters:
 A protected file must also stay where it is. Renaming a directory above it
 would free its path for a new file, so those directories are held in place.
 
-Both systems get the same boundary in their own terms. bubblewrap builds a new
-view of the file system and Seatbelt checks every access against a profile,
-modelled on the ones that Codex and Anthropic's sandbox-runtime use.
+bubblewrap builds a new view of the file system: the whole disk read-only,
+then the workspace and the private /tmp writable, then what is protected
+covered again. Later mounts win over earlier ones.
 """
 
 from __future__ import annotations
@@ -32,7 +32,6 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
@@ -48,29 +47,7 @@ CREDENTIALS = (
 )
 READABLE = ("~/.minicoder/skills",)  # the model is sent here, see skills.py
 SECRET_NAMES = re.compile(r"KEY|TOKEN|SECRET|PASSW|CREDENTIAL|^SSH_AUTH_SOCK$|^DBUS_", re.IGNORECASE)
-MAX_PROTECTED = 1000  # each one is a mount, or a line in the profile
-
-SEATBELT_BASE = """\
-(version 1)
-(deny default)
-(allow process-exec)
-(allow process-fork)
-(allow signal (target same-sandbox))
-(allow process-info* (target same-sandbox))
-(allow file-read*)
-(allow file-write-data (require-all (path "/dev/null") (vnode-type CHARACTER-DEVICE)))
-(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
-(allow ipc-posix-sem)
-(allow pseudo-tty)
-(allow file-read* file-write* file-ioctl (literal "/dev/ptmx"))
-(allow file-read* file-write* (require-all (regex #"^/dev/ttys[0-9]+") (extension "com.apple.sandbox.pty")))
-(allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name-prefix "kern.os") (sysctl-name-prefix "machdep.cpu.")
-  (sysctl-name-prefix "kern.proc.pgrp.") (sysctl-name-prefix "kern.proc.pid.")
-  (sysctl-name "kern.argmax") (sysctl-name "kern.hostname") (sysctl-name "kern.maxfilesperproc")
-  (sysctl-name "kern.maxproc") (sysctl-name "kern.secure_kernel") (sysctl-name "kern.sysv.semmns")
-  (sysctl-name "kern.usrstack64") (sysctl-name "kern.version") (sysctl-name "sysctl.proc_cputype")
-  (sysctl-name "vm.loadavg"))
-"""
+MAX_PROTECTED = 1000  # each one is a mount
 
 
 class Boundary:
@@ -138,33 +115,32 @@ class LocalSandbox:
     """A Runner (sandbox.py). start() raises SandboxError if this machine
     cannot confine commands; afterwards a command runs confined or not at all."""
 
-    def __init__(
-        self, workspace: str, protected: Callable[[], tuple[list[str], list[str]]] = lambda: ([], []), *,
-        platform: str = sys.platform,
-    ):
+    name = "bubblewrap"
+    _program = "bwrap"
+
+    def __init__(self, workspace: str, protected: Callable[[], tuple[list[str], list[str]]] = lambda: ([], [])):
         self.boundary = Boundary(workspace, protected)
         self.readable = READABLE  # shown although they are in a hidden place
         self.workspace = self.boundary.workspace
-        self._mac = platform == "darwin"
-        self.name = "Seatbelt" if self._mac else "bubblewrap"
-        self._program = "/usr/bin/sandbox-exec" if self._mac else "bwrap"
         self._tmp: str | None = None  # the host directory behind the private /tmp
 
     @property
     def description_note(self) -> str:
-        tmp = "$TMPDIR" if self._mac else "/tmp"
         return (
             f" Commands run in a sandbox: they can read most of the system, but write only below {self.workspace} "
-            f"(except .git and .env) and in {tmp}, which is private to this session and invisible to the file tools. "
-            "There is no network. If a command needs more, for example to install packages, commit, or write "
-            "elsewhere, call it with outside_sandbox=true; that has to be approved first."
+            f"(except .git and .env) and in /tmp, which is private to this session and invisible to the file tools. "
+            "There is no network. To commit or change branches use the git tool. If a command needs more, for example "
+            "to install packages or write elsewhere, call it with outside_sandbox=true; that has to be approved first."
         )
 
     # -- lifecycle -----------------------------------------------------------------
 
+    probe = ":"
+    expected_output: str | None = None
+
     def start(self) -> None:
         """Try it. That the program exists proves little: the system may forbid
-        user namespaces, or keep a sandbox-exec that no longer works."""
+        user namespaces."""
         home = os.path.realpath(Path.home())
         if Path(home).is_relative_to(self.workspace):
             raise SandboxError(f"{self.workspace} contains the home directory, which must not be writable")
@@ -173,16 +149,16 @@ class LocalSandbox:
         self._tmp = os.path.realpath(tempfile.mkdtemp(prefix="minicoder-tmp-"))
         atexit.register(self.stop)
         try:
-            proc = self.run(":", self.workspace, timeout=10)
+            proc = self.run(self.probe, self.workspace, timeout=10)
         except (OSError, subprocess.TimeoutExpired) as e:
             self.stop()
             raise SandboxError(f"{self.name} does not work here: {e}") from e
         except SandboxError:
             self.stop()
             raise
-        if proc.returncode != 0:
+        if proc.returncode != 0 or (self.expected_output and self.expected_output not in proc.stdout):
             self.stop()
-            raise SandboxError(f"{self.name} does not work here: {_first_line(proc.stderr)}")
+            raise SandboxError(f"{self.name} does not work here: {_first_line(proc.stderr or proc.stdout)}")
 
     def stop(self) -> None:
         """Safe to call more than once."""
@@ -196,13 +172,12 @@ class LocalSandbox:
     def run(self, command: str, cwd: str, timeout: int) -> subprocess.CompletedProcess:
         """In the terminal's process group, so that Ctrl+C reaches the command."""
         argv = self.argv(command, cwd)
-        if not self._mac:
-            # if we are killed, it goes too. And its own session: in ours it
-            # could push characters into the terminal, as if the user typed them
-            argv[1:1] = ["--die-with-parent", "--new-session"]
+        # if we are killed, it goes too. And its own session: in ours it
+        # could push characters into the terminal, as if the user typed them
+        argv[1:1] = ["--die-with-parent", "--new-session"]
         return subprocess.run(
             argv, check=False, capture_output=True, text=True, encoding="utf-8", errors="replace",
-            stdin=subprocess.DEVNULL, timeout=timeout, cwd=self._start_dir(cwd), env=self.env(),
+            stdin=subprocess.DEVNULL, timeout=timeout, env=self.env(),
         )
 
     def spawn(
@@ -212,27 +187,25 @@ class LocalSandbox:
         # and a worker thread ends long before a background task does
         proc = subprocess.Popen(
             self.argv(command, cwd), stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
-            cwd=self._start_dir(cwd), env=self.env(), start_new_session=True,
+            env=self.env(), start_new_session=True,
         )
         return proc, lambda: kill_tree(proc)
 
     def env(self) -> dict[str, str]:
-        kept = {k: v for k, v in os.environ.items() if not SECRET_NAMES.search(k)}
-        return {**kept, "TMPDIR": self._tmp if self._mac else "/tmp"}
+        # SECRET_NAMES removes GIT_CONFIG_KEY_n. Git rejects an orphaned
+        # count, and the accompanying values may themselves be sensitive.
+        kept = {k: v for k, v in os.environ.items()
+                if not SECRET_NAMES.search(k) and not k.startswith(("GIT_CONFIG_COUNT", "GIT_CONFIG_VALUE_"))}
+        return {**kept, "TMPDIR": "/tmp"}
 
     def argv(self, command: str, cwd: str) -> list[str]:
         if self._tmp is None:
             raise SandboxError("the sandbox is not running")
         cwd = os.path.realpath(cwd)
         hidden, readonly = self.boundary.paths()
-        if self._mac:
-            return [self._program, "-p", self._profile(hidden, readonly), "/bin/sh", "-c", command]
         if self._replaced(cwd) and cwd != "/tmp":
             raise SandboxError(f"the working directory {cwd} does not exist inside the sandbox")
         return [self._program, *self._mounts(hidden, readonly), "--chdir", cwd, "--", "/bin/sh", "-c", command]
-
-    def _start_dir(self, cwd: str) -> str | None:
-        return cwd if self._mac else None  # bwrap has --chdir
 
     # -- the boundary ------------------------------------------------------------------
 
@@ -275,25 +248,9 @@ class LocalSandbox:
                 hide(path)
         return argv
 
-    def _profile(self, hidden: list[str], readonly: list[str]) -> str:
-        """The same for Seatbelt. Later rules win over earlier ones."""
-        def rule(action: str, kind: str, paths) -> str:
-            quoted = ['"' + p.replace("\\", "\\\\").replace('"', '\\"') + '"' for p in paths]
-            return f"({action} {' '.join(f'({kind} {p})' for p in quoted)})\n" if quoted else ""
-
-        shown = [os.path.realpath(os.path.expanduser(p)) for p in self.readable]
-        return SEATBELT_BASE + "".join([
-            rule("deny file-read*", "subpath", [p for p in hidden if not self.boundary.inside(p)]),
-            rule("allow file-read*", "subpath", shown),
-            rule("allow file-read* file-write*", "subpath", [self.workspace, self._tmp]),
-            rule("deny file-write*", "subpath", readonly),
-            rule("deny file-read* file-write*", "subpath", [p for p in hidden if self.boundary.inside(p)]),
-            rule("deny file-write-unlink", "literal", self.boundary.pinned(hidden + readonly)),
-        ])
-
 
 def _open_sockets() -> list[str]:
-    """Linux: where programs of this machine listen. What a sandboxed command
+    """Where programs of this machine listen. What a sandboxed command
     opens is not in this list, it has its own."""
     try:
         with open("/proc/net/unix", encoding="utf-8", errors="replace") as f:

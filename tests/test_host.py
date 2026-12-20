@@ -51,6 +51,8 @@ class Model(_FakeAPI):
         done = sum(m["role"] == "tool" for m in messages[at:])
         if isinstance(messages[0]["content"], list):  # whether it sees pictures, see vision.py
             steps, done = ["none"], 0
+        elif messages[0]["content"].startswith("You are an independent completion checker"):
+            steps, done = self.server.script["acceptance"], 0
         elif messages[0]["content"].startswith("You are the security reviewer"):
             steps, done = self.server.script.get("review", ['{"decision": "allow", "reason": "fine"}']), 0
         else:
@@ -69,6 +71,7 @@ def home(tmp_path, monkeypatch):
             monkeypatch.delenv(name)
     for name in ("HOME", "USERPROFILE"):
         monkeypatch.setenv(name, str(tmp_path / "home"))
+    monkeypatch.setenv("MINICODER_BROWSER_WINDOW", "0")  # no windows on the developer's screen
     monkeypatch.setattr(session, "SESSIONS_DIR", base / "sessions")
     monkeypatch.setattr(engine_module, "LOG_DIR", base / "web")
     monkeypatch.setattr(projects, "PROJECTS_FILE", base / "web" / "projects.json")
@@ -256,6 +259,63 @@ def test_undo_a_turn_through_the_host(window, script, repo):
     assert (repo / "a.txt").read_text() == "one\n" and (repo / "c.txt").read_text().startswith("mine") and not (repo / "b.txt").exists()
 
 
+def test_one_file_is_taken_back_and_the_model_is_told(window, script, repo):
+    """U6f: the others stay, a new one goes, and undo of the turn leaves the one alone."""
+    script["go"] = [edit("two"), [("edit_file", {"file_path": "sub/b.txt", "old_string": "b", "new_string": "bee"})],
+                    [("write_file", {"file_path": "new.txt", "content": "fresh\n"})], "done"]
+    session_id = window.open()
+    assert window.find(session_id, "ready")["skills"]["default"] is True
+    window.send("set_mode", session_id=session_id, mode="full")
+    window.send("user_message", session_id=session_id, text="go")
+    window.wait(session_id, "turn_finished")
+    assert len(window.ask("changes", session_id=session_id)) == 3
+
+    assert window.ask("revert_file", session_id=session_id, path=str(repo / "a.txt")) == {"deleted": False}
+    window.wait(session_id, "file_reverted")
+    assert (repo / "a.txt").read_text() == "one\n" and (repo / "sub" / "b.txt").read_text() == "bee\n"
+    assert window.ask("revert_file", session_id=session_id, path=str(repo / "new.txt")) == {"deleted": True}
+    assert not (repo / "new.txt").exists()
+    assert [c["path"] for c in window.ask("changes", session_id=session_id)] == [str(repo / "sub" / "b.txt")]
+    with pytest.raises(ValueError, match="not among the changes"):
+        window.ask("revert_file", session_id=session_id, path=str(repo / ".gitignore"))
+    window.wait(session_id, "file_reverted", 1)
+    window.until(lambda: sum("put this file back" in str(m["content"]) for m in session.read_session(session_id).messages) == 2)
+
+    (repo / "a.txt").write_text("mine\n")  # the user goes on with it
+    window.send("undo_turn", session_id=session_id)
+    window.wait(session_id, "turn_undone")
+    assert (repo / "sub" / "b.txt").read_text() == "b\n" and (repo / "a.txt").read_text() == "mine\n"
+
+
+def test_the_chosen_mode_stays_when_the_engine_starts_again(window):
+    """Turning a skill off starts idle conversations again; the mode the user chose goes along."""
+    session_id = window.open()
+    window.send("set_mode", session_id=session_id, mode="full")
+    window.send("set_mode", session_id=session_id, mode="plan")
+    window.wait(session_id, "plan_mode_changed")
+    resets = lambda: sum(m["type"] == "reset" and m["session_id"] == session_id for m in window.messages)
+    before = resets()
+    window.ask("set_skill", name="commit", enabled=False)
+    window.until(lambda: resets() > before)  # a new process, and so a new log
+    assert window.wait(session_id, "ready")["mode"] == "review"
+    assert window.wait(session_id, "mode_changed")["mode"] == "full"
+    assert window.wait(session_id, "plan_mode_changed")["enabled"] is True
+
+
+def test_one_file_is_taken_back_in_a_worktree(window, script, repo):
+    script["go"] = [edit("two"), [("bash", {"command": "echo x > made.txt"})], "done"]
+    session_id = window.open(worktree=True)
+    window.send("set_mode", session_id=session_id, mode="full")
+    window.send("user_message", session_id=session_id, text="go")
+    window.wait(session_id, "turn_finished")
+    folder = Path(worktrees.find(session_id)["path"])
+    assert len(window.ask("changes", session_id=session_id)) == 2
+    window.ask("revert_file", session_id=session_id, path=str(folder / "a.txt"))
+    assert (folder / "a.txt").read_text() == "one\n" and (folder / "made.txt").exists()
+    assert window.ask("revert_file", session_id=session_id, path=str(folder / "made.txt")) == {"deleted": True}
+    assert window.ask("changes", session_id=session_id) == [] and (repo / "a.txt").read_text() == "one\n"
+
+
 def test_what_the_project_wants_to_start_is_agreed_to_once(window, repo):
     (repo / ".minicoder").mkdir()
     file = repo / ".minicoder" / "launch.json"
@@ -284,6 +344,37 @@ def test_commands_in_the_background_are_listed_and_can_be_stopped(window, script
     assert window.ask("task_log", session_id=session_id, task_id="../../etc/passwd") == ""
     window.send("stop_task", session_id=session_id, id="bg_1")
     assert window.wait(session_id, "tasks_changed", 1)["tasks"][0]["status"] == "stopped by the user"
+
+
+def test_a_command_in_the_foreground_shows_its_output_and_can_go_to_the_background(window, script):
+    # background commands are off, as by default: the model is not offered them, the user still can
+    script["go"] = [[("bash", {"command": "echo started; sleep 60; echo never"})], "went on"]
+    session_id = window.open()
+    window.send("set_mode", session_id=session_id, mode="full")
+    window.send("user_message", session_id=session_id, text="go")
+    (task,) = window.wait(session_id, "tasks_changed")["tasks"]
+    assert (task["status"], task["foreground"]) == ("running", True)
+    window.until(lambda: "started" in window.ask("task_log", session_id=session_id, task_id=task["id"]))  # as it writes
+    window.send("to_background", session_id=session_id, id=task["id"])
+    finished = window.wait(session_id, "tool_finished")
+    assert f"moved this command to the background as task {task['id']}" in finished["result"]
+    window.wait(session_id, "turn_finished")  # the turn did not wait for the sleep
+    window.send("stop_task", session_id=session_id, id=task["id"])
+    assert window.wait(session_id, "tasks_changed", 2)["tasks"][0]["status"] == "stopped by the user"
+
+
+def test_what_a_sub_agent_does_reaches_the_window(window, script):
+    script["go"] = [[("agent", {"tasks": [{"name": "scout", "task": "find the parser"}]})], "it reported"]
+    script["find the parser"] = [[("bash", {"command": "echo found"})], "in src"]  # what the worker is told ends with its task
+    session_id = window.open()
+    window.send("set_mode", session_id=session_id, mode="full")
+    window.send("user_message", session_id=session_id, text="go")
+    window.wait(session_id, "turn_finished")
+    sub = [e for e in window.logs[session_id] if e["type"].startswith("subagent_")]
+    assert [e["type"] for e in sub] == ["subagent_started", "subagent_tool_started", "subagent_tool_finished", "subagent_text", "subagent_finished"]
+    assert sub[2]["result"] == "found" and (sub[4]["status"], sub[4]["report"]) == ("done", "in src")
+    # its command ran through the task list too, and its output can still be read
+    window.until(lambda: "found" in window.ask("task_log", session_id=session_id, task_id="bg_1"))
 
 
 def test_the_list_of_skills(window, repo):
@@ -683,7 +774,7 @@ def test_the_sandbox_works_in_a_copy(repo, tmp_path, monkeypatch):
         assert "?? new.txt" in run.stdout, run.stderr
         # the repository is outside: to commit, the command has to leave the sandbox
         commit = sandbox.run("git add . && git -c user.name=t -c user.email=t@t commit -m x", copy, 20)
-        assert commit.returncode != 0 and "Read-only" in commit.stderr + commit.stdout or sys.platform == "darwin"
+        assert commit.returncode != 0 and "Read-only" in commit.stderr + commit.stdout
         assert sandbox.run(f"echo x > {base}/cart/a.txt", copy, 20).returncode != 0
     except SandboxError as e:
         if os.environ.get("MINICODER_REQUIRE_SANDBOX"):

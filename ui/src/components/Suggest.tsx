@@ -19,14 +19,19 @@ const ACTIONS: Action[] = [
   { name: "旁支提问", text: "带着这个对话的内容问一句，不进入对话", icon: "comment", run: () => app.set({ aside: true }), only: "conversation" },
   { name: "压缩对话", text: "把更早的对话写成摘要，腾出上下文", icon: "compact", run: () => app.compact(), only: "conversation", also: "compact" },
   { name: "撤销", text: "撤销最近一处文件改动", icon: "undo", run: () => { app.send({ type: "undo", session_id: app.state.view }); }, only: "conversation" },
-  { name: "打开文件夹", text: "换一个项目", icon: "folderplus", run: () => void app.openFolder() },
+  { name: "创建项目", text: "选择一个文件夹，决定它的对话是否共享记忆", icon: "folderplus", run: () => app.openFolder() },
+  { name: "分支对话", text: "从最新的位置另开一个对话，原来的保留。/branch 后面可以写名字", icon: "fork", run: () => void app.askBranch(app.state.view), only: "conversation", also: "branch" },
+  { name: "固定约束", text: "发送 /pin 名称 要求，同名更新，/unpin 名称 解除", icon: "book", run: () => { app.edit(app.state.view, { text: "/pin " }); app.focusField(); }, also: "pin" },
+  { name: "记住", text: "写在 /remember 后面的话会记到记忆里", icon: "book", run: () => { app.edit(app.state.view, { text: "/remember " }); app.focusField(); }, only: "conversation", also: "remember" },
   { name: "供应商", text: "添加或切换模型供应商", icon: "cube", run: () => app.openSettings("models") },
   { name: "设置", text: "权限、规则和外观", icon: "settings", run: () => app.openSettings("behaviour") },
 ];
 
 // what ours do, in the language of the page. Others have their own description
-const SKILLS: Record<string, string> = {
+export const SKILLS: Record<string, string> = {
   commit: "按主题整理改动并提交，不推送", init: "生成或更新 AGENTS.md",
+  "skill-creator": "写一个新技能，或者改进已有的", research: "多来源查资料，注明出处和把握",
+  office: "生成或修改 Word、Excel、PowerPoint 和 PDF", "data-analysis": "用 Python 分析 CSV、Excel 数据，出数字和图表",
 };
 
 export interface Option { key: string; icon?: IconName; file?: string; title: string; text: string; take: () => void }

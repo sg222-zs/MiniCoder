@@ -1,24 +1,14 @@
 import json
-import sys
 
 import pytest
 
-from minicoder import Agent, Config, cli, session
-from minicoder.demo import ScriptedLLM
-from tests.conftest import repl_with
+from minicoder import session
 
 
 @pytest.fixture
 def isolated_sessions(monkeypatch, tmp_path):
     root = tmp_path / "sessions"
     monkeypatch.setattr(session, "SESSIONS_DIR", root)
-
-    def unexpected_init(*args, **kwargs):
-        pytest.fail("offline pin commands must not start an agent")
-
-    monkeypatch.setattr(cli.Config, "from_env", unexpected_init)
-    for name in ("LLM", "LiteLLM", "load_mcp_tools", "load_hooks"):
-        monkeypatch.setattr(cli, name, unexpected_init)
     return root
 
 
@@ -50,6 +40,7 @@ def test_pinned_sessions_sort_first_without_changing_catalog_json(isolated_sessi
         "model": "m",
         "saved_at": saved_at,
         "preview": "older",
+        "pinned": True,  # the window shows it (U6d)
     }
     assert session.list_sessions(pinned=True) == [
         {
@@ -57,32 +48,22 @@ def test_pinned_sessions_sort_first_without_changing_catalog_json(isolated_sessi
             "model": "m",
             "saved_at": saved_at,
             "preview": "older",
+            "pinned": True,
         }
     ]
     session.set_session_pinned("aaa-older", False)
     assert session.list_sessions(limit=1)[0]["id"] == "zzz-newer"
 
 
-def test_cli_pin_filter_and_unpin_are_offline(isolated_sessions, monkeypatch, capsys):
+def test_pin_filter_and_unpin(isolated_sessions):
     session.save_session([], "m", "important")
     session.save_session([], "m", "other")
-    monkeypatch.setattr(sys, "argv", ["minicoder", "--pin-session", "important"])
-    cli.main()
-    assert "Pinned session: important" in capsys.readouterr().out
-
-    monkeypatch.setattr(sys, "argv", ["minicoder", "--list-sessions", "--pinned", "--json"])
-    cli.main()
-    result = capsys.readouterr()
-    assert not result.err and json.loads(result.out) == [
-        {"id": "important", "model": "m", "saved_at": session.read_session("important").saved_at, "preview": ""},
+    session.set_session_pinned("important", True)
+    assert session.list_sessions(pinned=True) == [
+        {"id": "important", "model": "m", "saved_at": session.read_session("important").saved_at, "preview": "", "pinned": True},
     ]
-
-    monkeypatch.setattr(sys, "argv", ["minicoder", "--unpin-session", "important"])
-    cli.main()
-    assert "Unpinned session: important" in capsys.readouterr().out
-    monkeypatch.setattr(sys, "argv", ["minicoder", "--list-sessions", "--pinned", "--json"])
-    cli.main()
-    assert json.loads(capsys.readouterr().out) == []
+    session.set_session_pinned("important", False)
+    assert session.list_sessions(pinned=True) == []
 
 
 def test_fork_does_not_inherit_a_pin(isolated_sessions):
@@ -95,29 +76,3 @@ def test_fork_does_not_inherit_a_pin(isolated_sessions):
     assert session.read_session(child).pinned_at is None
 
 
-def test_repl_can_pin_the_just_saved_session_and_filter_it(isolated_sessions, monkeypatch, capsys):
-    agent = Agent(llm=ScriptedLLM([]))
-
-    repl_with(monkeypatch, agent, ["/save", "/pin", "/sessions --pinned", "/unpin", "/sessions --pinned", "quit"], Config())
-
-    out = capsys.readouterr().out
-    assert "Pinned session: session_" in out and "Unpinned session: session_" in out
-    assert out.count("No saved sessions match.") == 1
-    [saved] = isolated_sessions.glob("session_*.json")
-    assert "pinned_at" not in json.loads(saved.read_text())
-
-
-@pytest.mark.parametrize(
-    "args",
-    [
-        ["--pinned"],
-        ["--pin-session", "one", "--resume", "one"],
-        ["--unpin-session", "one", "--demo"],
-    ],
-)
-def test_pin_options_reject_conflicting_modes(args, isolated_sessions, monkeypatch, capsys):
-    monkeypatch.setattr(sys, "argv", ["minicoder", *args])
-    with pytest.raises(SystemExit) as error:
-        cli.main()
-    assert error.value.code == 2
-    assert "error:" in capsys.readouterr().err

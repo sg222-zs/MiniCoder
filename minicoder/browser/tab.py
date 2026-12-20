@@ -8,8 +8,8 @@ left. That makes it cheap to say after an action only what is different now.
 What the page may not do:
 - lead somewhere the user has not agreed to. Requests for a new document stop here
   first, also each step of a redirect, and only sites in `allowed` go through
-- open windows (they open in this tab instead, or in a new one if the user has clicked), start downloads, or hold everything
-  up with a dialog
+- start downloads (only the user
+  may, see manager.py), or hold everything up with a dialog
 
 The user sees the same tab in a panel (watch) and can use it (input). Chrome sends a
 picture only when something has changed, and the next one only after the last one was
@@ -20,22 +20,52 @@ user goes, the page may go: the stop for other sites is meant for the model.
 import base64
 import contextlib
 import itertools
+import logging
 import re
 import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator
+from urllib.parse import quote, quote_plus
 
 from ..webpage import host_of, is_local
 from .chrome import SIZE, BrowserError, Chrome
 
 MAX_LINES = 4000  # of a page. Long before that the text limit of the tool ends it
 MAX_CONSOLE = 200
+MAX_STALE = 256
 BY_USER = 2.0  # seconds after a click or a key of the user in which a new page counts as their wish
 PACE = 0.033  # seconds between two pictures. 60 a second would cost twice the work
 QUIET = 0.35  # seconds without a request, after which a page counts as finished
-ACTIONS = ("click", "type", "press", "select", "hover", "scroll", "back", "forward", "reload")
-NEEDS_REF = ("click", "type", "select", "hover")
+ACTIONS = ("click", "type", "press", "select", "hover", "scroll", "back", "forward", "reload", "wait", "resize", "upload")
+NEEDS_REF = ("click", "type", "select", "hover", "upload")
+NEEDS_TEXT = ("type", "press", "select", "wait", "resize", "upload")
+WAIT = 20.0  # seconds, the longest that wait waits
+# width, height, pixels per point, touch. Common sizes, not those of one device
+DEVICES = {"mobile": (390, 844, 3.0, True), "tablet": (820, 1180, 2.0, True)}
+
+# why a page could not be opened, for a model that would otherwise try again and again
+_FAILURES = (
+    (r"NAME_NOT_RESOLVED|NAME_RESOLUTION", "there is no such address: the name of the site was not found. Check how it is spelled"),
+    (r"CONNECTION_REFUSED|CONNECTION_RESET|CONNECTION_CLOSED|EMPTY_RESPONSE|ADDRESS_UNREACHABLE",
+     "nothing answers at this address"),
+    (r"CERT_|SSL_", "the site's certificate is not valid, so the browser does not trust it. Do not try to get around this: tell the user"),
+    (r"INTERNET_DISCONNECTED|TIMED_OUT|NETWORK_CHANGED|PROXY|TUNNEL|NETWORK_ACCESS_DENIED",
+     "the network does not reach it: this computer may be offline, or behind a proxy. Tell the user; trying again will not help"),
+    (r"BLOCKED_BY", "the browser was not allowed to load it"),
+    (r"UNSAFE_PORT", "browsers do not open this port, for safety. The server has to use another one"),
+    (r"TOO_MANY_REDIRECTS", "the site sends the browser round in circles (too many redirects). Often it wants a login: hand over to the user"),
+)
+_STATUS = {
+    401: "the site wants a login", 403: "the site refuses access. It may want a login, or not let automated browsers in",
+    404: "there is no such page on this site", 429: "the site has been asked too often. Wait a while before you try again",
+    451: "the site is not available in this country",
+}
+# a page that only a person can get through
+_PERSON = re.compile(r"captcha|recaptcha|hcaptcha|challenge|verif|human|robot|验证|人机|安全检查|sign[\s_-]?in|log[\s_-]?in|登录|登入", re.IGNORECASE)
+HAND_OVER = ("If the user has told you the account and password for this site, type them in. If not, ask them for it, "
+             "or let them do it: browser_act action=handoff with what they should do. A captcha or a check that you are a person "
+             "is always for the user. Do not try again unasked.")
 
 _ACTIVE = frozenset({
     "button", "link", "textbox", "searchbox", "checkbox", "radio", "combobox", "listbox", "option", "menuitem", "menuitemcheckbox",
@@ -50,8 +80,8 @@ _KEYS = {
 }
 _MODIFIERS = {"alt": 1, "control": 2, "ctrl": 2, "meta": 4, "cmd": 4, "shift": 8}
 
-# Chrome on a Mac leaves these to the menu of the program, and we have none
-_EDITING = {"a": "selectAll", "z": "undo", "y": "redo"}
+# sent as editing commands too, so they do not depend on the key bindings of the platform
+_EDITING = {"a": "selectAll", "z": "undo", "y": "redo", "x": "cut"}
 # the list of a <select> is a window of the system. The panel draws it instead
 _LIST_AT = """(() => {
   const list = document.elementFromPoint(%f, %f)?.closest("select");
@@ -128,27 +158,57 @@ _SELECT = """function (wanted) {
 }"""
 
 
+def _why(problem: str, local: bool) -> str:
+    for pattern, said in _FAILURES:
+        if re.search(pattern, problem):
+            if local and "nothing answers" in said:
+                return said + ". Is the server running, and outside of the sandbox? preview_server starts one"
+            return said + "."
+    return "the browser could not load it." + (" Is the server running, and outside of the sandbox?" if local else "")
+
+
+_ASKS = """(() => {
+  const seen = (e) => e.offsetParent !== null || e.getClientRects().length > 0;
+  return [...document.querySelectorAll('input[type=password],input[type=email],input[autocomplete=one-time-code],#challenge-running,.cf-turnstile')].some(seen)
+    || [...document.querySelectorAll('iframe')].some((f) => seen(f) && /captcha|challenge|turnstile|verify/i.test(f.src));
+})()"""
+
+
 class Tab:
     """Every method that is not marked as an event may be called from one
     thread at a time: `lock`."""
 
     def __init__(self, chrome: Chrome, target: str, session: str, on_change: Callable[[], None] = lambda: None,
-                 refs: Iterator[int] | None = None, on_window: Callable[[str], None] | None = None):
+                 refs: Iterator[int] | None = None, on_window: Callable[..., None] | None = None):
         """refs: the numbers for refs, shared by the tabs of a conversation.
-        on_window(address): a click of the user wants a new window. On a thread of its own."""
+        on_window(target, session, user): adopt a popup. On a thread of its own."""
         self._chrome = chrome
         self.target, self.session = target, session
         self.number = 0  # in its conversation, see manager.py
+        self.background = False
         self.by_model = False  # it was opened by the model, and the user has not put another page there
         self.lock = threading.RLock()
         self.url = "about:blank"
         self.allowed: set[str] = set()
         self.anywhere = False  # full mode
         self.crashed = self.failed = False  # failed: there is only an error of the browser
+        self.status = 0  # HTTP status of the page
+        self._device: tuple[int, int, float, bool] | None = None  # a size the model has chosen, see resize
+        self._panel = (SIZE[0], SIZE[1], 1.0)  # what the panel wants
         self._frames: dict[str, str] = {}  # target of a frame in a process of its own -> its session
         self._refs: dict[str, tuple[str, int]] = {}  # ref -> session, node
         self._nodes: dict[tuple[str, int], str] = {}
         self._labels: dict[str, str] = {}
+        self._positions = {}
+        self.confirm = None
+        self._identity = {}
+        self._live = {}
+        self._errors = deque(maxlen=32)
+        self._sequence = 0
+        self._repeat = (None, 0)
+        self._document = 0
+        self.context = "local"
+        self.manual = False
         self._numbers = refs or itertools.count(1)  # never used again, so an old ref cannot mean something new
         self._before: list[str] = []  # the page as the model knows it
         self._console: deque[dict] = deque(maxlen=MAX_CONSOLE)
@@ -170,21 +230,51 @@ class Tab:
         self._pointer = [0.0, 0.0, 0]  # where the model has clicked, and how often
         self._user_until = 0.0
         self._used_at = -100.0  # when the user has done something here
+        self._acting, self._acted_at = False, -100.0  # the model, see model_acts()
+        self._secrets: set[str] = set()  # passwords filled in here, which no result may contain
         self._prepare(session)
-        chrome.call("Page.setLifecycleEventsEnabled", session, enabled=True)
+        chrome.post("Page.setLifecycleEventsEnabled", session, enabled=True)
+        if not chrome.window:
+            chrome.post("Emulation.setFocusEmulationEnabled", session, enabled=True)
 
     def _prepare(self, session: str) -> None:
         """For the page, and for frames in a process of their own. Nobody waits for an answer."""
         for domain in ("Page", "Runtime", "Log", "Network", "DOM", "Accessibility"):
             self._chrome.post(f"{domain}.enable", session)
+        if not self._chrome.window:
+            self._chrome.post("Network.setUserAgentOverride", session, userAgent=self._chrome.ua)
         self._chrome.post("Fetch.enable", session, patterns=[{"resourceType": "Document", "requestStage": "Request"}])
         # popups and frames stop before they run, until we have looked at them
-        self._chrome.post("Target.setAutoAttach", session, autoAttach=True, waitForDebuggerOnStart=True, flatten=True)
+        self._chrome.post("Target.setAutoAttach", session, autoAttach=True, waitForDebuggerOnStart=True, flatten=True, filter=[{"type": "iframe"}])
 
     # -- events, on the thread that reads ----------------------------------------------
 
     def owns(self, session: str | None) -> bool:
         return session == self.session or session in self._frames.values()
+
+    def owns_frame(self, frame: str | None) -> bool:
+        """A frame of the page that has a process of its own."""
+        return frame in self._frames
+
+    def model_acts(self) -> bool:
+        """What happens now comes of what the model does: it acts, or has just done so."""
+        user = self._user_until - BY_USER  # when the user last clicked or typed in the panel
+        return self._acting or (time.monotonic() < self._acted_at + BY_USER and self._acted_at > user)
+
+    def asks_for_person(self) -> bool:
+        """The page wants a login or a check that only a person does: a password field, a captcha. For the
+        hand-over, which ends by itself once that is gone. True while it cannot be known."""
+        if self._loading or self.dialog is not None:
+            return True
+        try:
+            found = self._chrome.call("Runtime.evaluate", self.session, timeout=3, returnByValue=True, expression=_ASKS)["result"].get("value")
+        except BrowserError:
+            return True
+        return bool(found) or self.challenge() or (not is_local(host_of(self.url)) and bool(_PERSON.search(f"{self.url} {self.title}")))
+
+    def note(self, text: str) -> None:
+        """For the model, with the next result."""
+        self._notes.append(text)
 
     def happened(self, method: str, p: dict, session: str) -> None:
         handler = getattr(self, "_on_" + method.replace(".", "_"), None)
@@ -195,6 +285,8 @@ class Tab:
         if not url.startswith(("http://", "https://")):
             return url == "about:blank"
         host = host_of(url)
+        if self.context == "profile" and is_local(host):
+            return False
         if time.monotonic() < self._user_until and host:
             self._user_until = time.monotonic() + BY_USER  # a sign-in goes through several addresses
             self.allowed.add(host)
@@ -214,20 +306,18 @@ class Tab:
         if info["type"] == "iframe":
             self._frames[info["targetId"]] = child
             self._prepare(child)
-        elif info["type"] == "page":
-            self._chrome.post("Target.closeTarget", targetId=info["targetId"])
+        elif info["type"] == "page" and self._open_window:
+            threading.Thread(target=self._open_window, args=(info["targetId"], child, time.monotonic() < self._user_until),
+                             daemon=True).start()
             return
         self._chrome.post("Runtime.runIfWaitingForDebugger", child)
 
     def _on_Target_detachedFromTarget(self, p: dict, session: str) -> None:
         self._frames = {target: s for target, s in self._frames.items() if s != p["sessionId"]}
 
-    def _on_Page_windowOpen(self, p: dict, session: str) -> None:
-        if self._open_window is not None and time.monotonic() < self._user_until and host_of(p["url"]):
-            threading.Thread(target=self._open_window, args=(p["url"],), daemon=True).start()
-            return
-        self._notes.append("The page wanted a new window; it was opened in this tab instead.")
-        self._chrome.post("Page.navigate", self.session, url=p["url"])
+    def challenge(self):
+        return bool(re.search(r"just a moment|checking your browser|captcha|人机验证|安全验证", self.title, re.IGNORECASE)
+                    or any("verify you are human" in line.lower() for line in self._before[:20]))
 
     def _on_Page_frameNavigated(self, p: dict, session: str) -> None:
         if session != self.session or p["frame"].get("parentId"):
@@ -235,6 +325,10 @@ class Tab:
         self.url = p["frame"].get("unreachableUrl") or p["frame"]["url"]
         self.failed = "unreachableUrl" in p["frame"]
         self._refs, self._nodes, self._labels, self._before = {}, {}, {}, []
+        self._document += 1
+        self._positions.clear()
+        self._identity.clear()
+        self._live.clear()
         self._requests.clear()
         self.title = ""
         self._changed()
@@ -255,12 +349,13 @@ class Tab:
             self.dialog = {"type": p["type"], "message": p["message"][:2000], "default": p.get("defaultPrompt", "")}
             self._changed()
             return
-        accept = p["type"] in ("alert", "beforeunload") or self._accept
+        accept = p["type"] in ("alert", "beforeunload") or self._accept and self._acting
+        self._accept = False
         self._chrome.post("Page.handleJavaScriptDialog", session, accept=accept, promptText=p.get("defaultPrompt", ""))
         if p["type"] != "beforeunload":
             self._notes.append(f"A dialog ({p['type']}) said: {p['message'][:500]!r}. It was " + (
                 "closed." if p["type"] == "alert" else "accepted." if accept else
-                "dismissed. If the user wants this, do the action again with accept_dialogs=true."))
+                "dismissed. Use handoff for manual confirmation."))
 
     def _on_Page_frameStartedLoading(self, p: dict, session: str) -> None:
         if p["frameId"] == self.target:
@@ -279,6 +374,8 @@ class Tab:
             self._last = time.monotonic()
 
     def _on_Network_responseReceived(self, p: dict, session: str) -> None:
+        if p.get("type") == "Document" and p.get("frameId") == self.target and session == self.session:
+            self.status = p["response"]["status"]
         if p["response"]["status"] >= 400 and not p["response"]["url"].endswith("/favicon.ico"):  # asked for by Chrome, not by the page
             self._log("error", f"{p['response']['status']} {p['response'].get('statusText', '')} {p['response']['url'][:300]}", "network")
         if "event-stream" in p["response"].get("mimeType", ""):
@@ -336,7 +433,10 @@ class Tab:
 
     def _log(self, level: str, text: str, source: str, stack: dict | None = None) -> None:
         place = next((f" ({f['url'].rsplit('/', 1)[-1]}:{f['lineNumber'] + 1})" for f in (stack or {}).get("callFrames", []) if f["url"]), "")
+        self._sequence += 1
         self._console.append({"level": level, "text": text[:1000] + place, "source": source})
+        if level == "error":
+            self._errors.append((self._sequence, source, (text[:300] + place)[:400]))
 
     # -- what the tools ask for -----------------------------------------------------------
 
@@ -351,47 +451,179 @@ class Tab:
             self._notes.clear()
             self._loading = True
             self._last = time.monotonic()
-            problem = self._chrome.call("Page.navigate", self.session, timeout=30, url=url).get("errorText")
-            if problem and not self._notes:
-                hint = " Is the server running, and outside of the sandbox?" if is_local(host) else ""
-                raise BrowserError(f"{url} could not be opened: {problem}.{hint}")
-            self._settle(15)
-            return self._result(self._read())
-
-    def read(self) -> dict:
-        with self.lock:
-            return self._result(self._read())
-
-    def act(self, action: str, ref: str | None = None, text: str | None = None, submit: bool = False,
-            accept_dialogs: bool = False, host: str | None = None) -> dict:
-        """host: of the page for which this was allowed."""
-        if action not in ACTIONS:
-            raise BrowserError(f"action must be one of: {', '.join(ACTIONS)}")
-        if action in NEEDS_REF and not ref:
-            raise BrowserError(f"{action} needs the ref of an element")
-        if action in ("type", "press", "select") and not isinstance(text, str):
-            raise BrowserError(f"{action} needs text")
-        if self.dialog is not None:
-            raise BrowserError(f"the page waits for the user to answer a dialog: {self.dialog['message'][:300]!r}. Tell them")
-        with self.lock:
-            if host is not None and host_of(self.url) != host:
-                raise BrowserError(f"the page has changed to {self.url} in the meantime. Nothing was done; read it first")
-            before = self._before or self._read()
-            self._notes.clear()
-            self._accept = accept_dialogs
+            self.status = 0
+            self._acting = True
             try:
-                getattr(self, "_do_" + action)(ref, text)
+                problem = self._chrome.call("Page.navigate", self.session, timeout=30, url=url).get("errorText")
+                # with a note, that says it: another site, a download
+                if problem and not self._notes and not (problem == "net::ERR_HTTP_RESPONSE_CODE_FAILURE" and self.status):
+                    raise BrowserError(f"{url} could not be opened ({problem}): {_why(problem, is_local(host))}")
+                self._settle(3 if self.background else 15)
+            finally:
+                self._acting, self._acted_at = False, time.monotonic()
+            lines = self._read()
+            self._judge(lines)
+            return self._result(lines)
+
+    def _judge(self, lines: list[str]) -> None:
+        """A note on what is wrong with a page that has come, so that the model does not take an error page for
+        the site, nor try what only a person can do."""
+        if self.status >= 400:
+            said = _STATUS.get(self.status) or ("the site has an error of its own" if self.status >= 500 else "the site says no")
+            self._notes.append(f"The site answered HTTP {self.status}: {said}." + (f" {HAND_OVER}" if self.status in (401, 403) else ""))
+        elif is_local(host_of(self.url)):
+            return  # the user's own project: a login form there is something to test
+        elif _PERSON.search(f"{self.url} {self.title}") or (len(lines) < 40 and any(_PERSON.search(line) for line in lines[:40] if "textbox" not in line)):
+            self._notes.append(f"This page may want a login or a check by a person. {HAND_OVER}")
+
+    @property
+    def snapshot(self):
+        return f"{self.number}.{self._document}.{hash(tuple(self._before)) & 0xffffffff:x}"
+
+    def read(self, mode="compact", ref=None) -> dict:
+        with self.lock:
+            if mode not in ("compact", "full"):
+                raise BrowserError("expected compact or full")
+            lines = self._read(mode == "full")
+            if ref:
+                target = self._resolve(ref)
+                i = self._positions[target]
+                indent = len(lines[i]) - len(lines[i].lstrip())
+                end = next((j for j in range(i+1, len(lines)) if not lines[j].startswith(" "*(indent+1))), len(lines))
+                lines = [line[indent:] for line in lines[i:end]]
+            return self._result(lines)
+
+    def _resolve(self, ref):
+        old = self._identity.get(ref)
+        if ref in self._live and old == self._live[ref]:
+            return ref
+        matches = [r for r, key in self._live.items() if old and key[-1] and key[-2:] == old[-2:]]
+        if len(matches) == 1 and ref not in self._live and self._live[matches[0]] == old and not self._truncated:
+            return matches[0]
+        i = min(len(self._before)-1, self._positions.get(matches[0] if matches else ref, 0))
+        nearby = self._hide(self._before[max(0, i-2):i+5])
+        code = "ambiguous_ref" if len(matches) > 1 else "stale_ref"
+        raise BrowserError(f"{code}: there is no {ref} safely usable here. {self.snapshot} {str(nearby)[:900]}")
+
+    def act(self, action, ref=None, text=None, host=None, submit=False, snapshot_id=None, wait_for=None, timeout_ms=5000):
+        if submit and action != "type":
+            raise BrowserError("submit requires type")
+        if action not in ACTIONS or action in NEEDS_REF and not ref:
+            raise BrowserError(f"{action} needs the ref of an element or is unknown")
+        if action in NEEDS_TEXT and not isinstance(text, str) and not (action == "wait" and wait_for):
+            raise BrowserError(f"{action} needs text")
+        if wait_for is not None:
+            keys = set(wait_for) if isinstance(wait_for, dict) else set()
+            if not (keys in ({"text"}, {"network_idle"}, {"url_changed"})
+                    or keys == {"ref", "state"} and wait_for["state"] in ("visible", "hidden")):
+                raise BrowserError("expected one wait_for condition")
+            if not 1 <= timeout_ms <= 30000 or not all(wait_for.values()):
+                raise BrowserError("invalid timeout or condition")
+        with self.lock:
+            if self.dialog:
+                raise BrowserError("the page waits for the user to answer a dialog")
+            if host and host_of(self.url) != host:
+                raise BrowserError("the page has changed; read it first")
+            if snapshot_id and snapshot_id != self.snapshot:
+                raise BrowserError("stale_snapshot: read the page again")
+            start, url = time.monotonic(), self.url
+            original = ref
+            # A pure wait can compare against the last observation. Actions still validate live refs.
+            before = self._before if action == "wait" and not ref else self._read()
+            if ref:
+                ref = self._resolve(ref)
+            if snapshot_id and not ref and snapshot_id != self.snapshot:
+                raise BrowserError("stale_snapshot: read the page again")
+            key = (url, self.snapshot, action, ref, hash(text), submit)
+            previous, count = self._repeat
+            if key == previous and count >= 2:
+                raise BrowserError("no_effect_detected: read the page or try a different action")
+            label = self._labels.get(ref, "")
+            activate = action == "click" or action == "press" and text.lower().split("+")[-1] in ("enter", "space", " ")
+            risky = activate and re.search(
+                r"\b(pay|purchase|buy|place order|checkout|delete|remove|send|submit|publish|transfer)\b|支付|付款|购买|下单|删除|发送|提交|发布|转账",
+                label, re.IGNORECASE)
+            external = not is_local(host_of(url))
+            approved = risky or external and (submit or action == "upload" or activate and self._submits(ref))
+            if approved:
+                if not self.confirm:
+                    raise BrowserError("awaiting_approval: human confirmation required")
+                stamp = self.snapshot
+                self.confirm(f"{host_of(url)} · {action} {label[:120]}")
+                self._read()
+                if url != self.url or stamp != self.snapshot or ref and ref not in self._live:
+                    raise BrowserError("page changed during approval")
+            if self.manual:
+                raise BrowserError("user in control")
+            self._accept = bool(approved)
+            cursor = self._sequence
+            self._notes.clear()
+            self._acting = True
+            now = None
+            try:
+                if action != "wait" or not wait_for:
+                    getattr(self, "_do_" + action)(ref, text)
                 if submit:
                     self._press("Enter")
-                self._settle(6)
+                if wait_for:
+                    now = self._wait_for(wait_for, timeout_ms, url, after_action=action != "wait")
+                else:
+                    self._settle(6)
             finally:
+                self._acting, self._acted_at = False, time.monotonic()
                 self._accept = False
-            now = self._read()
-            result = self._result(now)
-            known = set(before)
-            result["new"] = [line for line in now if line not in known]
-            result["gone"] = len(known - set(now))
-            return result
+            if now is None:
+                now = self._read()
+            self._judge(now)
+            known = set(before) if url == self.url else set()
+            new = [line for line in now if line not in known]
+            changes = {}
+            for i, line in enumerate(now):
+                role = line.strip().partition(" ")[0]
+                if role in ("alert", "status", "dialog") and any(item not in known for item in now[i:i+2]):
+                    changes["dialog" if role == "dialog" else "toast"] = " ".join(now[i:i+2])[:160]
+            if url != self.url:
+                changes["url_changed"] = True
+            if gone := len(known - set(now)):
+                changes["removed"] = gone
+            errors = list(dict.fromkeys(f"{source}: {msg}" for seq, source, msg in list(self._errors) if seq > cursor))
+            changed = now != before or url != self.url or bool(self._notes)
+            count = count+1 if key == previous else 1
+            self._repeat = (key, count) if not changed and action in ("click", "press", "type", "select") else (None, 0)
+            logging.getLogger(__name__).info("browser.step", extra={"browser": {
+                "tab": self.number, "action": action, "ref": original, "relocated": ref != original,
+                "changed": changed, "elapsed_ms": round((time.monotonic()-start)*1000)}})
+            return self._hide(dict(self._result(now), new=new, changes=changes, **({"errors": errors[:6]} if errors else {})))
+
+    def _submits(self, ref):
+        test = "function(){return !!this.form && (this.type==='submit'||this.type==='image')}"
+        return not ref or self._on(ref, test)
+
+    def _wait_for(self, condition, timeout, url, *, after_action=False):
+        started = time.monotonic()
+        end = started + timeout/1000
+        while not self.manual:
+            if "ref" in condition:
+                self._read()
+                ref = condition["ref"]
+                if ref not in self._identity:
+                    raise BrowserError("unknown wait ref")
+                ready = (ref in self._live) == (condition["state"] == "visible")
+            elif "text" in condition:
+                ready = any(condition["text"] in line for line in self._read())
+            elif "network_idle" in condition:
+                # Chrome may acknowledge the click before reporting the fetch
+                # it triggered. Pre-click idle time cannot satisfy this wait.
+                last = max(started, self._last) if after_action else self._last
+                ready = not self._loading and not self._requests and time.monotonic() - last >= QUIET
+            else:
+                ready = self.url != url
+            if ready:
+                return self._before if "text" in condition or "ref" in condition else None
+            if time.monotonic() >= end:
+                raise BrowserError("wait_timeout")
+            time.sleep(0.08)
+        raise BrowserError("user in control")
 
     def check(self) -> dict:
         """After a change of the code: load the page again, and say what goes wrong now."""
@@ -439,7 +671,7 @@ class Tab:
         return self._chrome.call("Page.captureScreenshot", self.session, timeout=30, **params)["data"]
 
     def console(self) -> dict:
-        return {"url": self.url, "entries": list(self._console)}
+        return self._hide({"url": self.url, "entries": list(self._console)})
 
     # -- what the user does in the panel ------------------------------------------------------
 
@@ -450,24 +682,36 @@ class Tab:
     def watch(self, viewer: object, show: Callable[[dict], None], width: int, height: int, scale: float) -> None:
         """show(picture) is called by the thread that reads."""
         width, height, scale = max(200, min(int(width), 2560)), max(200, min(int(height), 2000)), max(1.0, min(float(scale), 2.0))
-        if self._viewers:
-            self._chrome.call("Page.stopScreencast", self.session)
         self._viewers[viewer] = show
         self._framed = self._shown = self._looked = ""  # whoever is new has seen nothing yet
         self._unseen.clear()
-        self._size = (width, height)
+        self._panel = (width, height, scale)
         self._chrome.call("Emulation.setFocusEmulationEnabled", self.session, enabled=True)
-        self._chrome.call("Emulation.setDeviceMetricsOverride", self.session, width=width, height=height, deviceScaleFactor=scale, mobile=False)
-        self._chrome.call("Page.startScreencast", self.session, format="jpeg", quality=70, maxWidth=int(width * scale), maxHeight=int(height * scale))
+        self._emulate()
+
+    def _emulate(self) -> None:
+        """The size of the page: the one the model has chosen, or that of the panel. And pictures of it."""
+        width, height, scale, touch = self._device or (*self._panel, False)
+        self._size = (width, height)
+        self._chrome.call("Emulation.setDeviceMetricsOverride", self.session, width=width, height=height, deviceScaleFactor=scale, mobile=touch)
+        self._chrome.call("Emulation.setTouchEmulationEnabled", self.session, enabled=touch)
+        if self._viewers:
+            self._chrome.call("Page.stopScreencast", self.session)
+            shown = min(scale, self._panel[2]) if self._device else scale  # a phone needs no more points than the panel has
+            self._chrome.call("Page.startScreencast", self.session, format="jpeg", quality=70,
+                              maxWidth=int(width * shown), maxHeight=int(height * shown))
+            # Static pages may paint before the first screencast frame arrives.
+            self._look_soon()
 
     def unwatch(self, viewer: object) -> None:
         if self._viewers.pop(viewer, None) is None or self._viewers:
             return
-        self._size = SIZE
         if self.dialog is not None:
             self.answer(False)  # nobody can do it any more
         self._chrome.call("Page.stopScreencast", self.session)
-        self._chrome.call("Emulation.clearDeviceMetricsOverride", self.session)
+        self._unseen.clear()
+        self._framed = self._shown = self._looked = ""
+        self._restless = False
 
     def seen(self) -> None:
         if not self._unseen:
@@ -498,13 +742,15 @@ class Tab:
         later. So after the last one we look for ourselves, until two looks in a
         row have found the same: then the page is at rest, and shown as it is."""
         self._looking = False
-        if not self._viewers or self.dialog is not None:
+        if not self._viewers or self.dialog is not None or self._unseen:
             return
         if count != self._count:  # they are coming, so it is not over
             self._look_soon()
             return
         with contextlib.suppress(BrowserError):
             data = self._chrome.call("Page.captureScreenshot", self.session, timeout=5, format="jpeg", quality=70)["data"]
+            if not self._viewers:
+                return
             if data == self._looked:
                 self._restless = False
                 return
@@ -575,7 +821,7 @@ class Tab:
             key, code = str(event["key"])[:30], str(event.get("code", ""))[:30]
             modifiers, number = int(event.get("modifiers", 0)), int(event.get("number", 0))
             text = "\r" if key == "Enter" else key if len(key) == 1 and not modifiers & ~8 else ""
-            command = _EDITING.get(key.lower()) if modifiers & ~8 in (2, 4) else None
+            command = _EDITING.get(key.lower()) if modifiers & ~8 == 2 else None
             params = {"key": key, "code": code, "windowsVirtualKeyCode": number, "modifiers": modifiers}
             if event.get("up"):
                 self._chrome.post("Input.dispatchKeyEvent", self.session, type="keyUp", **params)
@@ -604,7 +850,24 @@ class Tab:
             raise BrowserError("the page has crashed. Open it again")
         self._ask_title()
         notes, self._notes = list(dict.fromkeys(self._notes)), []
-        return {"url": self.url, "title": self.title, "lines": lines, "labels": dict(self._labels), "notes": notes}
+        if (self.title.strip() == "安全限制" and not is_local(host_of(self.url))
+                and any("当前网络存在风险" in line for line in self._before[:12])):
+            notes.append("site_access_restricted: The site reports a network restriction. Stop retrying and tell the user.")
+        return self._hide({"snapshot_id": self.snapshot, "url": self.url, "title": self.title, "lines": lines, "labels": {r: self._labels[r] for r in self._live}, "notes": notes})
+
+    def _hide(self, found):
+        """Without the passwords: a page may show one, or send it in its address."""
+        if not self._secrets:
+            return found
+        if isinstance(found, str):
+            for secret in sorted(self._secrets, key=len, reverse=True):
+                found = found.replace(secret, "••••")
+            return found
+        if isinstance(found, list):
+            return [self._hide(x) for x in found]
+        if isinstance(found, dict):
+            return {k: self._hide(v) for k, v in found.items()}
+        return found
 
     def _ask_title(self) -> None:
         url = self.url
@@ -628,38 +891,61 @@ class Tab:
 
     # -- the page as text ------------------------------------------------------------------
 
-    def _read(self) -> list[str]:
+    def _read(self, full=False) -> list[str]:
         lines: list[str] = []
-        self._walk_frame(self.session, None, 0, lines)
+        self._live = {}
+        self._truncated = False
+        self._walk_frame(self.session, None, 0, lines, full)
+        # Retain identities for safe relocation, never retain detached DOM nodes.
+        if len(self._refs) > len(self._live):
+            self._refs = {r: self._refs[r] for r in self._live}
+            self._nodes = {node: r for r, node in self._refs.items()}
+            self._labels = {r: self._labels[r] for r in self._live}
+        if len(self._identity) > len(self._live) + MAX_STALE:
+            stale = [r for r in self._identity if r not in self._live]
+            for r in stale[:-MAX_STALE]:
+                del self._identity[r]
+                self._positions.pop(r, None)
         self._before = lines
         return lines
 
-    def _walk_frame(self, session: str, frame: str | None, depth: int, lines: list[str]) -> None:
+    def _walk_frame(self, session: str, frame: str | None, depth: int, lines: list[str], full=False) -> None:
         try:
             nodes = self._chrome.call("Accessibility.getFullAXTree", session, timeout=20, **({"frameId": frame} if frame else {}))["nodes"]
         except BrowserError:
             if frame is None:
                 raise
+            self._truncated = True
             return  # it has gone meanwhile
         by_id = {n["nodeId"]: n for n in nodes}
 
         def walk(node: dict, depth: int, above: str) -> None:
             if len(lines) >= MAX_LINES:
+                self._truncated = True
                 return
             role, name = node.get("role", {}).get("value", ""), " ".join(str(node.get("name", {}).get("value", "")).split())
             line = None
-            if not node.get("ignored") and role not in _SILENT and (name or role in _ACTIVE or role == "Iframe"):
+            if full:
+                line = self._line(session, node, role or "generic", name)
+            elif role in ("alert", "status", "dialog"):
+                line = role + " " + name
+            elif not node.get("ignored") and role not in _SILENT and (name or role in _ACTIVE or role == "Iframe"):
                 # a text that its parent has as a name already
                 if role != "StaticText":
                     line = self._line(session, node, role, name)
                 elif name not in above:
                     line = name[:1000]
             if line is not None:
+                if target := self._nodes.get((session, node.get("backendDOMNodeId"))):
+                    self._positions[target] = len(lines)
+                    if target in self._live:
+                        self._live[target] = (session, frame, *self._live[target][-2:])
+                        self._identity.setdefault(target, self._live[target])
                 lines.append("  " * depth + line)
                 depth += 1
                 above = name
             if role == "Iframe":
-                self._enter(session, node, depth, lines)
+                self._enter(session, node, depth, lines, full)
                 return
             for child in node.get("childIds", []):
                 if child in by_id:
@@ -667,16 +953,20 @@ class Tab:
 
         if nodes:
             walk(nodes[0], depth, "")
+        # The recursive closure otherwise holds the entire AX tree until cyclic GC.
+        by_id.clear()
 
-    def _enter(self, session: str, node: dict, depth: int, lines: list[str]) -> None:
+    def _enter(self, session: str, node: dict, depth: int, lines: list[str], full=False) -> None:
         if depth > 12:
+            self._truncated = True
             return
         try:
             frame = self._chrome.call("DOM.describeNode", session, backendNodeId=node["backendDOMNodeId"])["node"].get("frameId")
         except (BrowserError, KeyError):
+            self._truncated = True
             return
         own = self._frames.get(frame)
-        self._walk_frame(own or session, None if own else frame, depth, lines)
+        self._walk_frame(own or session, None if own else frame, depth, lines, full)
 
     def _line(self, session: str, node: dict, role: str, name: str) -> str:
         role = {"DisclosureTriangle": "button", "Iframe": "frame"}.get(role, role)
@@ -684,8 +974,14 @@ class Tab:
         line = role + (f" {name[:500]!r}" if name else "")
         if role == "heading" and properties.get("level"):
             line = f"heading {properties['level']} {name[:500]!r}"
-        if node["role"]["value"] in _ACTIVE and "backendDOMNodeId" in node:
-            line += f" [{self._ref((session, node['backendDOMNodeId']), line)}]"
+        if node.get("role", {}).get("value") in _ACTIVE and "backendDOMNodeId" in node:
+            ref = self._ref((session, node["backendDOMNodeId"]), line)
+            identity = (session, node.get("frameId"), node["role"]["value"], node.get("name", {}).get("value", ""))
+            if ref in self._identity and self._identity[ref][-2:] != identity[-2:]:
+                self._nodes.pop((session, node["backendDOMNodeId"]))
+                ref = self._ref((session, node["backendDOMNodeId"]), line)
+            self._live[ref] = identity
+            line += f" [{ref}]"
         value = node.get("value", {}).get("value")
         if value not in (None, "") and role not in ("heading", "option"):
             line += f" = {str(value)[:300]!r}"
@@ -712,8 +1008,11 @@ class Tab:
         session, node = self._refs[ref]
         try:
             element = self._chrome.call("DOM.resolveNode", session, backendNodeId=node)["object"]["objectId"]
-            answer = self._chrome.call("Runtime.callFunctionOn", session, objectId=element, functionDeclaration=function,
-                                       arguments=[{"value": a} for a in arguments], returnByValue=True, userGesture=True)
+            try:
+                answer = self._chrome.call("Runtime.callFunctionOn", session, objectId=element, functionDeclaration=function,
+                                           arguments=[{"value": a} for a in arguments], returnByValue=True, userGesture=True)
+            finally:
+                self._chrome.post("Runtime.releaseObject", session, objectId=element)
         except BrowserError as e:
             if re.search(r"No node|not belong|detached", str(e)):
                 raise BrowserError(f"{ref} is not on the page any more. Read the page again") from e
@@ -767,8 +1066,9 @@ class Tab:
     def _do_type(self, ref: str, text: str) -> None:
         """Replaces what is in the field."""
         field = self._on(ref, _FIELD)
-        if field["type"] == "password" and not is_local(host_of(self.url)):
-            raise BrowserError("this is a password field. You do not type passwords into websites: ask the user to sign in")
+        if field["type"] == "password" and text:
+            # one the user has given for this site. It comes back in no result: a form may put it into an address
+            self._secrets |= {text, quote(text), quote_plus(text)}
         if field["type"] in ("date", "time", "month", "week", "datetime-local", "range", "color"):
             if self._on(ref, _SET, text) != text:
                 raise BrowserError(f"the field ({field['type']}) does not accept {text!r}. A date is written as 2026-12-31, a time as 13:45")
@@ -830,5 +1130,40 @@ class Tab:
 
     def _do_reload(self, ref, text) -> None:
         self._chrome.call("Page.reload", self.session)
+
+    def _do_wait(self, ref, text: str) -> None:
+        """Until a line of the page has this text, for content that comes later."""
+        end, wanted = time.monotonic() + WAIT, text.strip().lower()
+        while not any(wanted in line.lower() for line in self._read()):
+            if time.monotonic() > end:
+                self._notes.append(f"{text!r} has not appeared within {WAIT:.0f} seconds.")
+                return
+            time.sleep(0.5)
+
+    def _do_resize(self, ref, text: str) -> None:
+        """Like the screen of a phone or a tablet, or back to that of the panel or the window."""
+        name = text.strip().lower()
+        if name in ("desktop", "computer", "reset"):
+            self._device = None
+            if self._viewers:
+                self._emulate()
+            else:
+                self._size = SIZE
+                self._chrome.call("Emulation.clearDeviceMetricsOverride", self.session)
+                self._chrome.call("Emulation.setTouchEmulationEnabled", self.session, enabled=False)
+            return
+        found = re.fullmatch(r"(\d{3,4})\s*[x×]\s*(\d{3,4})", name)
+        if name not in DEVICES and not found:
+            raise BrowserError("resize takes mobile, tablet, desktop, or a size like 1024x768")
+        self._device = DEVICES[name] if name in DEVICES else (min(int(found[1]), 2560), min(int(found[2]), 2000), 1.0, False)
+        self._emulate()
+
+    def _do_upload(self, ref: str, text: str) -> None:
+        """text: the files, one per line, absolute: the tool has checked that they belong to the project."""
+        if self._on(ref, _FIELD)["type"] != "file":
+            raise BrowserError(f"{ref} ({self._labels.get(ref)}) is not a field for files")
+        files = [line.strip() for line in text.splitlines() if line.strip()]
+        session, node = self._refs[ref]
+        self._chrome.call("DOM.setFileInputFiles", session, files=files, backendNodeId=node)
 
 

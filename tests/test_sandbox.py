@@ -9,18 +9,19 @@ import copy
 import os
 import shutil
 import subprocess
-import sys
 import threading
 import time
 import uuid
 
 import pytest
 
-from minicoder import Config, cli
+from minicoder import Config
 from minicoder.background import BackgroundManager
 from minicoder.sandbox import LABEL, PID_LABEL, DockerRunner, HostRunner, InterruptibleRunner, SandboxError
+from minicoder.start import StartError
 from minicoder.tools import ALL_TOOLS, BashTool
 from minicoder.tools import bash as bash_module
+from tests.conftest import build_agent
 
 
 def _done(argv, returncode=0, stdout="", stderr=""):
@@ -77,12 +78,12 @@ def started(workspace):
 
 
 # start() refuses to run on Windows, before it looks at anything else
-posix_only = pytest.mark.skipif(os.name == "nt", reason="the Docker sandbox supports Linux/macOS hosts only")
+posix_only = pytest.mark.skipif(os.name == "nt", reason="the Docker sandbox supports Linux hosts only")
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows only")
 def test_start_is_refused_on_windows(workspace):
-    with pytest.raises(SandboxError, match="Linux/macOS hosts only"):
+    with pytest.raises(SandboxError, match="Linux hosts only"):
         DockerRunner(str(workspace)).start()
 
 
@@ -355,43 +356,36 @@ def test_config_rejects_unknown_sandbox_values(monkeypatch, name, value):
         Config.from_env()
 
 
-# --- CLI assembly -------------------------------------------------------------
+# --- how the engine is put together -------------------------------------------
 
 def _run_main(monkeypatch, start):
-    monkeypatch.setenv("MINICODER_API_KEY", "test-key")
-    monkeypatch.setenv("MINICODER_SANDBOX", "docker")
-    monkeypatch.setattr(sys, "argv", ["minicoder", "-p", "hi", "--yes"])
-    monkeypatch.setattr(cli, "load_mcp_tools", list)
     monkeypatch.setattr("signal.signal", lambda *a: None)
     monkeypatch.setattr(DockerRunner, "start", start)
-    captured = {}
-    monkeypatch.setattr(cli, "_run_once", lambda agent, prompt: captured.setdefault("agent", agent))
-    cli.main()
-    return captured
+    return {"agent": build_agent(monkeypatch, MINICODER_SANDBOX="docker", MINICODER_MODE="full")}
 
 
-def test_cli_swaps_in_a_sandboxed_bash_tool(monkeypatch):
+def test_engine_swaps_in_a_sandboxed_bash_tool(monkeypatch):
     def fake_start(self):
         self.started = True
 
     agent = _run_main(monkeypatch, fake_start)["agent"]
 
     bash = next(t for t in agent.tools if t.name == "bash")
-    assert isinstance(bash.runner, DockerRunner) and bash.runner.started
-    assert bash.runner.workspace == os.path.realpath(os.getcwd())
+    docker = bash.runner.inner  # an interrupt stops its commands, see InterruptibleRunner
+    assert isinstance(docker, DockerRunner) and docker.started
+    assert docker.workspace == os.path.realpath(os.getcwd())
     # the shared singleton is untouched
     singleton = next(t for t in ALL_TOOLS if t.name == "bash")
     assert bash is not singleton and isinstance(singleton.runner, HostRunner)
-    assert [t.name for t in agent.tools] == [t.name for t in ALL_TOOLS]
+    assert [t.name for t in agent.tools] == [*(t.name for t in ALL_TOOLS), "git"]  # the sandbox keeps .git read-only
 
 
-def test_cli_exits_when_sandbox_cannot_start(monkeypatch):
+def test_the_engine_does_not_start_when_the_sandbox_cannot(monkeypatch):
     def broken_start(self):
         raise SandboxError("Docker is not usable: permission denied")
 
-    with pytest.raises(SystemExit) as exc:
+    with pytest.raises(StartError, match="Refusing to fall back"):
         _run_main(monkeypatch, broken_start)
-    assert exc.value.code == 1
 
 
 # --- integration: real Docker -----------------------------------------------
@@ -496,7 +490,7 @@ def test_docker_container_is_removed_on_stop(workspace):
 
 @needs_docker
 def test_interrupt_kills_the_command_inside_the_container(container, workspace):
-    """--serve wraps the sandbox too: no host-side signal reaches the container."""
+    """The engine wraps the sandbox too: no host-side signal reaches the container."""
     shell = InterruptibleRunner(container)
     outcome = []
 

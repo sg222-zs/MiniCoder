@@ -1,14 +1,14 @@
 """Skills loaded on demand (改造 E): skills.py and the load_skill tool."""
 
-import os
 import shutil
 import subprocess
 import sys
 import textwrap
+from pathlib import Path
 
 import pytest
 
-from minicoder import Agent, Config, cli
+from minicoder import Agent, Config
 from minicoder import skills as skills_module
 from minicoder.demo import ScriptedLLM
 from minicoder.llm import LLMResponse, ToolCall
@@ -20,7 +20,7 @@ from minicoder.tools.agent import AgentTool
 from minicoder.tools.load_skill import LoadSkillTool
 from minicoder.tools.write import WriteFileTool
 
-from .conftest import repl_with
+from .conftest import build_agent
 
 needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
 
@@ -110,6 +110,26 @@ def test_scan_skips_invalid_entries(tmp_path, monkeypatch):
     _skill(tmp_path, "huge", "---\nname: huge\ndescription: d\n---\n" + "x" * 100)
     _skill(tmp_path, "ok", "---\nname: OK\ndescription: fine\n---\n")
     assert [s.name for s in scan_dir(tmp_path, "user")] == ["ok"]  # names are lower-cased
+
+
+def test_what_is_left_out_is_said_and_why(user_dir, project, monkeypatch):
+    """U6f: the settings page lists them. What the model sees stays the same."""
+    builtin = skills_module.BUILTIN_DIR
+    _skill(builtin, "deploy", "---\nname: deploy\ndescription: ours\n---\n")
+    _skill(user_dir, "no-words", "---\nname: no-words\n---\n\n")
+    _skill(user_dir, "Bad Name", "---\ndescription: d\n---\n")
+    _skill(user_dir, "Upper", "---\ndescription: lower-cased, so fine\n---\n")
+    monkeypatch.setattr(skills_module, "MAX_MANIFEST_BYTES", 80)
+    _skill(user_dir, "huge", "---\nname: huge\ndescription: d\n---\n" + "x" * 100)
+    _skill(_project_skills(project), "deploy", "---\nname: deploy\ndescription: the project's\n---\n")
+    loader = SkillLoader(str(project))
+    assert sorted(loader.skills) == ["deploy", "upper"] and loader.skills["deploy"].source == "project"
+    why = {Path(one["path"]).parent.name: one for one in loader.skipped}
+    assert {name: one["reason"] for name, one in why.items()} == {
+        "no-words": "no_description", "Bad Name": "bad_name", "huge": "too_large", "deploy": "shadowed"}
+    assert why["Bad Name"]["name"] == "bad name"
+    assert why["deploy"]["source"] == "builtin" and why["deploy"]["by"] == "project"
+    assert why["deploy"]["by_path"] == str(_project_skills(project) / "deploy" / "SKILL.md")
 
 
 def test_long_descriptions_are_cut_to_one_line(tmp_path):
@@ -264,7 +284,7 @@ def test_agent_puts_the_catalog_in_the_system_prompt(user_dir, project):
     assert "Check SECURITY" not in system
 
 
-# --- config and CLI --------------------------------------------------------------------
+# --- config and the engine --------------------------------------------------------------------
 
 def test_config_flag(monkeypatch):
     assert Config.from_env().skills is True
@@ -274,55 +294,24 @@ def test_config_flag(monkeypatch):
 
 def _run_main(monkeypatch, cwd, **env):
     monkeypatch.chdir(cwd)
-    monkeypatch.setenv("MINICODER_API_KEY", "test-key")
-    for name, value in env.items():
-        monkeypatch.setenv(name, value)
-    monkeypatch.setattr(sys, "argv", ["minicoder", "-p", "hi"])
-    monkeypatch.setattr(cli, "load_mcp_tools", list)
-    captured = {}
-    monkeypatch.setattr(cli, "_run_once", lambda agent, prompt: captured.setdefault("agent", agent))
-    cli.main()
-    return captured["agent"]
+    return build_agent(monkeypatch, **env)
 
 
-def test_cli_without_skills(monkeypatch, user_dir, project):
+def test_engine_without_skills(monkeypatch, user_dir, project):
     _skill(user_dir, "code-review", REVIEW)
     agent = _run_main(monkeypatch, project, MINICODER_SKILLS="0")
     assert "load_skill" not in agent._tool_by_name
     assert "# Skills" not in agent._system
 
 
-def test_cli_adds_load_skill_when_skills_exist(monkeypatch, user_dir, project):
+def test_engine_adds_load_skill_when_skills_exist(monkeypatch, user_dir, project):
     _skill(user_dir, "code-review", REVIEW)
     agent = _run_main(monkeypatch, project, MINICODER_SKILLS="1")
     assert [t.name for t in agent.tools] == [t.name for t in ALL_TOOLS] + ["load_skill"]
     assert "- code-review:" in agent._system
 
 
-def test_cli_with_no_skills_adds_nothing(monkeypatch, project):
+def test_engine_with_no_skills_adds_nothing(monkeypatch, project):
     agent = _run_main(monkeypatch, project, MINICODER_SKILLS="1")
     assert "load_skill" not in agent._tool_by_name
     assert "# Skills" not in agent._system
-
-
-# --- REPL ------------------------------------------------------------------------------
-
-def test_repl_skills_command(monkeypatch, capsys, user_dir, project):
-    _skill(user_dir, "code-review", REVIEW)
-    agent = Agent(llm=ScriptedLLM([]), tools=[LoadSkillTool(SkillLoader(str(project)))])
-    repl_with(monkeypatch, agent, ["/skills", "quit"])
-    out = capsys.readouterr().out
-    assert "Skills: 1" in out
-    assert "code-review (user): Review code for bugs" in out
-    assert os.path.join("code-review", "SKILL.md") in out
-
-
-def test_repl_skills_command_when_off_or_empty(monkeypatch, capsys, project):
-    monkeypatch.chdir(project)
-    agent = Agent(llm=ScriptedLLM([]), tools=[])
-    monkeypatch.setenv("MINICODER_SKILLS", "0")
-    repl_with(monkeypatch, agent, ["/skills", "quit"])
-    assert "Skills are off" in capsys.readouterr().out
-    monkeypatch.setenv("MINICODER_SKILLS", "1")
-    repl_with(monkeypatch, agent, ["/skills", "quit"])
-    assert "No skills found" in capsys.readouterr().out

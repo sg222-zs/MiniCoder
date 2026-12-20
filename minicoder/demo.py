@@ -1,22 +1,18 @@
 """Offline scripted demo: watch the full agent loop with no API key.
 
+    python -m minicoder.demo
+
 Runs one scripted task through the real Agent loop with a ScriptedLLM, so the
-thought -> tool call -> observation cycle renders exactly as it would against
-a live model. Useful for demos, screenshots, and as a smoke test of the loop.
+thought -> tool call -> observation cycle happens exactly as it would against
+a live model. ScriptedLLM is also the scripted model of the tests.
 """
 
+import json
 import tempfile
 from pathlib import Path
 
-from rich.console import Console
-from rich.markdown import Markdown
-from rich.panel import Panel
-
 from .agent import Agent
-from .cli import _brief
 from .llm import LLMResponse, ToolCall
-
-console = Console()
 
 
 class ScriptedLLM:
@@ -29,13 +25,12 @@ class ScriptedLLM:
 
     total_prompt_tokens = 0
     total_completion_tokens = 0
-    estimated_cost = None  # the REPL's /tokens reads this off the LLM
 
     def __init__(self, script: list[LLMResponse], model: str = "scripted-demo"):
         self._turns = list(script)
         self.model = model
 
-    def chat(self, messages, tools=None, on_token=None, on_reasoning=None) -> LLMResponse:
+    def chat(self, messages, tools=None, on_token=None, on_reasoning=None, max_tokens=None) -> LLMResponse:
         if not self._turns:
             raise RuntimeError("ScriptedLLM ran out of turns")
         resp = self._turns.pop(0)
@@ -91,11 +86,11 @@ def run_demo() -> int:
     workdir = Path(tempfile.mkdtemp(prefix="minicoder-demo-"))
     agent = Agent(llm=ScriptedLLM(_script(workdir)))
 
-    console.print(Panel.fit(f"[bold]{_TASK}[/]", title="minicoder demo (offline)"))
-    result = agent.chat(
-        _TASK,
-        on_tool=lambda name, args: console.print(f"[cyan]tool:[/] {name} {_brief(args)}"),
-    )
-    console.print(Panel.fit(Markdown(result), title="final"))
-    console.print(f"[dim]workspace kept at {workdir}[/]")
+    print(f"minicoder demo (offline)\n\n{_TASK}\n")
+    result = agent.chat(_TASK, on_tool=lambda name, args: print(f"tool: {name} {json.dumps(args, ensure_ascii=False)[:80]}"))
+    print(f"\n{result}\n\nworkspace kept at {workdir}")
     return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_demo())

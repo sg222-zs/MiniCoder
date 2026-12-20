@@ -17,6 +17,7 @@ import threading
 from collections.abc import Callable
 from typing import ClassVar
 
+from ..attachments import ToolResult, failed
 from ..outputs import fit
 from ..sandbox import HostRunner, Runner, SandboxError
 from .base import Tool
@@ -75,10 +76,13 @@ class BashTool(Tool):
 
     def __init__(
         self, runner: Runner | None = None, outside: Runner | None = None,
-        confined: Callable[[bool], bool] | None = None,
+        confined: Callable[[bool], bool] | None = None, manager=None,
     ):
         """outside: where a command goes that leaves the sandbox `runner`; None
-        if none may. confined(outside_sandbox) decides it, see Permission."""
+        if none may. confined(outside_sandbox) decides it, see Permission.
+        manager: a BackgroundManager. With one, a command writes to a log as it runs,
+        which the page shows, and the user can stop it or move it to the background."""
+        self.manager = manager
         # HostRunner reproduces the original behavior. Subagents copy.copy
         # this tool, so they share the runner (and its container).
         self.runner = runner or HostRunner()
@@ -100,34 +104,79 @@ class BashTool(Tool):
 
         try:
             runner = self._runner_for(outside_sandbox)
+            if self.manager is not None:
+                return self._watched(command, cwd, timeout, runner)
             proc = runner.run(command, cwd=cwd, timeout=timeout)
-
-            # track cd commands so next command runs in the right place
-            if proc.returncode == 0:
-                _update_cwd(command, cwd)
             out = proc.stdout
             if proc.stderr:
                 out += f"\n[stderr]\n{proc.stderr}"
-            # a pipe hides the exit code: `pip install x | tail` succeeds
-            if self.outside is not None and runner is self.runner and (proc.returncode != 0 or "|" in command) \
-                    and _BOUNDARY_SIGNS.search(out):
-                out += ("\n[This ran in the sandbox. If that is why it failed, call it again with "
-                        "outside_sandbox=true.]")
-            if proc.returncode != 0:  # stays last, events.py looks for it there
-                out += f"\n[exit code: {proc.returncode}]"
-            if len(out) > 15_000:
-                out = fit(out, 9_000)
-            return out.strip() or "(no output)"
+            return self._result(command, cwd, runner, out, proc.returncode)
         except subprocess.TimeoutExpired:
-            return f"Error: timed out after {timeout}s"
+            return failed(f"Error: timed out after {timeout}s")
         except SandboxError as e:
             # never retried on the host: the sandbox fails closed. A directory
             # it does not have would fail every later command as well
             set_tracked_cwd(os.getcwd())
-            return f"Error: sandbox: {e}. The next command starts in {os.getcwd()}."
+            return failed(f"Error: sandbox: {e}. The next command starts in {os.getcwd()}.")
         except Exception as e:  # noqa: BLE001
             # anything else from the OS (spawn failure etc.) also comes back as text
-            return f"Error running command: {e}"
+            return failed(f"Error running command: {e}")
+
+    def _watched(self, command: str, cwd: str, timeout: int, runner: Runner) -> str:
+        """Through the task list, with its output in a file as it comes. Ends when the
+        command does, or when the user moves it to the background."""
+        task = self.manager.start(command, cwd, timeout, runner, foreground=True)
+        track = getattr(runner, "track", None)  # so that stopping the turn stops it
+        untrack = track(task.kill) if track is not None else None
+        try:
+            moved = self.manager.wait_foreground(task)
+        except BaseException:  # the turn stops: never leave it running, nor in the list
+            task.kill()
+            self.manager.forget(task)
+            raise
+        finally:
+            if untrack is not None:
+                untrack()
+        if moved:
+            return ToolResult(
+                f"The user moved this command to the background as task {task.id}. Its result will be sent to you "
+                "automatically when it ends: do not sleep or poll for it. Continue with work that does not depend "
+                f"on it, or end your turn if there is none. Output so far: {task.log}", background_id=task.id)
+        self.manager.forget(task)
+        if getattr(runner, "stopped", False):
+            raise KeyboardInterrupt  # the turn was stopped, as InterruptibleRunner.run does
+        out = _read(task.log)
+        if task.status == "timed out":
+            return failed(f"Error: timed out after {timeout}s" + (f". Output until then:\n{fit(out, 9_000)}" if out.strip() else ""))
+        if task.status == "stopped by the user":
+            return failed((fit(out, 9_000) + "\n" if out.strip() else "") + "[stopped by the user]")
+        return self._result(command, cwd, runner, out, task.proc.returncode)
+
+    def _result(self, command: str, cwd: str, runner: Runner, out: str, returncode: int) -> str:
+        # track cd commands so next command runs in the right place
+        if returncode == 0:
+            _update_cwd(command, cwd)
+        # a pipe hides the exit code: `pip install x | tail` succeeds
+        if self.outside is not None and runner is self.runner and (returncode != 0 or "|" in command) \
+                and _BOUNDARY_SIGNS.search(out):
+            out += ("\n[This ran in the sandbox. If that is why it failed, call it again with "
+                    "outside_sandbox=true.]")
+        if returncode != 0:  # stays last: saved conversations are judged by it, see events.py
+            out += f"\n[exit code: {returncode}]"
+        if len(out) > 15_000:
+            out = fit(out, 9_000)
+        return ToolResult(out.strip() or "(no output)", status="ok" if returncode == 0 else "error", exit_code=returncode)
+
+MOST = 8 << 20  # bytes of a log that are read; fit() keeps less of it anyway
+
+
+def _read(log) -> str:
+    try:
+        with open(log, "rb") as f:
+            data = f.read(MOST)
+    except OSError as e:
+        return f"(output unreadable: {e})"
+    return data.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _split_words(statement: str) -> list[str]:
@@ -197,7 +246,7 @@ def _update_cwd(command: str, current_cwd: str):
     running = current_cwd
     changed = False
     for words in _split_statements(scrubbed):
-        if words and words[0] == "cd":
+        if words and (words[0] == "cd" or (os.name == "nt" and words[0].lower() == "set-location")):
             target = words[1] if len(words) > 1 else "~"
             new_dir = os.path.normpath(os.path.join(running, os.path.expanduser(target)))
             if os.path.isdir(new_dir):

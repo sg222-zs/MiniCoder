@@ -7,17 +7,35 @@ import { headline, withComments, withMarks, type Comment, type Mark } from "./di
 import { isPicture, MAX_BYTES, MAX_FILES, shrink, type Added } from "./files.ts";
 import { ENVIRONMENT } from "./protocol.ts";
 import type {
-  Attachment, BrowserFrame, BrowserList, Change, Choice, Command, Decision, Effort, HostMessage, Listing, Mode, Project, ProviderForm, RewindPlan, SavedSession, Sent, SessionEvent, Settings, SettingValues, Worktree,
+  Attachment, BrowserFrame, BrowserList, Change, Choice, Command, Decision, Effort, ForkFiles, ForkPlan, HostMessage, KeepCopy, Listing, Mode, Project, ProjectSettings, ProviderForm, RewindPlan, SavedSession, Sent, SessionEvent, Settings, SettingValues, TaskOptions, Worktree,
 } from "./protocol.ts";
-import { begin, reduce, type Session, type Turn } from "./state.ts";
-import { shorten } from "./tools.ts";
+import { begin, reduce, type AddedMessage, type Session, type Turn } from "./state.ts";
+import { lines, shorten } from "./tools.ts";
 import type { Connection, Dropped, ShellEvent, Transport } from "./transport.ts";
 
 export const NEW = "new"; // where drafts have the ID of a conversation
 const MAX_KEPT = 8; // conversations that can be shown again without waiting
 
-export interface Draft { text: string; files: Added[]; comments: Comment[]; marks: Mark[] }
+export interface Draft { task?: TaskOptions; text: string; files: Added[]; comments: Comment[]; marks: Mark[] }
 export const NOTHING: Draft = { text: "", files: [], comments: [], marks: [] };
+/** For app.ask(). other: a third button; check: a checkbox, not ticked at first; input: a field with this text;
+ * danger: what yes does cannot be taken back */
+export interface Question { text: string; yes: string; no: string; other?: string; check?: string; input?: string; danger?: boolean }
+/** choice null: neither, the dialog was closed */
+export interface Answer { choice: "yes" | "other" | null; checked: boolean; input: string }
+const NO_ANSWER: Answer = { choice: null, checked: false, input: "" };
+/** A message on its way: sent, or still being uploaded, and not in the conversation yet. While a
+ * turn runs it waits there, and joins the turn when the tools that run now are done (serve.py) */
+export interface Queued {
+  id: string; draft: Draft; followUp?: boolean;
+  /** false: its files are still being uploaded, so the engine does not know it yet */
+  sent: boolean;
+  /** it is being taken back: to be written again, or for good */
+  taking?: "edit" | "delete";
+}
+const NO_MESSAGES: Queued[] = [];
+let messages = 0;
+const messageId = () => `m${Date.now().toString(36)}${++messages}`;
 export const isEmpty = (d: Draft) => !d.text.trim() && !d.files.length && !d.comments.length && !d.marks.length;
 
 export interface Prefs {
@@ -55,9 +73,16 @@ export interface Files { all: Change[]; turn: Change[]; branch: string | null; w
 export const NO_FILES: Files = { all: [], turn: [], branch: null, worktree: null };
 
 /** "start": the first page, "files": the tree, or one file */
-export type Tab = "start" | "files" | "changes" | "plan" | "browser" | { file: string };
-export const sameTab = (a: Tab | null, b: Tab | null): boolean => (typeof a === "object" && typeof b === "object" ? a?.file === b?.file : a === b);
-export type SettingsPage = "models" | "permissions" | "behaviour" | "rules" | "look";
+/** job: a command in the background by its id, or "server" for the local server of the conversation */
+/** agent: a sub-agent by its key in Session.subagents */
+export type Tab = "start" | "files" | "changes" | "plan" | "browser" | "terminal" | { file: string } | { job: string; command: string } | { agent: string; title: string };
+
+/** The terminal of a conversation in the panel (U13). id: null while it starts. problem: why it did not */
+export interface Term { id: number | null; shell: string; cwd: string; ended: boolean; problem: string }
+const KEEP_OUTPUT = 2_000_000; // bytes of a terminal kept for drawing it again; older ones go
+const tabKey = (tab: Tab | null) => (tab === null || typeof tab === "string" ? tab : "file" in tab ? `/${tab.file}` : "job" in tab ? `job:${tab.job}` : `agent:${tab.agent}`);
+export const sameTab = (a: Tab | null, b: Tab | null): boolean => tabKey(a) === tabKey(b);
+export type SettingsPage = "models" | "permissions" | "behaviour" | "mcp" | "skills" | "rules" | "look";
 
 export interface State {
   connection: Connection;
@@ -74,8 +99,8 @@ export interface State {
   files: Record<string, Files>;
   scope: "all" | "turn";
   drafts: Record<string, Draft>;
-  /** messages on their way: sent, but not in the conversation yet */
-  outbox: Record<string, Draft>;
+  /** messages on their way: sent, but not in the conversation yet. In the order they were sent */
+  outbox: Record<string, Queued[]>;
   /** files that are still being made smaller */
   preparing: number;
   dragging: boolean;
@@ -98,15 +123,24 @@ export interface State {
   /** conversations that were shown before this one and after it, for "back" and "forward" */
   back: string[];
   forward: string[];
-  dialog: "settings" | "folders" | null;
+  dialog: "settings" | null;
   page: SettingsPage;
   /** ID of the provider whose form is open on the settings page, NEW, or null */
   editing: string | null;
+  /** the dialog that makes a folder a project. path: null until one is picked */
+  creating: { path: string | null; name: string; git: boolean; home: boolean } | null;
+  /** the dialog with the settings of a project, and what it remembers */
+  project: { path: string; settings: ProjectSettings } | null;
+  /** terminals in the panel, by conversation */
+  terminals: Record<string, Term>;
+  /** the dialog that makes a branch of a conversation (U7b). message: goes into the field of the branch */
+  branching: { id: string; turns: number; text?: string; message: { text: string; attachments: Attachment[] } | null; plan: ForkPlan } | null;
   /** a message of the user, and what taking it back would do */
   rewind: { id: string; message: { text: string; attachments: Attachment[] }; plan: RewindPlan } | null;
-  confirm: { text: string; yes: string; no: string } | null;
+  confirm: Question | null;
   notice: { text: string; settings?: boolean } | null;
-  toast: { text: string; key: number } | null;
+  /** undo: a button that takes back what it tells of */
+  toast: { text: string; key: number; undo?: () => void } | null;
   prefs: Prefs;
 }
 
@@ -125,7 +159,7 @@ export class App {
     connection: { state: "connecting" }, cwd: null, listing: [], projects: null, settings: null,
     view: NEW, fresh: { project: null, worktree: false, mode: null, model: null, effort: null }, starting: false,
     sessions: {}, files: {}, scope: "all", drafts: {}, outbox: {}, preparing: 0, dragging: false, seen: {},
-    panel: null, opened: [], unfolded: {}, blank: false, aside: false, large: false, focus: null, back: [], forward: [], dialog: null, page: "models", editing: null, rewind: null, confirm: null, notice: null, toast: null, prefs: storedPrefs(),
+    panel: null, opened: [], unfolded: {}, blank: false, aside: false, large: false, focus: null, back: [], forward: [], dialog: null, page: "models", editing: null, creating: null, project: null, branching: null, terminals: {}, rewind: null, confirm: null, notice: null, toast: null, prefs: storedPrefs(),
   };
   readonly #listeners = new Set<() => void>();
   #scheduled = false;
@@ -133,9 +167,11 @@ export class App {
   #travelling = false;
   #listedBefore = false;
   #live = new Set<string>(); // conversations whose past has been replayed: what comes now is new
-  #hasty: string | null = null; // Enter was pressed while files were being prepared
+  #hasty: { view: string; followUp: boolean } | null = null; // Enter was pressed while files were being prepared
   #taken: { id: string; message: { text: string; attachments: Attachment[] } } | null = null; // see askRewind()
-  #answer: (yes: boolean) => void = () => {};
+  #answer: (answer: Answer) => void = () => {};
+  /** what the terminals have said, and who draws it. Not in `state`: it changes with every byte */
+  #output = new Map<string, { chunks: Uint8Array[]; size: number; watchers: Set<(bytes: Uint8Array | null) => void> }>();
   readonly transport: Transport;
   /** pictures and lists of the browser go straight to the panel, not through the state */
   onBrowser: (message: BrowserFrame | BrowserList) => void = () => {};
@@ -185,21 +221,26 @@ export class App {
     else requestAnimationFrame(draw);
   }
 
-  toast(text: string): void {
-    this.set({ toast: { text, key: (this.state.toast?.key ?? 0) + 1 } });
+  toast(text: string, undo?: () => void): void {
+    this.set({ toast: { text, key: (this.state.toast?.key ?? 0) + 1, ...(undo && { undo }) } });
   }
 
   #fail = (error: unknown) => this.toast(explain(error));
 
-  confirm(text: string, yes: string, no = t`取消`): Promise<boolean> {
-    this.#answer(false);
-    this.set({ confirm: { text, yes, no } });
+  async confirm(text: string, yes: string, no = t`取消`, danger = false): Promise<boolean> {
+    return (await this.ask({ text, yes, no, danger })).choice === "yes";
+  }
+
+  /** A question with more to it than yes or no: a checkbox, a third button, a field. */
+  ask(question: Question): Promise<Answer> {
+    this.#answer(NO_ANSWER);
+    this.set({ confirm: question });
     return new Promise((resolve) => (this.#answer = resolve));
   }
 
-  answer(yes: boolean): void {
+  answer(answer: Answer | false): void {
     this.set({ confirm: null });
-    this.#answer(yes);
+    this.#answer(answer || NO_ANSWER);
   }
 
   setPrefs(changes: Partial<Prefs>): void {
@@ -239,7 +280,7 @@ export class App {
       case "browser_list":
         return this.onBrowser(m);
       case "problem":
-        if (m.session_id) this.#giveBack(m.session_id);
+        if (m.session_id) this.#giveBack(m.session_id, this.queued(m.session_id).at(-1)?.id); // the latest is the one that did not arrive
         this.toast(explain(m.message));
     }
   }
@@ -249,16 +290,24 @@ export class App {
     const seen = { ...this.state.seen };
     for (const l of listing) {
       const old = before.get(l.session_id);
-      // the model has opened a page: show it, unless the user looks at something else there
-      if (old && !old.browser && l.browser && l.session_id === this.state.view && this.state.panel === null) this.openTab("browser");
-      else if (old && !old.browser && l.browser && l.session_id === this.state.view) this.set({ opened: this.#withTab("browser") });
+      if (old && l.browser && !l.browser.window && l.session_id === this.state.view) {
+        const show = l.browser.present === undefined ? !old.browser : l.browser.present > (old.browser?.present ?? 0);
+        if (show && this.state.panel === null) this.openTab("browser");
+        else if (!old.browser) this.set({ opened: this.#withTab("browser") });
+      }
       if (l.session_id === this.state.view && old?.browser?.front !== l.browser?.front) this.set({ blank: false });
+      // the model waits for the user in the browser (U9)
+      if (l.browser?.waiting && !old?.browser?.waiting && l.session_id === this.state.view) this.openTab("browser");
+      const got = l.browser?.downloaded ?? [], had = old?.browser?.downloaded ?? [];
+      if (got.length && got.at(-1) !== had.at(-1) && l.session_id === this.state.view) this.toast(t`已下载到 ${shorten(got.at(-1)!, l.cwd)}`);
       // what ended before this page was opened is no news
       if (!this.#listedBefore || (l.session_id === this.state.view && document.hasFocus())) seen[l.session_id] = l.finished;
       if (!old || document.hasFocus()) continue;
       const asks = l.status === "waiting" && old.status !== "waiting";
       const done = l.finished > old.finished && this.state.prefs.notifyDone;
-      if (asks || done) this.shell?.notify(asks ? t`需要你确认` : t`完成了`, this.title(l.session_id), l.session_id);
+      const heading = asks ? t`需要你确认` : l.task?.status === "attention" ? t`需要处理` : l.task?.status === "review" ? t`可验收`
+        : l.task?.status === "verified" ? t`已验收` : t`完成了`;
+      if (asks || done) this.shell?.notify(heading, this.title(l.session_id), l.session_id);
     }
     this.#listedBefore = true;
     const known = (list: Listing[]) => list.map((l) => l.session_id + (l.preview !== null)).join(); // without a message it is in no project
@@ -294,11 +343,17 @@ export class App {
     this.#setSoon({ sessions: { ...this.state.sessions, [id]: reduce(session, events) } });
     let files = !live, projects = false;
     for (const e of events) {
-      if (["tool_finished", "turn_finished", "undo_finished", "turn_undone", "rewound", "ready"].includes(e.type)) files = true;
+      if (["tool_finished", "turn_finished", "undo_finished", "turn_undone", "rewound", "file_reverted", "ready"].includes(e.type)) files = true;
       if (!live) continue;
-      if (e.type === "turn_started") {
-        const { [id]: _, ...outbox } = this.state.outbox;
-        this.set({ outbox, notice: null });
+      if (e.type === "turn_started" || e.type === "message_added") {
+        // logs of old versions have no ID: then it is the one that was sent first
+        const which = e.type === "turn_started" ? e.message_id : e.id;
+        this.#arrived(id, which ?? this.queued(id)[0]?.id);
+        if (e.type === "turn_started") this.set({ notice: null });
+      } else if (e.type === "message_withdrawn") {
+        const taken = this.queued(id).find((q) => q.id === e.id);
+        if (taken?.taking === "edit") this.#giveBack(id, e.id);
+        else this.#arrived(id, e.id);
       } else if (e.type === "session_saved") projects = true;
       else if (e.type === "model_changed") this.set({ notice: null });
       else if (e.type === "undo_finished") this.toast(/^(Restored|Removed) /.test(e.message) ? t`已撤销最近一次文件改动。` : explain(e.message));
@@ -310,12 +365,13 @@ export class App {
         if (this.#taken?.id === id) this.set({ rewind: { ...this.#taken, plan: e } });
       } else if (e.type === "rewound") this.#rewound(id, e.files.length);
       else if (e.type === "turn_undone") this.toast(t`已撤销这一轮：${e.files.length} 个文件回到之前的样子${e.kept.length ? t`，${e.kept.length} 个后来又改过，没有动` : ""}。`);
-      else if (e.type === "error" || e.type === "message_refused") {
-        this.#giveBack(id);
-        if (e.type === "error") this.toast(explain(e.message));
-        else if (e.reason === "blind") this.set({ notice: { text: t`${e.model} 看不到图片，这条消息没有发送。请换一个能看图的模型，或者去掉图片。` } });
+      else if (e.type === "error") this.toast(explain(e.message));
+      else if (e.type === "message_refused") {
+        this.#giveBack(id, e.id ?? this.queued(id)[0]?.id);
+        if (e.reason === "blind") this.set({ notice: { text: t`${e.model} 看不到图片，这条消息没有发送。请换一个能看图的模型，或者去掉图片。` } });
+        else if (!e.attachments.some((a) => a.kind === "image")) this.toast(explain(e.reason)); // the message itself is wrong
         else if (e.reason !== "interrupted") this.set({ notice: { text: t`没能确认 ${e.model} 能不能看图，这条消息没有发送。${e.reason}` } });
-      } else if (e.type === "engine_stopped") this.#giveBack(id);
+      } else if (e.type === "engine_stopped") this.#giveBack(id); // what waited has gone with it
     }
     if (files && id === this.state.view) void this.refreshFiles();
     if (projects) void this.refreshProjects();
@@ -343,7 +399,7 @@ export class App {
   }
 
   saved(id: string): SavedSession | undefined {
-    return this.state.projects?.flatMap((p) => p.sessions).find((s) => s.id === id);
+    return this.state.projects?.flatMap((p) => [...p.sessions, ...p.archived]).find((s) => s.id === id);
   }
 
   openFile(path: string): void {
@@ -384,6 +440,7 @@ export class App {
 
   /** Its neighbour takes its place. The browser keeps its pages. */
   closeTab(tab: Tab): void {
+    if (tab === "terminal") this.closeTerminal(this.state.view); // its tab is the terminal
     const { opened, panel } = this.state, at = opened.findIndex((o) => sameTab(o, tab)), left = opened.filter((o) => !sameTab(o, tab));
     this.set({ opened: left, ...(sameTab(panel, tab) && { panel: left[Math.max(at - 1, 0)] ?? "start" }) });
   }
@@ -480,19 +537,253 @@ export class App {
     void this.#watch(id);
   }
 
-  async removeProject(path: string): Promise<void> {
-    await this.transport.request("remove_project", { path }).catch(this.#fail);
-    if (this.state.fresh.project === path) this.set({ fresh: { ...this.state.fresh, project: null } });
+  // -- managing conversations and projects (U6d) ------------------------------------------------
+
+  #running(id: string): boolean {
+    const status = this.state.listing.find((l) => l.session_id === id)?.status;
+    return status === "running" || status === "waiting";
+  }
+
+  async #manage(method: "rename_session" | "pin_session" | "archive_session", params: { session_id: string } & Record<string, unknown>): Promise<boolean> {
+    try {
+      await this.transport.request(method, params as never);
+      return true;
+    } catch (error) {
+      this.#fail(error);
+      return false;
+    } finally {
+      void this.refreshProjects();
+    }
+  }
+
+  async renameSession(id: string): Promise<void> {
+    const { choice, input } = await this.ask({ text: t`重命名对话`, yes: t`保存`, no: t`取消`, input: this.saved(id)?.title ?? this.title(id) });
+    if (choice === "yes") await this.#manage("rename_session", { session_id: id, title: input.trim() });
+  }
+
+  pinSession(id: string, pinned: boolean): void {
+    void this.#manage("pin_session", { session_id: id, pinned });
+  }
+
+  async archiveSession(id: string, archived: boolean): Promise<void> {
+    if (archived && this.#running(id)) return this.toast(t`它还在运行，先停下来才能归档。`);
+    if (await this.#manage("archive_session", { session_id: id, archived }) && archived) {
+      this.toast(t`已归档。在项目底部的“已归档”里能找回。`, () => void this.#manage("archive_session", { session_id: id, archived: false }));
+    }
+  }
+
+  /** For ever, after the user has said so. A copy with work in it is the user's to decide on. */
+  async deleteSession(id: string): Promise<void> {
+    if (this.#running(id)) return this.toast(t`它还在运行，先停下来才能删除。`);
+    try {
+      const { worktree } = await this.transport.request("delete_preview", { session_id: id });
+      const text = t`删除《${this.title(id)}》？对话、附件和撤销记录都会删掉，不能恢复。项目里的文件不受影响。`;
+      let keep: KeepCopy = "remove";
+      if (worktree?.exists && (worktree.uncommitted || worktree.commits)) {
+        const work = [worktree.uncommitted && t`${worktree.uncommitted} 个没提交的改动`, worktree.commits && t`分支 ${worktree.branch} 上 ${worktree.commits} 个新提交`].filter(Boolean).join(t`、`);
+        const { choice } = await this.ask({ text: `${text}\n\n${t`它的独立副本里有${work}。`}`, yes: t`连副本一起删除`, other: t`保留副本`, no: t`取消`, danger: true });
+        if (!choice) return;
+        keep = choice === "yes" ? "remove" : "keep";
+      } else if (!(await this.confirm(text, t`删除`, t`取消`, true))) {
+        return;
+      }
+      await this.transport.request("delete_session", { session_id: id, worktree: keep });
+      if (this.state.view === id) this.newChat();
+    } catch (error) {
+      this.#fail(error);
+    }
     void this.refreshProjects();
   }
 
-  /** A folder that is not on the list yet. The desktop has the system's dialog, a browser gets ours. */
-  async openFolder(): Promise<void> {
-    if (!this.shell) return this.set({ dialog: "folders" });
+  async deleteArchived(path: string): Promise<void> {
+    const all = this.state.projects?.find((p) => p.path === path)?.archived ?? [];
+    if (!all.length || !(await this.confirm(t`删除这个项目里 ${all.length} 个已归档的对话？不能恢复。项目里的文件不受影响。`, t`全部删除`, t`取消`, true))) return;
+    let kept = 0;
+    for (const s of all) {
+      await this.transport.request("delete_session", { session_id: s.id, worktree: "ask" }).catch(() => { kept += 1; });
+    }
+    if (kept) this.toast(t`有 ${kept} 个没有删除：它们的独立副本里有没保存的工作，请逐个删除。`);
+    void this.refreshProjects();
+  }
+
+  /** Off the list; the folder stays. Its conversations go too only if the user ticks that. */
+  async removeProject(path: string, ask = true): Promise<void> {
+    const name = this.state.projects?.find((p) => p.path === path)?.name ?? path;
+    let params: { path: string; delete_sessions?: boolean; worktree?: KeepCopy } = { path };
+    if (ask) {
+      try {
+        const found = await this.transport.request("project_preview", { path });
+        if (found.running) return this.toast(t`这个项目里有对话正在运行，先停下来。`);
+        const { choice, checked } = await this.ask({
+          text: t`从列表移除《${name}》？文件夹不会被删除。`, yes: t`移除`, no: t`取消`,
+          ...(found.sessions > 0 && { check: t`同时删除这个项目的 ${found.sessions} 个对话（不能恢复）` }),
+        });
+        if (choice !== "yes") return;
+        if (checked) {
+          params = { path, delete_sessions: true, worktree: "remove" };
+          if (found.unsaved) {
+            const copies = await this.ask({ text: t`有 ${found.unsaved} 个对话的独立副本里有没保存的工作。`, yes: t`连副本一起删除`, other: t`保留副本`, no: t`取消`, danger: true });
+            if (!copies.choice) return;
+            params.worktree = copies.choice === "yes" ? "remove" : "keep";
+          }
+        }
+      } catch (error) {
+        return this.#fail(error);
+      }
+    }
     try {
-      const picked = await this.shell.pickFolder();
-      // the shell has put it on the list already
-      if (picked && !(await this.enterFolder(picked.path, picked.contains_home))) await this.removeProject(picked.path);
+      await this.transport.request("remove_project", params);
+    } catch (error) {
+      this.#fail(error);
+      return void this.refreshProjects();
+    }
+    if (this.state.fresh.project === path) this.set({ fresh: { ...this.state.fresh, project: null } });
+    if (this.project() === path) this.newChat(null);
+    if (ask && !params.delete_sessions) {
+      this.toast(t`已从列表移除《${name}》。重新创建这个文件夹的项目就能找回对话。`, () => {
+        void this.transport.request("restore_project", { path }).then(() => this.refreshProjects(), this.#fail);
+      });
+    }
+    void this.refreshProjects();
+  }
+
+  /** A folder that is not on the list yet becomes a project: its name and memory are asked first (U7). */
+  openFolder(): void {
+    if (this.shell) this.set({ creating: { path: null, name: "", git: false, home: false } });
+  }
+
+  /** In the system's dialog. A folder that is a project already is opened at once. */
+  async pickFolder(): Promise<void> {
+    try {
+      const picked = await this.shell!.pickFolder();
+      if (!picked || !this.state.creating) return;
+      if (picked.known) {
+        this.set({ creating: null });
+        await this.enterFolder(picked.path, picked.contains_home);
+        return;
+      }
+      const name = picked.path.split(/[\\/]/).filter(Boolean).pop() ?? picked.path;
+      this.set({ creating: { path: picked.path, name, git: Boolean(picked.git), home: picked.contains_home } });
+    } catch (error) {
+      this.#fail(error);
+    }
+  }
+
+  async createProject(name: string, memory: boolean): Promise<void> {
+    try {
+      const made = await this.shell!.createProject(name.trim(), memory);
+      this.set({ creating: null });
+      if (!(await this.enterFolder(made.path, made.contains_home))) await this.removeProject(made.path, false);
+    } catch (error) {
+      this.#fail(error);
+    }
+  }
+
+  // -- the terminal in the panel (U13). What is typed there is the user's: not sandboxed, not undone --
+
+  #term(id: string): Term | undefined {
+    return this.state.terminals[id];
+  }
+
+  #setTerm(id: string, term: Term | null): void {
+    const { [id]: _, ...rest } = this.state.terminals;
+    this.set({ terminals: term ? { ...rest, [id]: term } : rest });
+  }
+
+  /** Its shell in the folder of the conversation, unless it has one: also one that has ended stays,
+   * with what it said, until closeTerminal(). */
+  async startTerminal(id: string, cols: number, rows: number): Promise<void> {
+    if (!this.shell || this.state.terminals[id]) return;
+    this.#output.set(id, { chunks: [], size: 0, watchers: this.#output.get(id)?.watchers ?? new Set() });
+    this.#setTerm(id, { id: null, shell: "", cwd: "", ended: false, problem: "" });
+    try {
+      const made = await this.shell.openTerminal(id, cols, rows, (bytes) => this.#heard(id, bytes));
+      const now = this.#term(id); // it may have been closed meanwhile
+      if (!now) return this.shell.closeTerminal(made.id);
+      this.#setTerm(id, { ...now, id: made.id, shell: made.shell, cwd: made.cwd });
+    } catch (error) {
+      this.#setTerm(id, { id: null, shell: "", cwd: "", ended: true, problem: explain(error) });
+    }
+  }
+
+  #heard(id: string, bytes: Uint8Array | null): void {
+    const output = this.#output.get(id);
+    if (!output) return;
+    if (bytes) {
+      output.chunks.push(bytes);
+      output.size += bytes.length;
+      while (output.size > KEEP_OUTPUT && output.chunks.length > 1) output.size -= output.chunks.shift()!.length;
+    } else {
+      const term = this.state.terminals[id];
+      if (term) this.#setTerm(id, { ...term, ended: true });
+    }
+    for (const watch of output.watchers) watch(bytes);
+  }
+
+  /** What it has said so far, and from now on to `watch`. Returns the end of watching. */
+  watchTerminal(id: string, watch: (bytes: Uint8Array | null) => void): { said: Uint8Array[]; stop: () => void } {
+    const output = this.#output.get(id) ?? { chunks: [], size: 0, watchers: new Set() };
+    this.#output.set(id, output);
+    output.watchers.add(watch);
+    return { said: [...output.chunks], stop: () => output.watchers.delete(watch) };
+  }
+
+  typeInTerminal(id: string, data: string): void {
+    const term = this.state.terminals[id];
+    if (term?.id != null && !term.ended) this.shell?.writeTerminal(term.id, data);
+  }
+
+  resizeTerminal(id: string, cols: number, rows: number): void {
+    const term = this.state.terminals[id];
+    if (term?.id != null && !term.ended) this.shell?.resizeTerminal(term.id, cols, rows);
+  }
+
+  /** Its shell ends, and what it said goes. */
+  closeTerminal(id: string): void {
+    const term = this.state.terminals[id];
+    if (term?.id != null && !term.ended) this.shell?.closeTerminal(term.id);
+    this.#output.delete(id);
+    this.#setTerm(id, null);
+  }
+
+  async openProject(path: string): Promise<void> {
+    try {
+      this.set({ project: { path, settings: await this.transport.request("project_settings", { project: path }) } });
+    } catch (error) {
+      this.#fail(error);
+    }
+  }
+
+  /** Its name, or whether its conversations share a memory. Off keeps what was kept. */
+  async saveProject(path: string, changes: { name?: string; memory?: boolean }): Promise<void> {
+    try {
+      const done = await this.transport.request("save_project", { project: path, ...changes });
+      if (this.state.project?.path === path) this.set({ project: { path, settings: done.project } });
+      if (done.busy) this.toast(t`${done.busy} 个正在运行的对话要等下次打开才用上新的设置。`);
+      void this.refreshProjects();
+    } catch (error) {
+      this.#fail(error);
+    }
+  }
+
+  /** One thing that was remembered: from the project's settings, or where it was said that it was kept. */
+  async forgetMemory(path: string, store: string, file: string): Promise<boolean> {
+    try {
+      const settings = await this.transport.request("forget_memory", { project: path, store, file });
+      if (this.state.project?.path === path) this.set({ project: { path, settings } });
+      this.toast(t`已经忘掉了。`);
+      return true;
+    } catch (error) {
+      this.#fail(error);
+      return false;
+    }
+  }
+
+  async forgetProject(path: string): Promise<void> {
+    if (!(await this.confirm(t`忘掉这个项目的对话记住的所有内容？你的个人偏好保留。这不能撤销。`, t`全部忘记`))) return;
+    try {
+      const settings = await this.transport.request("forget_project", { project: path });
+      if (this.state.project?.path === path) this.set({ project: { path, settings } });
     } catch (error) {
       this.#fail(error);
     }
@@ -560,42 +851,97 @@ export class App {
     if (this.state.preparing) return;
     const hasty = this.#hasty;
     this.#hasty = null;
-    if (hasty !== null && hasty === this.state.view) void this.submit();
+    if (hasty?.view === this.state.view) void this.submit(hasty.followUp);
   }
 
   idle(id: string): boolean {
     const s = this.state.sessions[id];
-    return Boolean(s?.up && !s.running && !s.compacting && !this.state.outbox[id]);
+    return Boolean(s?.up && !s.running && !s.compacting && !this.queued(id).length);
   }
 
-  async submit(): Promise<void> {
+  /** The messages of this conversation that are on their way */
+  queued(id: string): Queued[] {
+    return this.state.outbox[id] ?? NO_MESSAGES;
+  }
+
+  #queue(id: string, change: (queued: Queued[]) => Queued[]): void {
+    const changed = change(this.queued(id)), { [id]: _, ...outbox } = this.state.outbox;
+    this.set({ outbox: changed.length ? { ...outbox, [id]: changed } : outbox });
+  }
+
+  /** It is in the conversation now, or gone for good. */
+  #arrived(id: string, message: string | undefined): void {
+    this.#queue(id, (queued) => queued.filter((q) => q.id !== message));
+  }
+
+  /** Take back a message that waits: into the field again ("edit"), or for good. It may be too late,
+   * then it simply arrives. */
+  withdraw(id: string, message: string, how: "edit" | "delete"): void {
+    const found = this.queued(id).find((q) => q.id === message);
+    if (!found?.sent || found.taking || !this.send({ type: "withdraw_message", session_id: id, id: message })) return;
+    this.#queue(id, (queued) => queued.map((q) => (q === found ? { ...q, taking: how } : q)));
+  }
+
+  /** Go on with a turn that broke off (U6c). The engine tells the model what happened; what the user
+   * has written meanwhile stays in the field. */
+  async resume(id: string, taskId?: string): Promise<void> {
+    const kept = this.state.drafts[id];
+    this.set({ drafts: { ...this.state.drafts, [id]: { ...NOTHING, text: t`继续` } } });
+    await this.#deliver(id, undefined, false, taskId);
+    if (kept && isEmpty(this.draft(id))) this.set({ drafts: { ...this.state.drafts, [id]: kept } });
+  }
+
+  /** Stop the turn, so that the messages that wait are taken up at once. */
+  sendNow(id: string): void {
+    this.send({ type: "send_now", session_id: id });
+  }
+
+  async submit(followUp = false): Promise<void> {
     const { view, preparing, starting } = this.state;
-    if (preparing) return void (this.#hasty = view);
+    if (preparing) return void (this.#hasty = { view, followUp });
     if (isEmpty(this.draft(view))) return;
-    if (view !== NEW) return void (await this.#deliver(view));
+    const branch = this.draft(view).text.match(/^\/branch(?:\s+(.+))?$/);
+    if (branch && view !== NEW) {
+      this.edit(view, { text: "" });
+      return void (await this.askBranch(view, undefined, "before", undefined, branch[1]?.trim()));
+    }
+    const remember = this.draft(view).text.match(/^\/remember\s+([\s\S]+)$/)?.[1]?.trim();
+    if (remember && view !== NEW) {
+      if (this.send({ type: "remember", session_id: view, text: remember })) this.edit(view, { text: "" }); // memory_saved says what was kept
+      return;
+    }
+    if (view !== NEW) return void (await this.#deliver(view, undefined, followUp));
     if (!starting) await this.#begin();
   }
 
   async #begin(): Promise<void> {
     const { fresh, settings } = this.state, project = this.project();
     if (!project) return void this.openFolder();
+    const first = this.#enqueueDraft(NEW);
     this.set({ starting: true });
     try {
       const { session_id: id } = await this.transport.request("open_session", { session_id: null, project, worktree: fresh.worktree });
       const { [NEW]: draft = NOTHING, ...drafts } = this.state.drafts;
-      this.set({ drafts: { ...drafts, [id]: draft }, fresh: { ...fresh, project, worktree: false, mode: null, effort: null } });
+      const { [NEW]: _, ...outbox } = this.state.outbox;
+      this.set({ drafts: { ...drafts, [id]: draft }, outbox: { ...outbox, [id]: [first] },
+        fresh: { ...fresh, project, worktree: false, mode: null, effort: null } });
       const shown = this.state.view === NEW; // not if the user has gone on to something else meanwhile
       if (shown) this.#leave(id);
+      const early = shown && !fresh.mode && !fresh.model && !fresh.effort && !Object.keys(settings?.values.efforts ?? {}).length &&
+        !first.draft.files.length && !first.draft.marks.length && !first.draft.comments.length;
+      if (early && !this.state.sessions[id]?.stopped) await this.#deliver(id, first);
       await this.#until(() => Boolean(this.state.sessions[id]?.up || this.state.sessions[id]?.stopped));
-      if (!this.state.sessions[id]?.up) return;
+      if (!this.state.sessions[id]?.up) return this.#giveBack(id, first.id);
+      if (early) return;
       if (fresh.mode && fresh.mode !== settings?.values.mode) this.send({ type: "set_mode", session_id: id, mode: fresh.mode });
       const { model } = fresh;
       if (model && (model.model !== this.state.sessions[id]!.model || model.provider !== settings?.active)) this.send({ type: "set_model", session_id: id, ...model });
       const name = model?.model ?? this.state.sessions[id]!.model, effort = fresh.effort ?? settings?.values.efforts[name];
       if (effort) this.send({ type: "set_effort", session_id: id, effort, model: name });
-      await this.#deliver(id);
+      await this.#deliver(id, first);
       if (!shown) await this.transport.request("unwatch", { session_id: id });
     } catch (error) {
+      this.#giveBack(NEW, first.id);
       this.#fail(error);
     } finally {
       this.set({ starting: false });
@@ -610,33 +956,48 @@ export class App {
     });
   }
 
-  async #deliver(id: string): Promise<void> {
-    if (!this.idle(id)) return;
-    const draft = this.draft(id);
+  #enqueueDraft(id: string): Queued {
+    const entry = { id: messageId(), draft: this.draft(id), sent: false };
     const { [id]: _, ...drafts } = this.state.drafts;
-    this.set({ outbox: { ...this.state.outbox, [id]: draft }, drafts });
+    this.set({ drafts, outbox: { ...this.state.outbox, [id]: [...this.queued(id), entry] } });
+    return entry;
+  }
+
+  /** Also while a turn runs: then the message waits, see Queued */
+  async #deliver(id: string, pending?: Queued, followUp = false, taskId?: string): Promise<void> {
+    if (!pending && !this.state.sessions[id]?.up) return;
+    const { draft, id: message } = pending ?? this.#enqueueDraft(id);
+    if (followUp) this.#queue(id, (items) => items.map(q => q.id === message ? { ...q, followUp } : q));
     try {
-      const attachments = await Promise.all(draft.files.map((f) => ("sent" in f.from ? Promise.resolve(f.from.sent) : "blob" in f.from
+      const attachments = await Promise.all(draft.files.map((f) => ("sent" in f.from ? (f.from.fromParent
+        ? this.transport.request("attach_draft", { session_id: id, file: f.from.sent.id, name: f.name })
+        : Promise.resolve(f.from.sent)) : "blob" in f.from
         ? this.transport.upload(id, f.name, f.from.blob) : this.shell!.attachDropped(id, f.from.dropped))
         .catch((error) => { throw new Error(uploadProblem(f.name, error)); })));
       // that there is no picture of an element is no reason to keep the message back
       const shown = await Promise.all(draft.marks.slice(0, MAX_FILES - draft.files.length).map(async (m, i): Promise<Sent[]> => (
         m.picture ? this.transport.upload(id, t`批注 ${i + 1} ${m.tag.replace(/[\\/]/g, "-")}.jpg`, jpeg(m.picture)).then((a) => [{ ...a, optional: true }], () => []) : [])));
       const text = withMarks(withComments(draft.text.trim(), draft.comments, (path) => shorten(path, this.state.sessions[id]?.cwd ?? "")), draft.marks);
-      if (!this.send({ type: "user_message", session_id: id, text, attachments: [...attachments, ...shown.flat()] })) this.#giveBack(id);
+      if (!this.queued(id).some((q) => q.id === message)) return; // the engine has stopped meanwhile, and it is back in the field
+      if (!this.send({ type: "user_message", session_id: id, id: message, text, attachments: [...attachments, ...shown.flat()],
+        ...(taskId && { resume_task: taskId }), ...(followUp && { follow_up: true }), ...(draft.task && { task: draft.task }) })) return this.#giveBack(id, message);
+      this.#queue(id, (queued) => queued.map((q) => (q.id === message ? { ...q, sent: true } : q)));
     } catch (error) {
-      this.#giveBack(id);
+      this.#giveBack(id, message);
       this.#fail(error);
     }
   }
 
-  /** The message did not become part of the conversation. What was written since then stays too. */
-  #giveBack(id: string): void {
-    const { [id]: sent, ...outbox } = this.state.outbox;
-    if (!sent) return;
-    const now = this.draft(id);
-    this.set({ outbox, drafts: { ...this.state.drafts, [id]: {
-      text: [sent.text, now.text].filter(Boolean).join("\n"), files: [...sent.files, ...now.files], comments: [...sent.comments, ...now.comments], marks: [...sent.marks, ...now.marks],
+  /** These messages did not become part of the conversation (all if none is named), and go back into the
+   * field, in front of what was written since then. */
+  #giveBack(id: string, message?: string): void {
+    const back = this.queued(id).filter((q) => message === undefined || q.id === message);
+    if (!back.length) return;
+    this.#queue(id, (queued) => queued.filter((q) => !back.includes(q)));
+    const now = this.draft(id), all = [...back.map((q) => q.draft), now];
+    this.set({ drafts: { ...this.state.drafts, [id]: {
+      task: now.task ?? back.find(q => q.draft.task)?.draft.task,
+      text: all.map((d) => d.text).filter(Boolean).join("\n"), files: all.flatMap((d) => d.files), comments: all.flatMap((d) => d.comments), marks: all.flatMap((d) => d.marks),
     } } });
   }
 
@@ -665,12 +1026,74 @@ export class App {
     else this.send({ type: "set_mode", session_id: view, mode });
   }
 
-  /** Take back this message and all that came after it. First the user gets to see what that means. */
-  askRewind(id: string, turn: Turn): void {
-    const turns = this.state.sessions[id]?.turns.filter((t) => t.user) ?? [], count = turns.length - turns.indexOf(turn);
-    if (!turn.user || !this.idle(id)) return;
-    this.#taken = { id, message: turn.user };
-    this.send({ type: "rewind", session_id: id, turns: count, text: turn.user.text, preview: true });
+  /** Take back this message and all that came after it. First the user gets to see what that means.
+   * added: one that joined the turn while it ran, instead of the one that began it */
+  askRewind(id: string, turn: Turn, added?: AddedMessage): void {
+    const message = added ?? turn.user;
+    // all messages of the user count, as for the engine, those that joined a turn included
+    const all = this.state.sessions[id]?.turns.flatMap((t) => [...(t.user ? [t.user] : []), ...t.items.filter((i) => i.kind === "added")]) ?? [];
+    if (!message || !all.includes(message) || !this.idle(id)) return;
+    this.#taken = { id, message: { text: message.text, attachments: message.attachments } };
+    this.send({ type: "rewind", session_id: id, turns: all.length - all.indexOf(message), text: message.text, preview: true });
+  }
+
+  /** A branch: before a message of the user (`added` or that of `turn`), or with the whole of `turn`
+   * (where "after"), or of all of it (no turn). From what is saved: a turn that runs is not, so it does not count. */
+  async askBranch(id: string, turn?: Turn, where: "before" | "after" = "before", added?: AddedMessage, name?: string): Promise<void> {
+    const session = this.state.sessions[id];
+    if (!session) return;
+    const done = session.running || session.compacting ? session.turns.slice(0, -1) : session.turns;
+    const all = done.flatMap((t) => [...(t.user ? [t.user] : []), ...t.items.filter((i) => i.kind === "added")]);
+    let at = all.length; // the first of the user's messages that does not go along
+    if (turn && where === "before") at = all.indexOf(added ?? turn.user!);
+    else if (turn) at = done.indexOf(turn) < 0 ? -1 : done.slice(0, done.indexOf(turn) + 1).reduce((n, t) => n + (t.user ? 1 : 0) + t.items.filter((i) => i.kind === "added").length, 0);
+    if (at < 0) return this.toast(t`这一轮还没有结束，等它结束再分支。`);
+    const first = all[at], turns = all.length - at;
+    try {
+      const plan = await this.transport.request("fork_preview", { session_id: id, turns, ...(first && { text: first.text }) });
+      const asked = { id, turns, ...(first && { text: first.text }), message: where === "before" && first ? { text: first.text, attachments: first.attachments } : null,
+        plan: name ? { ...plan, name } : plan };
+      // from an answer, as in other apps: at once, with the files as they are. The dialog is for /branch and the undo dialog
+      if (where === "after" && turn) return void (await this.branch(plan.name, "keep", asked));
+      this.set({ branching: asked });
+    } catch (error) {
+      this.#fail(error);
+    }
+  }
+
+  async branch(name: string, files: ForkFiles, asked = this.state.branching): Promise<void> {
+    if (!asked) return;
+    const original = this.state.sessions[asked.id];
+    try {
+      const made = await this.transport.request("fork_session", { session_id: asked.id, turns: asked.turns,
+        ...(asked.text !== undefined && { text: asked.text }), ...(asked.message?.attachments.length && { with_draft: true }), name: name.trim(), files });
+      this.set({ branching: null });
+      if (made.files.length) this.toast(t`${made.files.length} 个文件已经退回到那条消息之前${made.kept.length ? t`，${made.kept.length} 个后来又改过，没有动` : ""}。`);
+      const id = made.session_id;
+      if (asked.message) this.edit(id, { text: asked.message.text, files: asked.message.attachments.map((a) => ({ name: a.name, from: { sent: a, fromParent: true } })) });
+      void this.refreshProjects();
+      this.show(id);
+      // the mode goes along, but not "full", which is chosen for one conversation at a time
+      const mode = original?.plan ? "plan" : original?.mode;
+      if (mode && mode !== "full") {
+        await this.#until(() => Boolean(this.state.sessions[id]?.up || this.state.sessions[id]?.stopped));
+        if (this.state.sessions[id]?.up && this.state.sessions[id]!.mode !== mode) this.send({ type: "set_mode", session_id: id, mode });
+      }
+    } catch (error) {
+      this.#fail(error);
+    }
+  }
+
+  /** From the dialog of rewind: keep the conversation, and go another way in a branch */
+  branchInstead(): void {
+    const asked = this.state.rewind, session = asked && this.state.sessions[asked.id];
+    if (!asked || !session) return;
+    this.set({ rewind: null });
+    for (const turn of session.turns) {
+      if (turn.user === asked.message || (turn.user && turn.user.text === asked.message.text && turn.user.attachments === asked.message.attachments)) return void this.askBranch(asked.id, turn);
+      const added = turn.items.find((i): i is AddedMessage => i.kind === "added" && i.text === asked.message.text && i.attachments === asked.message.attachments);
+      if (added) return void this.askBranch(asked.id, turn, "before", added);
+    }
   }
 
   rewind(files: boolean): void {
@@ -716,8 +1139,38 @@ export class App {
   runPlan(mode: Mode): void {
     const id = this.state.view;
     if (!this.idle(id) || !this.send({ type: "set_mode", session_id: id, mode })) return;
-    this.set({ outbox: { ...this.state.outbox, [id]: NOTHING } });
-    this.send({ type: "user_message", session_id: id, text: t`同意这个计划，请执行。`, attachments: [] });
+    const message = messageId();
+    this.#queue(id, (queued) => [...queued, { id: message, draft: NOTHING, sent: true }]);
+    this.send({ type: "user_message", session_id: id, id: message, text: t`同意这个计划，请执行。`, attachments: [] });
+  }
+
+  /** One file of the changes panel back as it was before the conversation (U6f) */
+  async revertFile(shown: Change): Promise<void> {
+    const id = this.state.view, name = shorten(shown.path, this.state.sessions[id]?.cwd ?? "");
+    let change: Change | undefined;
+    try { // the panel may be older than the file: somebody may have changed it since
+      change = (await this.transport.request("changes", { session_id: id })).find((c) => c.path === shown.path);
+    } catch (error) {
+      return this.#fail(error);
+    }
+    if (!change) {
+      this.toast(t`这个文件已经不在改动里了，可能已经退回过。`);
+      return void this.refreshFiles();
+    }
+    const n = change.diff ? lines(change.diff) : null;
+    const text = (change.status === "added" ? t`删除 ${name}？它是这个对话新建的，退回就是删除。`
+      : change.status === "deleted" ? t`恢复 ${name}？它被这个对话删掉了，会放回对话开始前的样子。`
+      : n ? t`退回 ${name}？文件回到对话开始前的样子，这些改动会丢掉：+${n.add} −${n.del} 行。` : t`退回 ${name}？文件回到对话开始前的样子。`)
+      + (change.changed_since ? t`\n注意：对话最后一次改它之后，它又被改过（可能是你，或者另一个对话），那些改动也会丢掉。` : "")
+      + t`\n其他文件不受影响。`;
+    if (!(await this.confirm(text, change.status === "added" ? t`删除` : t`退回`, t`取消`, true))) return;
+    try {
+      const { deleted } = await this.transport.request("revert_file", { session_id: id, path: change.path });
+      this.toast(deleted ? t`已删除 ${name}。` : t`${name} 已回到对话开始前的样子。`);
+    } catch (error) {
+      this.#fail(error);
+    }
+    void this.refreshFiles();
   }
 
   async removeWorktree(): Promise<void> {
@@ -753,6 +1206,10 @@ export class App {
       : t`删除供应商“${name}”？它的地址和 API Key 会从 MiniCoder 里删掉。`;
     if (!(await this.confirm(question, id === ENVIRONMENT ? t`移除` : t`删除`))) return;
     this.#saved(await (this.shell ? this.shell.removeProvider(id) : this.transport.request("remove_provider", { provider_id: id })));
+  }
+
+  async detectSearch(id: string): Promise<void> {
+    this.set({ settings: await this.transport.request("detect_search", { provider_id: id }) });
   }
 
   async activateProvider(id: string): Promise<void> {
@@ -807,7 +1264,8 @@ export function explain(error: unknown): string {
     [/has no commit yet/, "这个仓库还没有提交过，不能用独立副本。"],
     [/is not in the last commit/, "这个文件夹还没有提交进仓库，不能用独立副本。"],
     [/git is not installed/, "没有安装 git。"],
-    [/no such folder|does not exist any more/, "这个文件夹不存在了。"],
+    [/no such folder|does not exist any more|the folder is gone/, "这个文件夹不存在了，可能已经被移走。"],
+    [/no terminal was found|could not open a window/, "没有找到可以打开的终端程序。"],
     [/no permission to open/, "没有权限打开这个文件夹。"],
     [/No saved session|not found/i, "找不到这个对话。"],
     [/only in the summary any more/, "这条消息太早，已经压缩成摘要，不能撤销到这里。"],
@@ -826,6 +1284,10 @@ export function explain(error: unknown): string {
     [/(\d+) tabs are open, and that is the limit/, "标签页已经到上限了，先关掉几个。"],
     [/there is no tab/, "这个标签页已经关掉了。"],
     [/is still running/, "它还在运行，先停下来。"],
+    [/the browser has no window here/, "浏览器在这里没有窗口，只能在面板里用。"],
+    [/is not among the changes of this conversation/, "这个文件已经不在改动里了，可能已经退回过。"],
+    [/the conversation is running: stop it first/, "对话正在运行，先停下来。"],
+    [/the engine is not running/, "这个对话的后台没有在运行，重新打开对话再试。"],
   ] as const) if (pattern.test(text)) return t(meaning);
   return fromHost(text);
 }

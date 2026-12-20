@@ -12,11 +12,16 @@ import { Count, Diff } from "./Diff.tsx";
 import { Kind } from "./FileName.tsx";
 import { Markdown } from "./Markdown.tsx";
 import { Home } from "./Start.tsx";
+import { SubagentView } from "./Subagent.tsx";
+import { JobView, TerminalView } from "./Terminal.tsx";
 import { Tree } from "./Tree.tsx";
 
 const STATUS = { added: "新建", deleted: "已删除", modified: "" };
 
-const NAMES = { files: ["folder", "文件"], changes: ["changes", "改动"], plan: ["plan", "计划"], browser: ["globe", "浏览器"] } as const;
+/** A command, short enough for a tab */
+const short = (command: string) => { const one = command.replace(/\s+/g, " ").trim(); return one.length > 28 ? `${one.slice(0, 27)}…` : one; };
+
+const NAMES = { files: ["folder", "文件"], changes: ["changes", "改动"], plan: ["plan", "计划"], browser: ["globe", "浏览器"], terminal: ["terminal", "终端"] } as const;
 
 /** They stand in the bar of the window, above the panel. Only what was opened has one. */
 export function Tabs({ session }: { session: Session }) {
@@ -29,12 +34,14 @@ export function Tabs({ session }: { session: Session }) {
       <div role="tablist" ref={list} aria-label={t`右侧面板`} onWheel={(e) => { e.currentTarget.scrollLeft += e.deltaY; }}>
         {opened.map((one) => {
           if (one === "start") return null;
-          const file = typeof one === "object" ? one.file : null, name = typeof one === "object" ? one.file.split(/[\\/]/).pop()! : t(NAMES[one][1]);
+          const file = typeof one === "object" && "file" in one ? one.file : null, job = typeof one === "object" && "job" in one ? one : null;
+          const agent = typeof one === "object" && "agent" in one ? one : null;
+          const name = file !== null ? file.split(/[\\/]/).pop()! : job ? short(job.command) : agent ? short(agent.title) : t(NAMES[one as keyof typeof NAMES][1]);
           const count = one === "changes" && changed ? changed : one === "plan" && todos.length ? `${todos.filter((x) => x.status === "done").length}/${todos.length}` : null;
           return (
-            <span key={file === null ? String(one) : `/${file}`} className="tab">
-              <button type="button" role="tab" aria-selected={sameTab(tab, one)} aria-label={name} title={file ?? name} onClick={() => app.openTab(one)} onAuxClick={(e) => e.button === 1 && app.closeTab(one)}>
-                {typeof one === "object" ? <Kind path={one.file} /> : <Icon name={NAMES[one][0]} />}<span>{name}</span>{count !== null && <small>{count}</small>}
+            <span key={file !== null ? `/${file}` : job ? `job:${job.job}` : agent ? `agent:${agent.agent}` : String(one)} className="tab">
+              <button type="button" role="tab" aria-selected={sameTab(tab, one)} aria-label={name} title={file ?? job?.command ?? agent?.title ?? name} onClick={() => app.openTab(one)} onAuxClick={(e) => e.button === 1 && app.closeTab(one)}>
+                {file !== null ? <Kind path={file} /> : <Icon name={job ? "terminal" : agent ? "agent" : NAMES[one as keyof typeof NAMES][0]} />}<span>{name}</span>{count !== null && <small>{count}</small>}
               </button>
               <button type="button" className="quiet" aria-label={t`关闭 ${name}`} onClick={() => app.closeTab(one)}><Icon name="close" /></button>
             </span>
@@ -48,7 +55,8 @@ export function Tabs({ session }: { session: Session }) {
 
 export function Panel({ session }: { session: Session }) {
   const tab = useApp((s) => s.panel), large = useApp((s) => s.large), { todos } = session, ref = useRef<HTMLElement>(null);
-  const file = typeof tab === "object" ? tab?.file : undefined;
+  const file = typeof tab === "object" && tab && "file" in tab ? tab.file : undefined, job = typeof tab === "object" && tab && "job" in tab ? tab : null;
+  const agent = typeof tab === "object" && tab && "agent" in tab ? tab.agent : null;
   // its tabs are in the bar above, which has to know how wide it is
   useEffect(() => {
     const root = document.documentElement.style, seen = new ResizeObserver(() => root.setProperty("--panel-now", `${ref.current?.offsetWidth ?? 0}px`));
@@ -56,13 +64,15 @@ export function Panel({ session }: { session: Session }) {
     return () => { seen.disconnect(); };
   }, []);
   return (
-    <aside className="panel" ref={ref} aria-label={t`改动、计划、浏览器和文件`} data-tab={file ? "file" : String(tab)} data-large={large || undefined}>
-      {file !== undefined ? <FileView key={file} session={session} path={file} /> : tab === "plan" ? (
+    <aside className="panel" ref={ref} aria-label={t`改动、计划、浏览器、终端和文件`} data-tab={file ? "file" : job ? "job" : agent ? "agent" : String(tab)} data-large={large || undefined}>
+      {file !== undefined ? <FileView key={file} session={session} path={file} /> : job ? <JobView key={job.job} session={session} job={job.job} command={job.command} />
+        : agent ? <SubagentView session={session} agent={agent} /> : tab === "plan" ? (
         <div className="content">
           {todos.length ? <ol className="todos">{todos.map((t, i) => <li key={i} data-status={t.status}>{t.content}</li>)}</ol>
             : <p className="nothing">{t`它把任务分成几步时，进度会显示在这里。`}</p>}
         </div>
-      ) : tab === "start" ? <Home session={session} /> : tab === "files" ? <Tree session={session} /> : tab === "browser" ? <BrowserView session={session} /> : <Changes session={session} />}
+      ) : tab === "start" ? <Home session={session} /> : tab === "files" ? <Tree session={session} /> : tab === "browser" ? <BrowserView session={session} />
+        : tab === "terminal" ? <TerminalView session={session} /> : <Changes session={session} />}
     </aside>
   );
 }
@@ -103,12 +113,14 @@ function Changes({ session }: { session: Session }) {
                     {c.diff
                       ? <Diff text={c.diff} commenting={{ path: c.path, comments: comments ?? [], onChange: (changed) => app.edit(session.id, { comments: changed }) }} />
                       : <p>{t`二进制文件或内容太大，不显示差异。`}</p>}
-                    {c.status !== "deleted" && (
-                      <div className="reveal">
-                        <button type="button" className="quiet" onClick={() => app.openFile(c.path)}>{t`打开整个文件`}</button>
-                        {app.shell && <button type="button" className="quiet" onClick={() => app.shell!.reveal(c.path)}>{t`在文件夹里显示`}</button>}
-                      </div>
-                    )}
+                    <div className="reveal">
+                      {c.status !== "deleted" && <button type="button" className="quiet" onClick={() => app.openFile(c.path)}>{t`打开整个文件`}</button>}
+                      {c.status !== "deleted" && app.shell && <button type="button" className="quiet" onClick={() => app.shell!.reveal(c.path)}>{t`在文件夹里显示`}</button>}
+                      {scope === "all" && (
+                        <button type="button" className="quiet" disabled={session.running || session.compacting || !session.up}
+                          title={t`只退回这个文件，回到对话开始前的样子`} onClick={() => void app.revertFile(c)}>{t`退回这个文件`}</button>
+                      )}
+                    </div>
                   </>
                 )}
               </Fold>

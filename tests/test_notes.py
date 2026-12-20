@@ -23,13 +23,13 @@ class _Echo(Tool):
 class _Recorder:
     """Keeps every request exactly as it is at that moment."""
 
-    model, estimated_cost = "fake", None
+    model = "fake"
     total_prompt_tokens = total_completion_tokens = 0
 
     def __init__(self):
         self.requests, self.replies = [], []
 
-    def chat(self, messages, tools=None, on_token=None, on_reasoning=None):
+    def chat(self, messages, tools=None, on_token=None, on_reasoning=None, max_tokens=None):
         if tools is None:  # the judge, the choice of memories and so on: conversations of their own
             asked = str(messages[-1]["content"])
             return LLMResponse(content='{"ok": false, "reason": "not yet"}' if "completion_condition" in asked

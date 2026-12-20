@@ -171,18 +171,18 @@ def test_a_long_text_goes_on_where_it_stopped():
 # -- counting -----------------------------------------------------------------------------------
 
 
-def test_cached_tokens_are_counted_and_cost_less(monkeypatch):
-    monkeypatch.setattr("minicoder.llm._load_pricing", lambda: {"m": (10, 20, 1)})
+def test_cached_tokens_are_counted(monkeypatch):
     service = _Service(text("a", prompt_cache_hit_tokens=80), text("b", prompt_tokens_details=NS(cached_tokens=60)), text("c"))
     agent = Agent(llm=service.llm, tools=[])
     agent.chat("x")
     assert agent._usage()["cache_hit_ratio"] == 0.8
-    assert service.llm.estimated_cost == pytest.approx((20 * 10 + 80 * 1 + 5 * 20) / 1e6)
+    assert agent._usage()["cached_tokens"] == 80
     with purpose("review"):
         service.llm.chat([{"role": "user", "content": "x"}])
     usage = agent._usage()
     assert usage["cache_hit_ratio"] == 0.8  # of the conversation only
-    assert usage["by_purpose"]["review"] == {"calls": 1, "prompt": 100, "completion": 5}
+    assert usage["by_purpose"]["review"] == {"calls": 1, "prompt": 100, "completion": 5, "cached": 60}
+    assert usage["cached_tokens"] == 140
 
 
 def test_nothing_is_claimed_if_the_service_does_not_say():
@@ -229,3 +229,60 @@ def test_going_in_circles_ends_the_turn():
     different = [LLMResponse(tool_calls=[ToolCall(id="w", name="write_file", arguments={"file_path": "x", "content": str(n // 2 if n % 2 else "test")})]) for n in range(60)]
     agent = Agent(llm=ScriptedLLM([*different, LLMResponse(content="ok")]), tools=[_Write()])
     assert agent.chat("go") == "ok"  # the same test after each change is work, and no circle
+
+
+def test_a_short_request_may_use_the_free_part_of_a_small_window():
+    """In U12 an 8K window cut off the independent judge at 1,638 tokens, with most of the window free."""
+    llm = LLM(api_key="k", base_url="http://cap.test/v1", model="cap-test")
+    llm.window = 8192
+    assert llm.output_cap(8000) == 8192 // 5  # nothing said about the input: the rule of the conversation
+    assert llm.output_cap(8000, prompt=6500) == 8192 // 5  # a full conversation keeps its 20%
+    assert 8192 // 5 < llm.output_cap(8000, prompt=3000) <= 8192 - 3000
+    assert llm.output_cap(1000, prompt=100) == 1000
+
+
+def test_a_passage_said_again_and_again_is_a_loop():
+    from minicoder.llm import looping
+
+    passage = "Let me reconsider the index on customers.id and whether the planner uses it for the subquery. " * 2
+    assert looping("Some start. " * 100 + passage * 60)
+    assert not looping("".join(f"step {i}: look at table {i % 7} and column {i * 13 % 11}. " for i in range(600)))
+    assert not looping(passage * 3)  # too short to tell
+    assert not looping("=" * 20_000)  # a ruler is no loop of thought
+
+
+def test_a_stream_that_loops_is_stopped_and_counted():
+    passage = "Wait, maybe the join order matters. Let me think about the join order again from the start. "
+    pulled = []
+
+    class Endless(list):  # a list to _Service, but it never ends
+        def __iter__(self):
+            for i in range(100_000):
+                pulled.append(i)
+                yield NS(usage=None, choices=[NS(finish_reason=None, delta=NS(content=None, tool_calls=None,
+                                                                              reasoning_content=passage))])
+
+    def endless(params):
+        return Endless()
+
+    service = _Service(endless)
+    reply = service.llm.chat([{"role": "user", "content": "make it fast"}])
+    assert reply.looped and reply.cut_off and not reply.content
+    assert len(pulled) < 1000 and reply.completion_tokens > 0 and reply.prompt_tokens > 0
+    assert service.llm.total_completion_tokens == reply.completion_tokens
+
+
+def test_thinking_that_ran_out_is_not_given_more_room():
+    from minicoder.agent import CUT_LOOP, CUT_THINKING
+
+    looped = LLMResponse(content="again again", cut_off=True, looped=True)
+    thinking = LLMResponse(content="", reasoning_content="hmm " * 50, cut_off=True)
+    llm = ScriptedLLM([thinking, looped, LLMResponse(content="Done.")])
+    llm.larger_output = 64_000
+    llm.extra = {"max_tokens": 32_000}
+    llm.output_cap = lambda n, *_, **__: n
+    agent = Agent(llm, tools=[])
+    assert agent.chat("go") == "Done."
+    notes = [m["content"] for m in agent.messages if is_note(m, "cut")]
+    assert any(CUT_THINKING in n for n in notes) and any(CUT_LOOP in n for n in notes)
+    assert not any("again again" in str(m.get("content")) for m in agent.messages)

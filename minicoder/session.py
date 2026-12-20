@@ -11,11 +11,12 @@ import re
 import shutil
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile, mkdtemp
 
+from . import attachments
 from .attachments import typed_text
 from .background import is_notice
 from .context import ContextManager
@@ -24,6 +25,9 @@ SESSIONS_DIR = Path.home() / ".minicoder" / "sessions"
 _SAFE_SESSION_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _MAX_SESSION_ID_LEN = 100  # keep filenames comfortably under the OS limit
 _MAX_SESSION_TITLE_LEN = 120
+# what else a conversation keeps, and where: (session ID) -> paths. delete_session() removes them all. A module
+# with a store of its own adds its function here, so that no new store is forgotten (U6d)
+STORES: list[Callable[[str], list[Path]]] = [attachments.session_paths]
 
 
 def _validate_session_title(title: str) -> str | None:
@@ -75,16 +79,23 @@ def _first_words(session: dict) -> str:
     return ""
 
 
-def save_session(messages: list[dict], model: str, session_id: str | None = None, *, cwd: str | None = None) -> str:
-    """Save conversation to disk. Returns the session ID."""
-    return _write_session(messages, model, _normalize_session_id(session_id), create_only=False, cwd=cwd)
+def save_session(messages: list[dict], model: str, session_id: str | None = None, *, cwd: str | None = None,
+                 unfinished: str | None = None, task: dict | None = None) -> str:
+    """Save conversation to disk. Returns the session ID.
+    unfinished: "running" while a turn runs, "closed" if the program was closed before it ended (U6c)."""
+    return _write_session(messages, model, _normalize_session_id(session_id), create_only=False, cwd=cwd,
+                          unfinished=unfinished, preserve_unfinished=False, task=task)
 
 
 def _write_session(
     messages: list[dict], model: str, session_id: str, *, create_only: bool, cwd: str | None,
     pinned_at: str | None = None, preserve_pinned: bool = True,
-    title: str | None = None, preserve_title: bool = True,
+    title: str | None = None, preserve_title: bool = True, forked_from: dict | None = None,
+    unfinished: str | None = None, preserve_unfinished: bool = True, task: dict | None = None,
+    archived_at: str | None = None, preserve_archived: bool = True, touch: bool = True,
 ) -> str:
+    """touch=False: only what the user calls it or where it is listed changes, so it keeps the time it was
+    last used at, and its place in the list (U6d)."""
     SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
     path = SESSIONS_DIR.resolve() / f"{session_id}.json" if create_only else _session_path(session_id)
     existing = None
@@ -94,25 +105,44 @@ def _write_session(
         except (OSError, ValueError):
             existing = {}
         if isinstance(existing, dict):
+            if preserve_unfinished:
+                task = existing.get("task")
             if preserve_pinned and isinstance(existing.get("pinned_at"), str):
                 pinned_at = existing["pinned_at"]
+            if isinstance(existing.get("forked_from"), dict):  # where a branch comes from stays, see host/branches.py
+                forked_from = existing["forked_from"]
+            if preserve_archived and isinstance(existing.get("archived_at"), str):  # out of the list until the user wants it back
+                archived_at = existing["archived_at"]
+            if preserve_unfinished and existing.get("running") is True:  # a new title must not hide that a turn broke off
+                unfinished = "closed" if existing.get("closed") is True else "running"
             if preserve_title and isinstance(existing.get("title"), str):
                 try:
                     title = _validate_session_title(existing["title"])
                 except ValueError:
                     title = None
+    kept = existing.get("saved_at") if not touch and isinstance(existing, dict) else None
     data = {
         "id": session_id,
         "model": model,
-        "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "saved_at": kept if isinstance(kept, str) and kept else time.strftime("%Y-%m-%d %H:%M:%S"),
         "messages": messages,
     }
+    if task:
+        data["task"] = task
     if cwd:
         data["cwd"] = cwd
     if pinned_at:
         data["pinned_at"] = pinned_at
     if title:
         data["title"] = title
+    if forked_from:
+        data["forked_from"] = forked_from
+    if archived_at:
+        data["archived_at"] = archived_at
+    if unfinished:  # a turn runs; still there when the file is read next, the program has ended in it
+        data["running"] = True
+        if unfinished == "closed":
+            data["closed"] = True  # it was closed on purpose, and the turn was stopped in order
     if ContextManager.has_summary_prefix(messages) and (first := _first_words(existing) if isinstance(existing, dict) else ""):
         data["first"] = first  # the list shows it, and the summary has only the latest of them
 
@@ -151,6 +181,12 @@ class SavedSession:
     pinned_at: str | None = None
     title: str | None = None
     first: str | None = None  # see _first_words()
+    forked_from: dict | None = None  # a branch: {"session_id", "messages", "title"}, see host/branches.py
+    # the last turn did not end: "crashed", the program stopped in it, or "closed", it was closed meanwhile (U6c)
+    unfinished: str | None = None
+    archived_at: str | None = None  # taken off the list by the user, and can be brought back (U6d)
+
+    task: dict | None = None
 
     def retained_turn_starts(self) -> list[int]:
         start = 2 if ContextManager.has_summary_prefix(self.messages) else 0
@@ -181,132 +217,6 @@ def fork_session(saved: SavedSession, before_turn: int) -> str:
         raise ValueError(f"Turn {before_turn} is out of range. Retained turns: {len(starts)}.")
     prefix = saved.messages[:starts[before_turn - 1]]
     return _write_session(prefix, saved.model, _new_session_id(), create_only=True, cwd=saved.cwd)
-
-
-def common_message_prefix(left: list[dict], right: list[dict]) -> int:
-    for index, (left_message, right_message) in enumerate(zip(left, right)):
-        if json.dumps(left_message, sort_keys=True) != json.dumps(right_message, sort_keys=True):
-            return index
-    return min(len(left), len(right))
-
-
-_FILE_TOOLS = frozenset({"read_file", "write_file", "edit_file"})
-
-
-@dataclass(frozen=True)
-class FileActivity:
-    """One stored file-tool request target and how many replies were saved."""
-
-    file_path: str
-    tool: str
-    requests: int
-    recorded_replies: int
-
-
-@dataclass(frozen=True)
-class ToolActivity:
-    """One stored tool and how many replies were saved for its requests."""
-
-    tool: str
-    requests: int
-    recorded_replies: int
-
-
-def _tool_call_batches(
-    messages: list[dict],
-) -> Iterator[tuple[list[tuple[str, dict | None, str | None]], set[str]]]:
-    """Yield (calls, reply_ids) for each stored assistant tool-call message.
-
-    calls holds the top-level tool calls whose function name is a non-empty
-    string, as (name, arguments, call_id); arguments is the parsed JSON object
-    or None. reply_ids holds the tool_call_id values from the contiguous
-    role="tool" messages that directly follow the assistant message.
-    """
-    index = 0
-    while index < len(messages):
-        message = messages[index]
-        calls = message.get("tool_calls") if message.get("role") == "assistant" else None
-        if not isinstance(calls, list):
-            index += 1
-            continue
-        parsed = []
-        for call in calls:
-            if not isinstance(call, dict):
-                continue
-            function = call.get("function")
-            if not isinstance(function, dict):
-                continue
-            name = function.get("name")
-            if not isinstance(name, str) or not name:
-                continue
-            raw = function.get("arguments")
-            try:
-                arguments = json.loads(raw) if isinstance(raw, str) else None
-            except ValueError:
-                arguments = None
-            if not isinstance(arguments, dict):
-                arguments = None
-            call_id = call.get("id") if isinstance(call.get("id"), str) else None
-            parsed.append((name, arguments, call_id))
-        reply_ids = set()
-        probe = index + 1
-        while probe < len(messages) and messages[probe].get("role") == "tool":
-            call_id = messages[probe].get("tool_call_id")
-            if isinstance(call_id, str):
-                reply_ids.add(call_id)
-            probe += 1
-        yield parsed, reply_ids
-        index = probe
-
-
-def file_activity(messages: list[dict]) -> list[FileActivity]:
-    """Summarize stored file-tool requests without opening the paths or their replies.
-
-    Only the top-level file_path of read_file, write_file and edit_file is used.
-    A reply counts when a tool message with the same call ID follows the assistant
-    message before another role; a saved reply can be a refusal or an error, so it
-    never proves the file changed. Tool output, other arguments and mangled records
-    are ignored.
-    """
-    counts: dict[tuple[str, str], list[int]] = {}
-    for calls, reply_ids in _tool_call_batches(messages):
-        valid = []
-        for tool, arguments, call_id in calls:
-            if tool not in _FILE_TOOLS or arguments is None:
-                continue
-            path = arguments.get("file_path")
-            if not isinstance(path, str) or not path:
-                continue
-            counts.setdefault((path, tool), [0, 0])[0] += 1
-            valid.append((path, tool, call_id))
-        for path, tool, call_id in valid:
-            if call_id is not None and call_id in reply_ids:
-                counts[(path, tool)][1] += 1
-    return [
-        FileActivity(path, tool, requests, replies)
-        for (path, tool), (requests, replies) in sorted(counts.items())
-    ]
-
-
-def tool_activity(messages: list[dict]) -> list[ToolActivity]:
-    """Summarize stored tool requests by name without reading arguments or replies.
-
-    Counts every assistant tool call whose function name is a non-empty string,
-    including built-in, MCP and agent tools. A reply counts when a tool message
-    with the same call ID follows the assistant message before another role; a
-    saved reply can be a refusal or an error, so it never proves the tool
-    succeeded. Arguments, tool output and mangled records are ignored.
-    """
-    counts: dict[str, list[int]] = {}
-    for calls, reply_ids in _tool_call_batches(messages):
-        for tool, _arguments, call_id in calls:
-            counts.setdefault(tool, [0, 0])[0] += 1
-            if call_id is not None and call_id in reply_ids:
-                counts[tool][1] += 1
-    return [
-        ToolActivity(tool, requests, replies)
-        for tool, (requests, replies) in sorted(counts.items())
-    ]
 
 
 class SessionFormatError(ValueError):
@@ -347,6 +257,10 @@ def read_session(session_id: str) -> SavedSession:
         pinned_at if isinstance(pinned_at, str) and pinned_at else None,
         title,
         data["first"] if isinstance(data.get("first"), str) else None,
+        data["forked_from"] if isinstance(data.get("forked_from"), dict) else None,
+        ("closed" if data.get("closed") is True else "crashed") if data.get("running") is True else None,
+        data["archived_at"] if isinstance(data.get("archived_at"), str) and data["archived_at"] else None,
+        data["task"] if isinstance(data.get("task"), dict) else None,
     )
 
 
@@ -355,9 +269,35 @@ def set_session_pinned(session_id: str, pinned: bool) -> SavedSession:
     pinned_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) if pinned else None
     _write_session(
         saved.messages, saved.model, saved.session_id, create_only=False, cwd=saved.cwd,
-        pinned_at=pinned_at, preserve_pinned=False,
+        pinned_at=pinned_at, preserve_pinned=False, touch=False,
     )
     return read_session(saved.session_id)
+
+
+def set_session_archived(session_id: str, archived: bool) -> SavedSession:
+    saved = read_session(session_id)
+    _write_session(
+        saved.messages, saved.model, saved.session_id, create_only=False, cwd=saved.cwd,
+        archived_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) if archived else None, preserve_archived=False, touch=False,
+    )
+    return read_session(saved.session_id)
+
+
+def delete_session(session_id: str) -> None:
+    """The conversation and all that it keeps elsewhere, see STORES. Not the files of its project, nor its
+    memories, which belong to the project. The session file goes last: if anything fails, it is still
+    listed, and can be deleted again. Raises FileNotFoundError, OSError."""
+    from . import checkpoints, snapshots  # they need nothing of this module, but are not imported by it otherwise
+
+    path = _session_path(session_id)
+    if not path.is_file():
+        raise FileNotFoundError(f"no session {session_id}")
+    for found in dict.fromkeys(p for paths in (*STORES, checkpoints.session_paths, snapshots.session_paths) for p in paths(path.stem)):
+        if found.is_dir() and not found.is_symlink():
+            shutil.rmtree(found)
+        else:
+            found.unlink(missing_ok=True)
+    path.unlink()
 
 
 def set_session_title(session_id: str, title: str) -> SavedSession:
@@ -365,7 +305,7 @@ def set_session_title(session_id: str, title: str) -> SavedSession:
     saved = read_session(session_id)
     _write_session(
         saved.messages, saved.model, saved.session_id, create_only=False, cwd=saved.cwd,
-        pinned_at=saved.pinned_at, preserve_pinned=False, title=title, preserve_title=False,
+        pinned_at=saved.pinned_at, preserve_pinned=False, title=title, preserve_title=False, touch=False,
     )
     return read_session(saved.session_id)
 
@@ -416,8 +356,21 @@ def list_sessions(
             "saved_at": saved.saved_at,
             "preview": preview,
         })
+        if saved.task:
+            from .runs import summary
+            record["task"] = summary(saved.task)
+            if saved.unfinished:
+                record["task"]["status"] = "attention"
         if include_cwd:
             record["cwd"] = saved.cwd
+        if saved.pinned_at is not None:
+            record["pinned"] = True
+        if saved.archived_at is not None:
+            record["archived_at"] = saved.archived_at
+        if saved.forked_from is not None:
+            origin = saved.forked_from.get("session_id")
+            gone = not isinstance(origin, str) or not (SESSIONS_DIR / f"{_normalize_session_id(origin)}.json").is_file()
+            record["forked_from"] = {**saved.forked_from, **({"gone": True} if gone else {})}
         sessions.append((saved.pinned_at is not None, f.stem, record))
 
     sessions.sort(key=lambda item: (item[0], item[1]), reverse=True)

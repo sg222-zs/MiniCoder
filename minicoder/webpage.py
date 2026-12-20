@@ -26,6 +26,7 @@ import re
 import socket
 import ssl
 import threading
+import time
 import zlib
 from dataclasses import dataclass
 from html.parser import HTMLParser
@@ -48,6 +49,10 @@ NAT64 = ipaddress.ip_network("64:ff9b::/96")
 
 class FetchError(Exception):
     """Text for the model: why there is no page."""
+
+
+class _Dropped(FetchError):
+    """The server hung up without an answer. Often it answers the next time."""
 
 
 @dataclass
@@ -135,7 +140,11 @@ def fetch(url: str, allow_private: bool = False) -> Page:
         parts = split_url(url)
         if _host(parts) != origin:
             return Page(url=url, redirect=url)
-        result = _get(url, parts, allow_private)
+        try:
+            result = _get(url, parts, allow_private)
+        except _Dropped:  # some servers hang up now and then, during TLS or before the answer
+            time.sleep(1)
+            result = _get(url, parts, allow_private)
         if isinstance(result, Page):
             return result
         url = urljoin(url, result)
@@ -186,7 +195,8 @@ def _get(url: str, parts, allow_private: bool) -> Page | str:
         return Page(url, response.headers.get_content_type(), response.headers.get_content_charset(), body, truncated)
     except (OSError, http.client.HTTPException, zlib.error) as e:
         reason = f"took longer than {DEADLINE} seconds" if expired.is_set() else f"{type(e).__name__}: {e}"
-        raise FetchError(f"request to {host} failed: {reason}") from None
+        dropped = not expired.is_set() and isinstance(e, (ssl.SSLEOFError, ConnectionResetError, http.client.RemoteDisconnected))
+        raise (_Dropped if dropped else FetchError)(f"request to {host} failed: {reason}") from None
     finally:
         timer.cancel()
         sock.close()

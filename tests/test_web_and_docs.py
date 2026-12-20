@@ -2,22 +2,23 @@
 
 import http.server
 import json
-import sys
 import threading
 from pathlib import Path
 
 import pytest
 
-from minicoder import Agent, cli
+from minicoder import Agent
 from minicoder.demo import ScriptedLLM
 from minicoder.llm import LLMResponse, ToolCall
 from minicoder.permissions import Permission
 from minicoder.prompt import system_prompt
+from minicoder.start import StartError
 from minicoder.tools import ALL_TOOLS
 from minicoder.tools.agent import AgentTool
 from minicoder.tools.read import ReadFileTool
 from minicoder.tools.read_document import ReadDocumentTool
 from minicoder.tools.web_fetch import WebFetchTool
+from tests.conftest import build_agent
 from tests.test_serve import serve, statuses
 
 
@@ -157,27 +158,16 @@ def test_the_prompt_begins_the_same_everywhere(tmp_path, monkeypatch):
     assert not [t.name for t in ALL_TOOLS if t.description in there]
 
 
-# -- CLI ---------------------------------------------------------------------------------------
+# -- how the engine is put together ----------------------------------------------------------------
 
 
 @pytest.fixture
 def start(tmp_path, monkeypatch):
-    """Run main() up to the REPL and return its agent."""
+    """The agent of an engine started with these variables."""
     work = tmp_path / "work"
     work.mkdir()
     monkeypatch.chdir(work)
-    monkeypatch.setenv("OPENAI_API_KEY", "test")
-    monkeypatch.setattr(cli, "load_mcp_tools", list)
-
-    def run(*argv, **env):
-        agents = []
-        for name, value in env.items():
-            monkeypatch.setenv(name, value)
-        monkeypatch.setattr(cli, "_repl", lambda agent, config: agents.append(agent))
-        monkeypatch.setattr(sys, "argv", ["minicoder", *argv])
-        cli.main()
-        return agents[0]
-    return run
+    return lambda **env: build_agent(monkeypatch, **env)
 
 
 def test_switches_add_the_tools(start):
@@ -188,11 +178,10 @@ def test_switches_add_the_tools(start):
     assert [t.name for t in agent.tools][len(plain):] == ["web_fetch", "web_search", "read_document"]
 
 
-def test_an_incomplete_search_setting_stops_the_start(start, monkeypatch, capsys):
+def test_an_incomplete_search_setting_stops_the_start(start, monkeypatch):
     monkeypatch.delenv("TAVILY_API_KEY", raising=False)
-    with pytest.raises(SystemExit):
+    with pytest.raises(StartError, match="TAVILY_API_KEY"):
         start(MINICODER_WEB="1", MINICODER_SEARCH="tavily")
-    assert "TAVILY_API_KEY" in capsys.readouterr().err
 
 
 def test_rules_hold_in_every_mode(start, tmp_path):
@@ -200,8 +189,8 @@ def test_rules_hold_in_every_mode(start, tmp_path):
     secrets = Path.cwd() / "secrets"
     secrets.mkdir()
     (secrets / "k").write_text("token")
-    for argv in ([], ["--yes"]):
-        agent = start(*argv)
+    for mode in ("review", "full"):
+        agent = start(MINICODER_MODE=mode)
         assert "secrets" in agent.permission.check("read_file", {"file_path": "secrets/k"})
         grep = next(t for t in agent.tools if t.name == "grep")
         assert grep.execute("token").startswith("No matches found.\n(1 left out")

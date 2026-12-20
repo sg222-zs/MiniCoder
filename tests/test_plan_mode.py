@@ -6,7 +6,7 @@ from minicoder.llm import LLMResponse, ToolCall
 from minicoder.notes import is_note
 from minicoder.permissions import Permission
 from minicoder.tools.write import WriteFileTool
-from tests.conftest import get_tool, repl_with
+from tests.conftest import get_tool
 
 
 def _write_call(call_id, path):
@@ -79,22 +79,3 @@ def test_the_model_is_told_when_the_mode_changes_and_only_then():
     assert agent._full_messages()[0] == system
 
 
-def test_plan_slash_command_toggles(monkeypatch):
-    agent = Agent(llm=ScriptedLLM([]))
-
-    repl_with(monkeypatch, agent, ["/plan", "quit"])
-    assert agent.plan_mode is True
-
-    repl_with(monkeypatch, agent, ["/plan", "quit"])
-    assert agent.plan_mode is False
-
-
-def test_approve_exits_plan_mode_and_the_agent_proceeds(monkeypatch):
-    agent = Agent(llm=ScriptedLLM([LLMResponse(content="executing the plan")]))
-
-    repl_with(monkeypatch, agent, ["/plan", "approve", "quit"])
-
-    assert agent.plan_mode is False
-    # the approval itself went to the model as an ordinary user message
-    assert agent.messages[0] == {"role": "user", "content": "approve"}
-    assert agent.messages[1]["content"] == "executing the plan"

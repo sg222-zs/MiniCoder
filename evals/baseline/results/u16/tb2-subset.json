@@ -1,0 +1,182 @@
+{
+  "benchmark": "terminal-bench@2.0 subset (12 tasks, 900 s each)",
+  "harness": "harbor 0.30.0, evals/tb2/agent.py",
+  "model": "deepseek-v4.1-flash-1214",
+  "date": "2026-12-20",
+  "passed": 9,
+  "runs": 12,
+  "totals": {
+    "prompt_tokens": 1706807,
+    "completion_tokens": 97628,
+    "cached_tokens": 1419712
+  },
+  "results": [
+    {
+      "task": "build-pmars",
+      "reward": 1.0,
+      "ended": "done",
+      "error": null,
+      "seconds": 127.2,
+      "prompt_tokens": 127245,
+      "completion_tokens": 3645,
+      "cached_tokens": 100224,
+      "tools": {
+        "bash": 21
+      }
+    },
+    {
+      "task": "cancel-async-tasks",
+      "reward": 1.0,
+      "ended": "done",
+      "error": null,
+      "seconds": 231.6,
+      "prompt_tokens": 224188,
+      "completion_tokens": 24161,
+      "cached_tokens": 187264,
+      "tools": {
+        "bash": 12,
+        "write_file": 2
+      }
+    },
+    {
+      "task": "configure-git-webserver",
+      "reward": 0.0,
+      "ended": "done",
+      "error": null,
+      "seconds": 283.0,
+      "prompt_tokens": 387803,
+      "completion_tokens": 22703,
+      "cached_tokens": 334208,
+      "tools": {
+        "bash": 18
+      }
+    },
+    {
+      "task": "fix-code-vulnerability",
+      "reward": 1.0,
+      "ended": "done",
+      "error": null,
+      "seconds": 22.6,
+      "prompt_tokens": 28730,
+      "completion_tokens": 853,
+      "cached_tokens": 18688,
+      "tools": {
+        "bash": 6
+      }
+    },
+    {
+      "task": "fix-git",
+      "reward": 1.0,
+      "ended": "done",
+      "error": null,
+      "seconds": 48.4,
+      "prompt_tokens": 42476,
+      "completion_tokens": 1167,
+      "cached_tokens": 31872,
+      "tools": {
+        "bash": 7
+      }
+    },
+    {
+      "task": "kv-store-grpc",
+      "reward": 0.0,
+      "ended": "done",
+      "error": null,
+      "seconds": 83.4,
+      "prompt_tokens": 43196,
+      "completion_tokens": 2656,
+      "cached_tokens": 33088,
+      "tools": {
+        "bash": 7,
+        "write_file": 1
+      }
+    },
+    {
+      "task": "multi-source-data-merger",
+      "reward": 1.0,
+      "ended": "done",
+      "error": null,
+      "seconds": 29.3,
+      "prompt_tokens": 20146,
+      "completion_tokens": 2747,
+      "cached_tokens": 11648,
+      "tools": {
+        "bash": 3,
+        "write_file": 1
+      }
+    },
+    {
+      "task": "nginx-request-logging",
+      "reward": 1.0,
+      "ended": "done",
+      "error": null,
+      "seconds": 82.9,
+      "prompt_tokens": 74729,
+      "completion_tokens": 3130,
+      "cached_tokens": 56320,
+      "tools": {
+        "bash": 10,
+        "read_file": 1,
+        "edit_file": 1,
+        "write_file": 1
+      }
+    },
+    {
+      "task": "openssl-selfsigned-cert",
+      "reward": 1.0,
+      "ended": "done",
+      "error": null,
+      "seconds": 35.5,
+      "prompt_tokens": 30317,
+      "completion_tokens": 2427,
+      "cached_tokens": 16384,
+      "tools": {
+        "bash": 5,
+        "write_file": 1
+      }
+    },
+    {
+      "task": "query-optimize",
+      "reward": 1.0,
+      "ended": "done",
+      "error": null,
+      "seconds": 371.2,
+      "prompt_tokens": 468996,
+      "completion_tokens": 15991,
+      "cached_tokens": 420480,
+      "tools": {
+        "read_file": 1,
+        "bash": 31,
+        "write_file": 1
+      }
+    },
+    {
+      "task": "sparql-university",
+      "reward": 0.0,
+      "ended": "done",
+      "error": null,
+      "seconds": 136.7,
+      "prompt_tokens": 191597,
+      "completion_tokens": 10125,
+      "cached_tokens": 161664,
+      "tools": {
+        "bash": 14,
+        "read_file": 1,
+        "write_file": 1
+      }
+    },
+    {
+      "task": "sqlite-db-truncate",
+      "reward": 1.0,
+      "ended": "done",
+      "error": null,
+      "seconds": 86.4,
+      "prompt_tokens": 67384,
+      "completion_tokens": 8023,
+      "cached_tokens": 47872,
+      "tools": {
+        "bash": 10
+      }
+    }
+  ]
+}

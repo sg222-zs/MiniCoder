@@ -43,6 +43,7 @@ class Tool(ABC):
     name: str
     description: str
     parameters: dict  # JSON Schema for the function args
+    always_load: bool = False  # an MCP server's "alwaysLoad": sent even where tools are loaded on demand
 
     @abstractmethod
     def execute(self, **kwargs) -> str:

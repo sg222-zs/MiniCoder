@@ -103,8 +103,10 @@ def to_request(params: dict) -> dict:
         request["system"] = [{"type": "text", "text": "\n\n".join(system), **_CACHED}]
     request |= {name: params[name] for name in ("thinking", "output_config") if name in params}
     if params.get("tools"):
-        request["tools"] = [{"name": f["name"], "description": f.get("description", ""), "input_schema": f["parameters"]}
-                            for f in (t["function"] for t in params["tools"])]
+        # a tool that the service runs itself, like web_search_20250305, goes as it is
+        request["tools"] = [{"name": t["function"]["name"], "description": t["function"].get("description", ""),
+                             "input_schema": t["function"]["parameters"]} if t.get("type") == "function" else t
+                            for t in params["tools"]]
     return request
 
 
@@ -149,6 +151,8 @@ def _chunks(response: httpx.Response):
     prompt = completion = 0
     cached = finish = thought = None
     ended = False
+    searching: dict[int, dict] = {}  # index -> a server_tool_use block that is being written
+    queries: dict[str, str] = {}  # its id -> what it searched for
     try:
         for line in response.iter_lines():
             if not line.startswith("data:"):
@@ -164,6 +168,25 @@ def _chunks(response: httpx.Response):
                 yield _delta(tool_calls=[Chunk(index=event["index"], id=block["id"], function=Chunk(name=block["name"], arguments=""))])
             elif kind == "content_block_start" and event["content_block"]["type"] in ("thinking", "redacted_thinking"):
                 thought = dict(event["content_block"])
+            elif kind == "content_block_start" and event["content_block"]["type"] == "server_tool_use":
+                block = event["content_block"]
+                searching[event["index"]] = {"id": block.get("id", ""), "input": "", "query": (block.get("input") or {}).get("query")}
+            elif kind == "content_block_start" and event["content_block"]["type"] == "web_search_tool_result":
+                block = event["content_block"]
+                results = block.get("content") if isinstance(block.get("content"), list) else []
+                yield _delta(server_search={
+                    "id": block.get("tool_use_id") or f"search{event['index']}",
+                    "queries": [q] if (q := queries.get(block.get("tool_use_id"))) else [],
+                    "sources": [{"title": r.get("title") or r["url"], "url": r["url"]}
+                                for r in results if isinstance(r, dict) and isinstance(r.get("url"), str)][:8]})
+            elif kind == "content_block_stop" and event.get("index") in searching:
+                done = searching.pop(event["index"])
+                try:
+                    query = done["query"] or json.loads(done["input"] or "{}").get("query")
+                except (ValueError, AttributeError):
+                    query = None
+                if isinstance(query, str):
+                    queries[done["id"]] = query
             elif kind == "content_block_stop" and thought is not None:
                 yield _delta(thinking_block=thought)
                 thought = None
@@ -178,6 +201,8 @@ def _chunks(response: httpx.Response):
                         thought["thinking"] = thought.get("thinking", "") + delta["thinking"]
                 elif delta["type"] == "signature_delta" and thought is not None:
                     thought["signature"] = thought.get("signature", "") + delta["signature"]
+                elif delta["type"] == "input_json_delta" and event["index"] in searching:
+                    searching[event["index"]]["input"] += delta["partial_json"]
                 elif delta["type"] == "input_json_delta":
                     yield _delta(tool_calls=[Chunk(index=event["index"], id=None, function=Chunk(name=None, arguments=delta["partial_json"]))])
             elif kind == "message_delta":
@@ -203,5 +228,7 @@ def _chunks(response: httpx.Response):
     yield Chunk(choices=[], usage=Chunk(prompt_tokens=prompt, completion_tokens=completion, prompt_cache_hit_tokens=cached))
 
 
-def _delta(content=None, reasoning=None, tool_calls=None, finish=None, thinking_block=None):
-    return Chunk(usage=None, choices=[Chunk(finish_reason=finish, delta=Chunk(content=content, reasoning=reasoning, reasoning_content=None, tool_calls=tool_calls, thinking_block=thinking_block))])
+def _delta(content=None, reasoning=None, tool_calls=None, finish=None, thinking_block=None, server_search=None):
+    return Chunk(usage=None, choices=[Chunk(finish_reason=finish, delta=Chunk(
+        content=content, reasoning=reasoning, reasoning_content=None, tool_calls=tool_calls, thinking_block=thinking_block,
+        server_search=server_search))])

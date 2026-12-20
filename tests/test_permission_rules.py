@@ -2,17 +2,18 @@
 
 import json
 import os
-import sys
 import threading
 from pathlib import Path
 
 import pytest
 
-from minicoder import cli
+from minicoder import start
 from minicoder.permissions import Permission, Rule
 from minicoder.repomap import RepoIndex
+from minicoder.start import StartError
 from minicoder.tools.glob_tool import GlobTool
 from minicoder.tools.grep import GrepTool
+from tests.conftest import build_agent
 
 needs_symlinks = pytest.mark.skipif(os.name == "nt", reason="creating symlinks needs a privilege on Windows")
 
@@ -304,14 +305,10 @@ def test_rules_that_cannot_be_understood_are_reported_and_kept(work, tmp_path, c
     assert allowed(p, "bash", command="ls")
     assert store.read_text() == content  # not overwritten by the grant
 
-    # and the program does not start: every deny rule would be gone in silence
-    monkeypatch.setattr(cli, "DEFAULT_STORE", store)
-    monkeypatch.setenv("OPENAI_API_KEY", "test")
-    monkeypatch.setattr(sys, "argv", ["minicoder", "-p", "hi", "--yes"])
-    with pytest.raises(SystemExit) as stop:
-        cli.main()
-    assert stop.value.code == 1
-    assert "Cannot use the permission rules" in capsys.readouterr().err
+    # and the engine does not start: every deny rule would be gone in silence
+    monkeypatch.setattr(start, "DEFAULT_STORE", store)
+    with pytest.raises(StartError, match="Cannot use the permission rules"):
+        build_agent(monkeypatch, MINICODER_MODE="full")
 
 
 def test_unusable_arguments_do_not_crash_the_check(work, tmp_path):
@@ -321,16 +318,6 @@ def test_unusable_arguments_do_not_crash_the_check(work, tmp_path):
             p.check(tool, {"file_path": value, "path": value, "command": value, "url": value})
             p.always_rule(tool, {"file_path": value, "path": value, "command": value, "url": value})
 
-
-def test_prompt_shows_the_rule_and_no_control_characters(monkeypatch, capsys):
-    monkeypatch.setattr(cli, "pt_prompt", lambda *a, **k: "a")
-    url = "https://example.com/" + "x" * 100
-    assert cli._ask_permission("web_fetch", {"url": url}, always="web_fetch:example.com") == "always"
-    shown = capsys.readouterr().out
-    assert url in shown and "web_fetch:example.com" in shown
-    cli._ask_permission("read_file", {"file_path": "/x\x1b[2K/y"}, outside=True)
-    shown = capsys.readouterr().out
-    assert "outside the working directory" in shown and "\x1b[2K" not in shown
 
 
 def test_checks_from_several_threads(work, tmp_path):

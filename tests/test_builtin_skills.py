@@ -32,13 +32,14 @@ def add(root, name, text="Do it.", header=""):
 
 def test_ours_are_short_and_say_when_to_use_them(builtin, tmp_path):
     loader = SkillLoader(str(tmp_path))
-    assert set(loader.skills) == {"commit", "init"}
+    assert set(loader.skills) == {"commit", "init", "skill-creator", "research", "office", "data-analysis"}
     for skill in [*loader.skills.values(), *scan_dir(EXAMPLES, "user")]:
         meta, body = parse_frontmatter(skill.path.read_text(encoding="utf-8"))
         assert len(body.splitlines()) <= 60 and _approx_tokens(body) <= 800, skill.name
         assert "allowed-tools" not in meta
         assert len(meta["description"]) <= skills_module.MAX_DESCRIPTION
-    assert loader.catalog() == ""  # only the user can start these, so the model is not told about them
+    # commit and init only the user can start, so the model is not told about them; the others are for any task (U6e)
+    assert [line.split(":")[0] for line in loader.catalog().splitlines()] == ["- data-analysis", "- office", "- research", "- skill-creator"]
     assert loader.load("commit").startswith("Error: only the user") and "git status" in loader.load("commit", by_user=True)
 
 

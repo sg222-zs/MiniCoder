@@ -1,18 +1,16 @@
 """Goal loop (改造 D): an independent judge decides whether the agent may stop."""
 
 import json
-import sys
 from typing import ClassVar
 
 import pytest
 
-from minicoder import Agent, Config, cli
+from minicoder import Agent, Config, start
 from minicoder.demo import ScriptedLLM
 from minicoder.goal import GoalController, GoalError, parse_verdict, transcript
 from minicoder.llm import LLMResponse, ToolCall
 from minicoder.tools.agent import AgentTool
 from minicoder.tools.base import Tool
-from tests.conftest import repl_with
 
 
 class RecordingLLM(ScriptedLLM):
@@ -22,7 +20,7 @@ class RecordingLLM(ScriptedLLM):
         super().__init__(script, model)
         self.calls = []
 
-    def chat(self, messages, tools=None, on_token=None, on_reasoning=None):
+    def chat(self, messages, tools=None, on_token=None, on_reasoning=None, max_tokens=None):
         self.calls.append({"messages": messages, "tools": tools})
         return super().chat(messages, tools, on_token, on_reasoning)
 
@@ -258,60 +256,13 @@ def test_config_goal_settings(monkeypatch):
 
 def test_new_goal_builds_a_judge_only_for_a_separate_model():
     config = Config(api_key="k", goal_max_blocks=4)
-    goal = cli._new_goal("c", config)
+    goal = start.new_goal("c", config)
     assert goal.judge_llm is None and goal.max_blocks == 4
 
     built = []
     config.judge_model = "judge-model"
-    goal = cli._new_goal("c", config, lambda **kw: built.append(kw) or "judge")
+    goal = start.new_goal("c", config, lambda **kw: built.append(kw) or "judge")
     assert goal.judge_llm == "judge" and built[0]["model"] == "judge-model"
-
-
-@pytest.mark.parametrize("script, code", [
-    ([say("done"), judge(True)], None),
-    ([say("done"), judge(False), say("done"), judge(False)], 2),
-    ([say("done"), judge(False, impossible=True)], 3),
-    ([say("done"), LLMResponse(content="not json")], 1),
-])
-def test_one_shot_exit_codes(script, code, capsys):
-    agent, _ = make_agent(script, max_blocks=1)
-    if code is None:
-        cli._run_once(agent, "go")
-    else:
-        with pytest.raises(SystemExit) as exc:
-            cli._run_once(agent, "go")
-        assert exc.value.code == code
-    err = capsys.readouterr().err
-    if code in (None, 2, 3):
-        assert "Goal" in err
-
-
-def test_cli_goal_flag_sets_the_goal(monkeypatch):
-    monkeypatch.setenv("MINICODER_API_KEY", "test-key")
-    monkeypatch.setattr(sys, "argv", ["minicoder", "-p", "fix it", "--goal", "pytest exits 0"])
-    monkeypatch.setattr(cli, "load_mcp_tools", list)
-    captured = {}
-    monkeypatch.setattr(cli, "_run_once", lambda agent, prompt: captured.setdefault("agent", agent))
-    cli.main()
-    goal = captured["agent"].goal
-    assert goal.condition == "pytest exits 0" and goal.judge_llm is None
-
-
-def test_repl_goal_commands(monkeypatch, capsys):
-    llm = RecordingLLM([say("working... done"), judge(True, "verified")])
-    agent = Agent(llm=llm, tools=[RunTests()])
-
-    repl_with(monkeypatch, agent, ["/goal", "/goal pytest exits 0", "/goal", "/goal clear", "/goal", "quit"])
-
-    out = capsys.readouterr()
-    assert out.out.count("No goal set") == 2
-    assert "Goal set: pytest exits 0" in out.out
-    assert "Goal (met): pytest exits 0" in out.out
-    assert "Goal cleared." in out.out
-    assert "Goal met: verified" in out.err
-    # setting the goal started the work right away
-    assert llm.calls[0]["messages"][-2]["content"] == "Work toward this goal until it is met: pytest exits 0"
-    assert agent.goal is None
 
 
 def test_on_verdict_sees_every_judgement():
@@ -322,8 +273,14 @@ def test_on_verdict_sees_every_judgement():
     assert seen == [("active", 1, "a"), ("met", 1, "b")]
 
 
-def test_cli_prints_blocked_checks(capsys):
-    agent, _ = make_agent([say("done"), judge(False, "no test output"), say("done"), judge(True)])
-    agent.goal = cli._new_goal("pytest exits 0", Config(api_key="k"))
-    cli._run_once(agent, "go")
-    assert "[goal check 1/5] not met: no test output" in capsys.readouterr().err
+def test_judge_knows_who_wrote_the_summary_and_notes():
+    from minicoder.context import ContextManager
+    from minicoder.notes import note
+
+    text = transcript([
+        {"role": "user", "content": ContextManager._SUMMARY_MARKER + "\npassed"},
+        {"role": "assistant", "content": ContextManager._SUMMARY_ACK},
+        note("memory", "details"), {"role": "user", "content": "verify"},
+    ])
+    assert text.startswith("ASSISTANT SUMMARY:") and "HARNESS NOTE:" in text
+    assert text.count("USER:") == 1 and text.endswith("USER:\nverify")

@@ -9,7 +9,11 @@
 export type Inline =
   | string
   | { type: "code"; text: string }
+  /** LaTeX. Drawn by the browser as MathML, see math.ts */
+  | { type: "math"; tex: string; display: boolean; source: string }
   | { type: "strong" | "del" | "em"; children: Inline[] }
+  | { type: "note"; label: string }
+  | { type: "break" }
   | { type: "link"; href: string; children: Inline[] }
   /** an address without a scheme. It may name a file of the project */
   | { type: "file"; path: string; children: Inline[]; source: string }
@@ -20,10 +24,17 @@ export type Block =
   | { type: "code"; text: string; language: string }
   | { type: "heading"; level: number; children: Inline[] }
   | { type: "rule" }
-  | { type: "quote"; blocks: Block[] }
+  /** a formula on lines of its own. Until it is closed it is shown as it was written */
+  | { type: "math"; tex: string; source: string; done: boolean }
+  /** kind: a GitHub alert, > [!NOTE] */
+  | { type: "quote"; blocks: Block[]; kind?: Alert }
   | { type: "list"; start: number | null; items: (Inline[] | Block[])[]; loose: boolean[] }
-  | { type: "table"; head: Inline[][]; rows: Inline[][][] }
+  | { type: "table"; head: Inline[][]; rows: Inline[][][]; align: Align[] }
+  | { type: "footnote"; label: string; children: Inline[] }
   | { type: "paragraph"; children: Inline[] };
+
+export type Align = "left" | "center" | "right" | null;
+export type Alert = "note" | "tip" | "important" | "warning" | "caution";
 
 const FENCE = /^ {0,3}(`{3,}|~{3,})\s*([\w+#.-]*)/;
 const ITEM = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/;
@@ -31,7 +42,11 @@ const TABLE_RULE = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
 const HEADING = /^#{1,6}\s/;
 const RULE = /^\s*([-*_])(\s*\1){2,}\s*$/;
 const QUOTE = /^\s{0,3}>/;
-const interrupts = (line: string) => [HEADING, RULE, QUOTE, FENCE, ITEM].some((p) => p.test(line));
+const ALERT = /^\[!(note|tip|important|warning|caution)\]\s*$/i;
+const FOOTNOTE = /^\[\^([^\]\s]+)\]:\s?(.*)$/;
+// $$ or \[ at the start of a line: a formula of its own
+const DISPLAY = /^ {0,3}(\$\$|\\\[)/;
+const interrupts = (line: string) => [HEADING, RULE, QUOTE, FENCE, ITEM, FOOTNOTE, DISPLAY].some((p) => p.test(line));
 const indent = (line: string) => line.length - line.trimStart().length;
 
 /** The top-level blocks with the text each was made from. A reply that grows
@@ -58,8 +73,14 @@ function next(lines: string[], at: number): [Block, number] {
     const code = [];
     // no closing fence: the rest is code, as it is while the reply streams in
     for (i++; i < lines.length && !lines[i]!.trim().startsWith(fence[1]!); i++) code.push(lines[i]!);
-    return [{ type: "code", text: code.join("\n"), language: fence[2]! }, Math.min(i + 1, lines.length)];
+    const end = Math.min(i + 1, lines.length);
+    if (fence[2]!.toLowerCase() === "math") {
+      return [{ type: "math", tex: code.join("\n"), source: lines.slice(at, end).join("\n"), done: i < lines.length }, end];
+    }
+    return [{ type: "code", text: code.join("\n"), language: fence[2]! }, end];
   }
+  const display = formula(lines, at);
+  if (display) return display;
   if (HEADING.test(line)) {
     const text = line.replace(/^#+\s+/, "").replace(/\s+#+\s*$/, "");
     return [{ type: "heading", level: Math.min(line.match(/^#+/)![0].length, 4), children: inline(text) }, at + 1];
@@ -68,7 +89,14 @@ function next(lines: string[], at: number): [Block, number] {
   if (QUOTE.test(line)) {
     const quoted = [];
     for (; i < lines.length && QUOTE.test(lines[i]!); i++) quoted.push(lines[i]!.replace(/^\s{0,3}>\s?/, ""));
-    return [{ type: "quote", blocks: blocks(quoted) }, i];
+    const kind = quoted[0]!.match(ALERT)?.[1]?.toLowerCase() as Alert | undefined;
+    return [{ type: "quote", blocks: blocks(kind ? quoted.slice(1) : quoted), ...(kind && { kind }) }, i];
+  }
+  const note = line.match(FOOTNOTE);
+  if (note) {
+    const words = [note[2]!];
+    for (i++; i < lines.length && lines[i]!.trim() && !interrupts(lines[i]!); i++) words.push(lines[i]!);
+    return [{ type: "footnote", label: note[1]!, children: inline(words.join("\n")) }, i];
   }
   if (ITEM.test(line)) return list(lines, at);
   if (line.includes("|") && TABLE_RULE.test(lines[at + 1] ?? "")) return table(lines, at);
@@ -105,40 +133,131 @@ function list(lines: string[], at: number): [Block, number] {
   return [node, i];
 }
 
-function table(lines: string[], at: number): [Block, number] {
-  const cells = (line: string) => line.trim().replace(/^\||\|$/g, "").split("|").map((c) => inline(c.trim()));
-  const rows = [];
-  let i = at + 2;
-  for (; i < lines.length && lines[i]!.includes("|"); i++) rows.push(cells(lines[i]!));
-  return [{ type: "table", head: cells(lines[at]!), rows }, i];
+/** $$ … $$ or \[ … \] on lines of their own. A formula has no blank line: at one
+ * before the end, or with words after the end, it was no formula but a paragraph. */
+function formula(lines: string[], at: number): [Block, number] | null {
+  const open = lines[at]!.match(DISPLAY)?.[1];
+  if (!open) return null;
+  const close = open === "$$" ? "$$" : "\\]";
+  const ends = (line: string) => line.indexOf(close) === line.trimEnd().length - 2;
+  let i = at;
+  const first = lines[at]!.trim().slice(2);
+  if (first.includes(close)) {
+    if (!ends(first)) return null;
+  } else {
+    for (i++; i < lines.length && lines[i]!.trim() && !lines[i]!.includes(close); i++);
+    if (i < lines.length && (!lines[i]!.trim() || !ends(lines[i]!))) return null;
+  }
+  const done = i < lines.length, source = lines.slice(at, i + 1).join("\n"), body = source.trim().slice(2);
+  return [{ type: "math", tex: (done ? body.slice(0, -2) : body).trim(), source, done }, Math.min(i + 1, lines.length)];
 }
 
-// code | link or image | bold | struck | italic | bare address
-const INLINE = /(`+)(.+?)\1(?!`)|!?\[([^[\]\n]*)\]\(([^()\s]*)\)|\*\*(.+?)\*\*|~~(.+?)~~|\*([^\s*][^*\n]*)\*|(https?:\/\/[^\s<>"'`，。；：！？、）】》]+)/s;
+function table(lines: string[], at: number): [Block, number] {
+  const rows = [];
+  let i = at + 2;
+  for (; i < lines.length && lines[i]!.includes("|"); i++) rows.push(cells(lines[i]!).map((c) => inline(c)));
+  const align = cells(lines[at + 1]!).map((c): Align => {
+    const left = c.startsWith(":"), right = c.endsWith(":");
+    return left && right ? "center" : right ? "right" : left ? "left" : null;
+  });
+  return [{ type: "table", head: cells(lines[at]!).map((c) => inline(c)), rows, align }, i];
+}
+
+/** The cells of a row. A | in code or written \| does not end one. */
+function cells(line: string): string[] {
+  const out = [];
+  let cell = "", tick = "";
+  const text = line.trim();
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (c === "`") {
+      let run = c;
+      while (text[i + 1] === "`") run += text[++i];
+      tick = !tick ? run : tick === run ? "" : tick;
+      cell += run;
+    } else if (c === "\\" && text[i + 1] === "|") {
+      cell += "|";
+      i++;
+    } else if (c === "|" && !tick) {
+      out.push(cell);
+      cell = "";
+    } else cell += c;
+  }
+  out.push(cell);
+  if (text.startsWith("|")) out.shift();
+  if (text.endsWith("|") && !text.endsWith("\\|") && out.length > 1) out.pop();
+  return out.map((c) => c.trim());
+}
+
+// At the same place, the one earlier in this list wins. Code and formulas come before the
+// rest, so that a * or _ in them stays as it is: $x*y*z$
+const PARTS = [
+  /(?<tick>`+)(?<code>.+?)\k<tick>(?!`)/,
+  /\$\$(?<display>[^$]+?)\$\$/,
+  /\\\[(?<bracket>[\s\S]+?)\\\]/,
+  /\\\((?<paren>[\s\S]+?)\\\)/,
+  // as Pandoc reads it: no space just inside either $, and no digit after the second, so
+  // "$5 to $10" stays text. Nor a letter, for $HOME/$USER
+  /\$(?<dollar>(?:\\.|[^\\$\s])(?:(?:\\.|[^\\$])*?(?:\\.|[^\\$\s]))?)\$(?![A-Za-z0-9])/,
+  /\\(?<escaped>[!-/:-@[-`{-~])/,
+  /\[\^(?<note>[^\]\s]+)\]/,
+  /!?\[(?<label>[^[\]\n]*)\]\((?<address>[^()\s]*)\)/,
+  /\*\*\*(?<both>[^\s*](?:.*?[^\s*])?)\*\*\*/,
+  /\*\*(?<strong>.+?)\*\*/,
+  /__(?<under2>[^\s_](?:.*?[^\s_])?)__(?![A-Za-z0-9])/,
+  /~~(?<del>.+?)~~/,
+  /\*(?<em>[^\s*][^*\n]*)\*/,
+  /_(?<under>[^\s_](?:[^_\n]*?[^\s_])?)_(?![A-Za-z0-9])/,
+  /<[Bb][Rr]\s*\/?>/, // the only tag that is read. In a table it is the only way to break a line
+  /(?<url>https?:\/\/[^\s<>"'`，。；：！？、）】》]+)/,
+];
+const INLINE = new RegExp(PARTS.map((p) => p.source).join("|"), "s");
+const WORD = /[A-Za-z0-9]/;
 
 const PICTURE = /^(?![a-z][a-z\d+.-]+:).+\.(png|jpe?g|gif|webp|svg)$/i;
 
 export function inline(text: string): Inline[] {
   const out: Inline[] = [];
+  let before = ""; // the character before text
   while (text) {
     const m = text.match(INLINE);
     if (!m) break;
-    if (m.index) out.push(text.slice(0, m.index));
-    text = text.slice(m.index! + m[0].length);
-    if (m[1]) out.push({ type: "code", text: m[2]! });
-    else if (m[0].startsWith("!") && PICTURE.test(m[4] ?? "")) out.push({ type: "picture", path: decoded(m[4]!), caption: m[3]! });
-    else if (m[4] !== undefined) out.push(link(m[4], inline(m[3] || m[4]), m[0]));
-    else if (m[5]) out.push({ type: "strong", children: inline(m[5]) });
-    else if (m[6]) out.push({ type: "del", children: inline(m[6]) });
-    else if (m[7]) out.push({ type: "em", children: inline(m[7]) });
-    else {
-      const address = m[8]!.replace(/[.,;:!?)\]]+$/, "");
-      out.push(link(address, [address], address));
-      text = m[8]!.slice(address.length) + text;
+    const g = m.groups!, at = m.index!;
+    // snake_case: an _ inside a word is no emphasis
+    if ((g.under !== undefined || g.under2 !== undefined) && WORD.test(at ? text[at - 1]! : before)) {
+      const run = at + m[0].match(/^_+/)![0].length;
+      out.push(text.slice(0, run));
+      before = "_";
+      text = text.slice(run);
+      continue;
     }
+    if (at) out.push(text.slice(0, at));
+    text = text.slice(at + m[0].length);
+    before = m[0].at(-1)!;
+    if (g.code !== undefined) out.push({ type: "code", text: g.code });
+    else if (g.display !== undefined || g.bracket !== undefined) out.push({ type: "math", tex: (g.display ?? g.bracket)!.trim(), display: true, source: m[0] });
+    else if (g.paren !== undefined || g.dollar !== undefined) out.push({ type: "math", tex: (g.paren ?? g.dollar)!.trim(), display: false, source: m[0] });
+    else if (g.escaped !== undefined) out.push(g.escaped);
+    else if (g.note !== undefined) out.push({ type: "note", label: g.note });
+    else if (m[0].startsWith("!") && PICTURE.test(g.address ?? "")) out.push({ type: "picture", path: decoded(g.address!), caption: g.label! });
+    else if (g.address !== undefined) out.push(link(g.address, inline(g.label || g.address), m[0]));
+    else if (g.both !== undefined) out.push({ type: "strong", children: [{ type: "em", children: inline(g.both) }] });
+    else if (g.strong !== undefined || g.under2 !== undefined) out.push({ type: "strong", children: inline((g.strong ?? g.under2)!) });
+    else if (g.del !== undefined) out.push({ type: "del", children: inline(g.del) });
+    else if (g.em !== undefined || g.under !== undefined) out.push({ type: "em", children: inline((g.em ?? g.under)!) });
+    else if (g.url !== undefined) {
+      const address = g.url.replace(/[.,;:!?)\]]+$/, "");
+      out.push(link(address, [address], address));
+      text = g.url.slice(address.length) + text;
+    } else out.push({ type: "break" });
   }
   if (text) out.push(text);
-  return out;
+  // escapes leave strings next to each other
+  return out.reduce<Inline[]>((all, node) => {
+    if (typeof node === "string" && typeof all.at(-1) === "string") all[all.length - 1] += node;
+    else all.push(node);
+    return all;
+  }, []);
 }
 
 // Images of other servers become links too: loading one tells its server whatever the address says.

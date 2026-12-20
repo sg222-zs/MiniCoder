@@ -6,6 +6,7 @@ from typing import ClassVar
 from ..attachments import ToolResult, open_image
 from ..context import _approx_tokens, shorten
 from .base import Tool
+from .edit import saw
 
 MAX_TOKENS = 24_000  # of one call, a little less than any result may have (outputs.py)
 
@@ -52,6 +53,7 @@ class ReadFileTool(Tool):
             if self._images is not None and (image := open_image(p, self._images)) is not None:
                 return ToolResult(f"[Image: {image['name']}]", [image])
             text = p.read_text(encoding="utf-8", errors="replace")
+            saw(p)
             lines = text.splitlines()
             total = len(lines)
 

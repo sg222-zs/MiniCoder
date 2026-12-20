@@ -1,4 +1,4 @@
-"""minicoder --serve (改造 I): the protocol, approvals and interrupts."""
+"""The engine process (改造 I, minicoder.start since U14): the protocol, approvals and interrupts."""
 
 import http.server
 import json
@@ -141,7 +141,8 @@ def bash_calls(*commands):
 def test_messages_run_in_order_and_end_of_stdin_lets_them_finish():
     def client(c):
         c.say("one")
-        c.say("two")
+        c.wait("turn_finished")
+        c.say("two")  # the end of stdin follows at once: the turn still runs
 
     _, events = serve([LLMResponse(content="1"), LLMResponse(content="2")], client)
     assert events[0]["type"] == "ready"
@@ -166,7 +167,8 @@ def test_bad_commands_are_reported_and_survived():
         c.say()
 
     _, events = serve([LLMResponse(content="alive")], client)
-    assert len([e for e in events if e["type"] == "error"]) == len(bad)
+    # a message that cannot be a message is refused with an id, so that the client knows which
+    assert len([e for e in events if e["type"] in ("error", "message_refused")]) == len(bad)
     assert statuses(events) == ["done"]
 
 
@@ -342,7 +344,7 @@ def test_interrupt_kills_the_running_command_and_its_children(count, tmp_path):
 class _SlowLLM(ScriptedLLM):
     """Streams for a long time when the script says SLOW."""
 
-    def chat(self, messages, tools=None, on_token=None, on_reasoning=None):
+    def chat(self, messages, tools=None, on_token=None, on_reasoning=None, max_tokens=None):
         if self._turns and self._turns[0] == "SLOW":
             self._turns.pop(0)
             for _ in range(500):
@@ -371,7 +373,7 @@ def _team(*tasks):
 class _TeamLLM(_SlowLLM):
     """The main agent plays the script; each sub-agent asks for bash, or streams."""
 
-    def chat(self, messages, tools=None, on_token=None, on_reasoning=None):
+    def chat(self, messages, tools=None, on_token=None, on_reasoning=None, max_tokens=None):
         text = messages[1]["content"]
         if "worker-bash" in text:
             return calls("bash")
@@ -498,16 +500,16 @@ class _FakeAPI(http.server.BaseHTTPRequestHandler):
 
 @pytest.fixture
 def process(tmp_path):
-    """start(replies, *argv, **env) -> (Popen, Client) of a real minicoder --serve."""
+    """start(replies, *argv, **env) -> (Popen, Client) of a real engine process."""
     api = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeAPI)
     threading.Thread(target=api.serve_forever, daemon=True).start()
     started = []
 
     def start(replies, *argv, **env):
         api.replies = list(replies)
-        clean = {k: v for k, v in os.environ.items() if not k.startswith(("MINICODER_", "OPENAI_"))}
+        clean = {k: v for k, v in os.environ.items() if not k.startswith(("MINICODER_", "OPENAI_"))} | {"MINICODER_BROWSER_WINDOW": "0"}
         proc = subprocess.Popen(
-            [sys.executable, "-m", "minicoder", "--serve", *argv], cwd=tmp_path,
+            [sys.executable, "-c", "from minicoder.start import main; main()", *argv], cwd=tmp_path,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env={**clean, "HOME": str(tmp_path / "home"), "USERPROFILE": str(tmp_path / "home"), "PYTHONPATH": str(Path(__file__).parent.parent),
                  "OPENAI_API_KEY": "test", "OPENAI_BASE_URL": f"http://127.0.0.1:{api.server_port}/v1", **env},
@@ -527,11 +529,11 @@ def process(tmp_path):
 
 def test_process_keeps_stdin_and_stdout_for_the_protocol(process):
     # `cat` without a file reads stdin: it must see the end of it, not our next message
-    proc, client = process([[("bash", {"command": "cat; echo to-stdout; echo to-stderr >&2"})], "ok"], "--yes")
+    proc, client = process([[("bash", {"command": "cat; echo to-stdout; echo to-stderr >&2"})], "ok"], MINICODER_MODE="full")
     client.say()
     client.wait("turn_finished")
     result = next(e for e in client.events if e["type"] == "tool_finished")
-    assert result["result"] == "to-stdout\n\n[stderr]\nto-stderr"
+    assert result["result"] == "to-stdout\nto-stderr"  # one after the other, as in a terminal: the page shows it as it comes
     assert client.events[-1]["usage"]["prompt_tokens"] == 20
     client.send("shutdown")  # stdin stays open, the process must still exit cleanly
     client.drain()
@@ -539,25 +541,38 @@ def test_process_keeps_stdin_and_stdout_for_the_protocol(process):
     assert proc.stderr.read() == b""
 
 
+def test_engine_does_not_pass_model_keys_to_commands(process):
+    command = 'if [ -n "$MINICODER_API_KEY$OPENAI_API_KEY$DEEPSEEK_API_KEY" ]; then echo inherited; else echo clean; fi'
+    proc, client = process([[("bash", {"command": command})], "ok"], MINICODER_MODE="full", MINICODER_SANDBOX="off",
+                           MINICODER_API_KEY="fake-one", DEEPSEEK_API_KEY="fake-two")
+    client.say()
+    assert client.wait("tool_finished")["result"] == "clean"
+    assert client.wait("turn_finished")["status"] == "done"
+    client.send("shutdown")
+    assert proc.wait(10) == 0
+
+
 def test_process_saves_every_turn_and_resumes(process, tmp_path):
     proc, client = process(["first", "second"], MINICODER_AUTOSAVE="1")
     session_id = client.wait("ready")["session_id"]
     path = tmp_path / "home" / ".minicoder" / "sessions" / f"{session_id}.json"
     client.say("one")
+    client.wait("turn_finished")
     client.say("two")
     proc.stdin.close()
     client.drain()
     assert proc.wait(10) == 0
-    assert [m["content"] for m in json.loads(path.read_text())["messages"]] == ["one", "first", "two", "second"]
+    saved = [m["content"] for m in json.loads(path.read_text())["messages"]]
+    assert [m for m in saved if not m.startswith("<harness-note")] == ["one", "first", "two", "second"]
     assert len(list(path.parent.iterdir())) == 1
 
     proc, client = process(["third"], "--resume", session_id, MINICODER_AUTOSAVE="1")
     ready = client.wait("ready")
-    assert (ready["session_id"], ready["messages"]) == (session_id, 4)
+    assert (ready["session_id"], ready["messages"]) == (session_id, 5)  # with the note whether memory is on
     client.say("three")
     proc.stdin.close()
     client.drain()
-    assert len(json.loads(path.read_text())["messages"]) == 6
+    assert len(json.loads(path.read_text())["messages"]) == 7  # that note is not said again
 
 
 @posix_signals
@@ -595,7 +610,7 @@ def test_a_signal_that_does_not_wake_the_main_thread(signum, code, waits_for, tm
 
 @posix_signals
 def test_process_sigint_stops_only_the_running_turn(process):
-    proc, client = process([[("bash", {"command": "sleep 30"})], "fine"], "--yes")
+    proc, client = process([[("bash", {"command": "sleep 30"})], "fine"], MINICODER_MODE="full")
     client.say("one")
     client.wait("tool_started")
     time.sleep(0.3)

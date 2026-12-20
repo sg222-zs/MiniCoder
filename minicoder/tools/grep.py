@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import ClassVar
 
 from .. import docsearch
+from ..attachments import failed
 from .base import Tool, keep_visible, quote_untrusted
 
 # skip these dirs to avoid noise
@@ -50,11 +51,11 @@ class GrepTool(Tool):
         try:
             regex = re.compile(pattern)
         except re.error as e:
-            return f"Invalid regex: {e}"
+            return failed(f"Invalid regex: {e}")
 
         base = Path(path).expanduser().resolve()
         if not base.exists():
-            return f"Error: {path} not found"
+            return failed(f"Error: {path} not found")
 
         note = ""
         if base.is_file():

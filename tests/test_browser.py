@@ -5,9 +5,11 @@ import http.server
 import json
 import os
 import re
+import socket
 import subprocess
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -42,10 +44,23 @@ PAGES = {
         <a href="/hop">Hop</a> <a href="/file.zip" download>Load</a>
         <div style="position:relative"><button>Under</button><div id=veil style="position:absolute;inset:0;background:#0008">Cookies?</div></div>
         <script>setTimeout(() => fetch('/slow').then(r => r.text()).then(t => document.body.append(t)), 50)</script>""",
+    "/first-paint": "<body style=background:lime>First visit</body>",
     "/next": "<title>Next</title><h2>Second page</h2><p>Hello</p>",
     "/slow": "late text",
     "/inner": "<button onclick=\"this.textContent='Pressed'\">Inside</button>",
     "/frames": "<h1>Outer</h1><div style='height:90px'></div><iframe src='/inner' title=same></iframe><iframe src='http://other.test:PORT/inner' title=foreign></iframe>",
+    "/later": "<title>Later</title><p>Wait</p><script>setTimeout(() => document.body.append('Ready now'), 1500)</script>",
+    # wrong only where it is narrow, like many layouts
+    "/phone": "<meta name=viewport content='width=device-width'><title>Phone</title><style>#bug{display:none}"
+              "@media (max-width: 600px){#bug{display:block}}</style><p id=bug>Menu overlaps the cart</p><p>Shop</p>",
+    "/upload": "<title>Upload</title><label>Photo <input type=file id=f onchange=\"o.textContent='Got '+this.files[0].name\"></label><p id=o></p>",
+    "/denied": "<title>403 Forbidden</title><h1>Forbidden</h1>",
+    "/risk": "<title>安全限制</title><h1>安全限制</h1><p>当前网络存在风险，请切换可靠网络后重试</p><p>300012</p>",
+    "/responsive": "<h1>Preview</h1><script>matchMedia('(max-width: 650px)').onchange = () => location.reload()</script>",
+    "/file.zip": "zip zip",
+    "/login": "<title>Log in</title><form action=/next><input name=email placeholder=Email><input name=pw type=password aria-label=Password>"
+              "<button>Go</button></form>",
+    "/signin": "<title>Sign in</title><h1>Sign in to continue</h1><input aria-label=Email><input type=password aria-label=Password>",
     "/long": "<title>Long</title>" + "".join(f"<p>line {i} {'x' * 60}</p>" for i in range(600)) + "<button>The end</button>",
 }
 
@@ -60,9 +75,9 @@ class Site(http.server.BaseHTTPRequestHandler):
             return
         if self.path == "/slow":
             time.sleep(0.3)
-        page = PAGES.get(self.path)
-        self.send_response(200 if page else 404)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        page = PAGES.get(self.path.split("?")[0])
+        self.send_response(403 if self.path == "/denied" else 200 if page else 404)
+        self.send_header("Content-Type", "application/zip" if self.path.endswith(".zip") else "text/html; charset=utf-8")
         self.end_headers()
         self.wfile.write((page or "").replace("PORT", str(self.server.server_port)).encode())
 
@@ -148,6 +163,18 @@ def test_acting_shows_only_what_is_new(user):
 
 
 @real
+def test_fill_types_several_fields_in_one_call(user):
+    user("open", url=user.at + "/")
+    amount, day = user.ref("Amount"), user.ref("Day")
+    said = user("act", action="fill", fields=[{"ref": amount, "text": "4"}, {"ref": day, "text": "2026-12-31"}])
+    assert "= '4'" in said and "2026-12-31" in said and f'"filled":["{amount}","{day}"]' in said
+    said = user("act", action="fill", fields=[{"ref": amount, "text": "6"}, {"ref": "e999", "text": "x"}])
+    assert f'"filled":["{amount}"]' in said and "stopped at e999" in said
+    assert "fields go with action=fill" in user("act", action="type", ref=amount, text="1", fields=[{"ref": amount, "text": "2"}])
+    assert "fill needs fields" in user("act", action="fill", fields=[])
+    assert "fill takes only" in user("act", action="fill", fields=[{"ref": amount, "text": "2"}], submit=True)
+
+@real
 def test_what_cannot_be_clicked_says_why(user):
     user("open", url=user.at + "/")
     assert "disabled" in user.act("click", "Off")
@@ -165,7 +192,13 @@ def test_pages_forth_and_back(user):
     assert "no page in that direction" in user("act", action="forward")
     user("open", url=user.at + "/")
     said = user.act("click", "Window")  # target=_blank
-    assert "Second page" in said and "opened in this tab instead" in said and "tab 1" not in said  # one tab needs no number
+    assert "new_tabs" in said and "Cart" in user("read", tab=1)
+    assert "Second page" in user("read", tab=2)
+    assert "Next" in user.act("tabs")
+    user.act("switch_tab", tab=2)
+    assert "Second page" in user("read")
+    user.act("close_tab")
+    assert "Cart" in user("read")
 
 
 @real
@@ -224,20 +257,38 @@ def test_an_action_is_only_for_the_site_it_was_allowed_on(user, started, request
 
 
 @real
-def test_dialogs_do_not_hold_anything_up(user):
+def test_sensitive_actions_require_one_confirmation(user, started, request):
     user("open", url=user.at + "/")
-    said = user.act("click", "Delete")
-    assert "Really?" in said and "dismissed" in said
-    said = user.act("click", "Delete", accept_dialogs=True)
-    assert "accepted" in said and "\ngone\n" in said
+    assert "awaiting_approval" in user.act("click", "Delete")
+    owner = request.node.name
+    started.hand_over = True
+    try:
+        for deny in (True, False):
+            def answer(deny=deny):
+                for _ in range(200):
+                    waiting = started.state(owner)["waiting"]
+                    if waiting:
+                        started.resume(owner, stopped=deny, approval=waiting["approval"])
+                        return
+                    time.sleep(.01)
+                started.resume(owner, stopped=True)
+            thread = threading.Thread(target=answer)
+            thread.start()
+            said = user.act("click", "Delete")
+            thread.join()
+            if deny:
+                assert "denied" in said and "gone" not in user("read")
+            else:
+                assert "accepted" in said and "gone" in said
+    finally:
+        started.hand_over = False
 
 
 @real
-def test_passwords_are_for_the_user(user, site):
-    user("open", url=user.at + "/")
-    assert "Error" not in user.act("type", "Secret", text="test")  # their own project
+def test_a_password_the_user_has_given_goes_into_a_website(user, site):
     user("open", url=f"http://shop.test:{site.server_port}/")
-    assert "ask the user to sign in" in user.act("type", "Secret", text="x")
+    said = user.act("type", "Secret", text="hunter2")
+    assert "Error" not in said and "hunter2" not in said + user("read")
 
 
 @real
@@ -283,7 +334,12 @@ def test_a_picture(user):
 def test_addresses_that_are_not_for_it(user):
     for bad in ("file:///etc/passwd", "chrome://settings", "javascript:alert(1)", "nonsense"):
         assert "Error" in user("open", url=bad)
-    assert "Is the server running" in user("open", url="http://localhost:1/")
+    with socket.socket() as free:  # nothing listens there once it is closed
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    said = user("open", url=f"http://localhost:{port}/")
+    assert "nothing answers" in said and "Is the server running" in said
+    assert "do not open this port" in user("open", url="http://localhost:1/")
     assert "Error: no page is open" in User(Browser(), None, "x")("read")
 
 
@@ -386,6 +442,14 @@ def test_the_reviewer_hears_what_would_be_clicked(tmp_path):
     assert (facts["page"], facts["element"]) == ("https://docs.example.com/x", "button 'Buy'")
 
 
+def test_the_reviewer_hears_every_field_of_a_fill(tmp_path):
+    p = permission(tmp_path, mode="auto")
+    p.browser._refs[None]["e2"] = "textbox 'Card'"
+    p.reviewer = Judge("block")
+    assert "because block" in p.check("browser_act", {"action": "fill", "fields": [{"ref": "e2", "text": "1"}, {"ref": "e1", "text": "x"}]})
+    facts = p.reviewer.seen[0][3]
+    assert facts["page"] == "https://docs.example.com/x" and facts["elements"] == ["textbox 'Card'", "button 'Buy'"]
+
 def test_one_page_means_one_after_the_other(tmp_path):
     order = []
 
@@ -440,6 +504,44 @@ def test_tools_of_a_conversation_use_the_browser_of_the_host(home, repo, script,
 
 
 # -- the panel --------------------------------------------------------------------------------------
+
+
+@real
+def test_first_address_paints_without_a_second_visit(site):
+    browser = Browser()
+    try:
+        url = f"http://localhost:{site.server_port}/first-paint"
+        browser.visit("first", url, 0)
+        tab = browser.tab("first")
+        eyes = Eyes(tab)
+        eyes.until(lambda: eyes.pictures and _color(tab, eyes.pictures[-1]["data"])[1] > 200
+                   and _color(tab, eyes.pictures[-1]["data"])[0] < 60)
+        assert site.seen.count(("localhost", "/first-paint")) == 1
+    finally:
+        browser.close()
+
+
+@real
+def test_pause_preserves_responsive_page(user, started, request, site):
+    user("open", url=user.at + "/next")
+    tab = started.tab(request.node.name)
+    eyes = Eyes(tab)
+    eyes.until(lambda: eyes.pictures)
+    user("open", url=user.at + "/responsive")
+    tab.unwatch(eyes)
+    width = tab._chrome.call("Page.getLayoutMetrics", tab.session)["cssLayoutViewport"]["clientWidth"]
+    assert width == 600
+    eyes = Eyes(tab)
+    eyes.until(lambda: eyes.pictures)
+    assert site.seen.count(("localhost", "/responsive")) == 1
+
+
+@real
+def test_network_restriction_is_not_a_login(user):
+    url = user.at.replace("localhost", "other.test") + "/risk"
+    assert "site_access_restricted" in user("open", url=url)
+    assert "site_access_restricted" in user("read")
+    assert "site_access_restricted" not in user("open", url=user.at + "/risk")
 
 
 class Eyes:
@@ -657,3 +759,243 @@ def test_no_more_than_thirty_pictures_a_second(user, eyes):
     before = len(eyes.pictures)
     time.sleep(2)
     assert 20 < len(eyes.pictures) - before < 70
+
+
+# -- U9: waiting, sizes, files, and what only the user should do --------------------------------------
+
+
+@real
+def test_wait_for_what_comes_later(user):
+    user("open", url=user.at + "/later")
+    assert "Ready now" in user.act("wait", text="ready now")
+    assert "has not appeared within" in user.act("wait", text="Never there")
+
+
+@real
+def test_a_phone_sees_what_a_computer_does_not(user):
+    assert "Menu overlaps" not in user("open", url=user.at + "/phone")
+    assert "Menu overlaps" in user.act("resize", text="mobile")
+    assert "Menu overlaps" not in user.act("resize", text="desktop") + user("read")
+    assert "mobile, tablet, desktop" in user.act("resize", text="huge")
+
+
+@real
+def test_upload_only_files_of_the_project(user, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "cat.jpg").write_bytes(b"not really a picture")
+    user("open", url=user.at + "/upload")
+    assert "Got cat.jpg" in user.act("upload", "Photo", text=str(tmp_path / "cat.jpg"))
+    assert "not in the project" in user.act("upload", "Photo", text=str(Path.home() / ".bashrc"))
+    assert "no file" in user.act("upload", "Photo", text=str(tmp_path / "gone.jpg"))
+
+
+@real
+def test_why_a_page_is_wrong(user, site):
+    said = user("open", url=user.at + "/denied")
+    assert "HTTP 403" in said and "handoff" in said
+    other = f"http://other.test:{site.server_port}"
+    assert "may want a login" in user("open", url=other + "/signin")
+    assert "may want a login" not in user("open", url=user.at + "/signin")  # a project of the user's own
+
+
+@real
+def test_the_user_takes_over_and_the_model_goes_on(user, started):
+    user("open", url=user.at + "/")
+    assert "nobody can take over" in user.act("handoff", text="Log in")
+    started.hand_over = True
+    try:
+        owner = next(name for name, shelf in started._shelves.items() if shelf.tabs and name.startswith("test_the_user"))
+        seen = []
+        def answer():
+            while started._shelves[owner].waiting is None:
+                time.sleep(0.05)
+            seen.append(started.state(owner)["waiting"])
+            started.resume(owner)
+        threading.Thread(target=answer, daemon=True).start()
+        said = user.act("handoff", text="Log in to the shop")
+        assert "The user says they are done" in said and "Cart" in said
+        assert seen[0]["reason"] == "Log in to the shop" and started.state(owner)["waiting"] is None
+        threading.Thread(target=lambda: (time.sleep(0.3), started.resume(owner, stopped=True)), daemon=True).start()
+        assert "stopped this" in user.act("handoff", text="Again")
+    finally:
+        started.hand_over = False
+
+
+@real
+def test_downloads_are_for_the_user(user, started, tmp_path):
+    user("open", url=user.at + "/")
+    said = user.act("click", "Load")
+    assert "Downloads are for the user" in said and "file.zip" in said
+    owner = next(name for name, shelf in started._shelves.items() if shelf.tabs and name.startswith("test_downloads"))
+    started._folder = lambda name: str(tmp_path)
+    try:
+        started.tab(owner).go("open", user.at + "/file.zip")  # the address field of the panel
+        for _ in range(100):
+            if started.state(owner)["downloaded"]:
+                break
+            time.sleep(0.05)
+        assert started.state(owner)["downloaded"] == [str(tmp_path / "downloads" / "file.zip")]
+        assert (tmp_path / "downloads" / "file.zip").read_text() == "zip zip"
+    finally:
+        started._folder = lambda name: None
+
+
+@real
+def test_after_a_login_it_goes_on_by_itself(user, started):
+    user("open", url=user.at + "/signin")
+    started.hand_over = True
+    try:
+        owner = next(name for name, shelf in started._shelves.items() if shelf.tabs and name.startswith("test_after_a_login"))
+        def log_in():
+            while started._shelves[owner].waiting is None:
+                time.sleep(0.05)
+            assert started._shelves[owner].waiting["auto"] is True
+            time.sleep(1.5)
+            started.tab(owner).go("open", user.at + "/next")  # what the login leads to
+        threading.Thread(target=log_in, daemon=True).start()
+        began = time.monotonic()
+        said = user.act("handoff", text="Log in")
+        assert "does not ask for a login" in said and "Second page" in said
+        assert time.monotonic() - began < 10
+    finally:
+        started.hand_over = False
+
+
+def test_no_window_unless_wanted(monkeypatch):
+    monkeypatch.delenv("MINICODER_BROWSER_WINDOW", raising=False)
+    assert chrome.windowed() is False and chrome.windowed(True) is True
+    monkeypatch.setenv("MINICODER_BROWSER_WINDOW", "0")
+    assert chrome.windowed(True) is False
+    monkeypatch.setenv("MINICODER_BROWSER_WINDOW", "1")
+    assert chrome.windowed() is True
+
+
+
+
+@real
+def test_the_model_logs_in_with_what_the_user_has_told_it(user):
+    user("open", url=user.at + "/login")
+    user.act("type", "Email", text="me@example.com")
+    said = user.act("type", "Password", text="s3cret-PW", submit=True)
+    assert "Second page" in said and "s3cret-PW" not in said and "pw=••••" in said  # this form sends it in the address
+    assert "s3cret-PW" not in user("read")
+
+@real
+def test_read_scope_and_ref_relocation(user, started, request):
+    user("open", url=user.at + "/")
+    tab = started.tab(request.node.name)
+    ref = user.ref("Add up")
+    def js(code):
+        return tab._chrome.call("Runtime.evaluate", tab.session, expression=code)["result"].get("value")
+    html = js("document.body.innerHTML")
+    assert "Cart" not in user("read", ref=ref)
+    assert "StaticText" in user("read", mode="full")
+    assert html == js("document.body.innerHTML")
+    js("let b=document.querySelector('button'); b.replaceWith(b.cloneNode(true))")
+    assert "Sum 9" in user("act", action="click", ref=ref)
+    js("document.body.append(b.cloneNode(true))")
+    assert "ambiguous_ref" in user("act", action="click", ref=ref)
+    assert "stale_snapshot" in user("act", action="click", ref=ref, snapshot_id="wrong")
+
+
+def test_network_idle_after_click_ignores_earlier_idle_time(monkeypatch):
+    from types import SimpleNamespace
+
+    from minicoder.browser import tab
+
+    page = SimpleNamespace(manual=False, _loading=False, _requests={}, _last=1.0)
+    clock = SimpleNamespace(now=10.0)
+
+    def tick(seconds):
+        clock.now += seconds
+        if clock.now < 10.15:
+            page._requests["fetch"] = "/missing"
+        elif page._requests:
+            page._requests.clear()
+            page._last = clock.now
+
+    monkeypatch.setattr(tab, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=tick))
+    tab.Tab._wait_for(page, {"network_idle": True}, 1000, "")
+    assert clock.now == 10.0  # an explicit wait on an already idle page
+    tab.Tab._wait_for(page, {"network_idle": True}, 1000, "", after_action=True)
+    assert page._last > 10 and clock.now - page._last >= tab.QUIET
+
+
+@real
+def test_action_receipts_wait_and_breaker(user, started, request):
+    user("open", url=user.at + "/")
+    said = user.act("click", "Fail", wait_for={"network_idle": True})
+    assert "broken 42" in said and "404" in said
+    assert "errors" not in user.act("click", "Add up", wait_for={"text": "Sum 9"})
+    for _ in range(2):
+        assert "no_effect_detected" not in user.act("click", "Add up")
+    assert "no_effect_detected" in user.act("click", "Add up")
+    ref = user.ref("Add up")
+    assert "wait_timeout" in user.act("wait", wait_for={"ref": ref, "state": "hidden"}, timeout_ms=100)
+    assert "Error:" not in user.act("wait", wait_for={"ref": ref, "state": "visible"})
+    started.control(request.node.name, True)
+    assert "user in control" in user.act("click", "Next")
+    started.control(request.node.name, False)
+    assert "url_changed" in user.act("click", "Next", wait_for={"url_changed": True})
+
+
+desktop = pytest.mark.skipif(os.name != "nt" and not (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")), reason="desktop integration")
+
+
+@desktop
+@real
+def test_desktop_browser_modes(site, tmp_path, monkeypatch):
+    from minicoder.host import settings
+    monkeypatch.delenv("MINICODER_BROWSER_WINDOW", raising=False)
+    monkeypatch.setattr(settings, "FILE", tmp_path / "settings.json")
+    browser = Browser(tmp_path / "profile", window=lambda: settings.read()["browser_window"])
+    try:
+        for external in [False, True, False]:
+            settings.save({"browser_window": external})
+            browser.visit("s", f"http://localhost:{site.server_port}/next")
+            tab = browser.tab("s")
+            tab._settle(3)
+            assert browser.state("s")["window"] is external
+            if external:
+                assert tab._chrome.call("Browser.getWindowForTarget", targetId=tab.target)["bounds"]["windowState"] == "normal"
+            else:
+                eyes = Eyes(tab)
+                eyes.until(lambda eyes=eyes: eyes.pictures)
+                with pytest.raises(BrowserError):
+                    browser.reveal("s")
+            browser.close_tab("s")
+    finally:
+        browser.close()
+
+
+@real
+def test_repeated_rerenders_keep_only_recent_relocation_history(user, started, request):
+    from minicoder.browser.tab import MAX_STALE
+
+    user("open", url=user.at + "/inner")
+    tab = started.tab(request.node.name)
+    oldest = user.ref("Inside")
+    for _ in range(5):
+        recent = user.ref("Inside")
+        tab._chrome.call("Runtime.evaluate", tab.session, expression=(
+            "document.body.innerHTML = '<button>Inside</button>' + '<button>Other</button>'.repeat(80)"))
+        user("read")
+    assert len(tab._refs) == 81
+    assert len(tab._identity) <= 81 + MAX_STALE
+    assert "stale_ref" in user("act", action="click", ref=oldest)
+    assert "Nothing new" in user("act", action="click", ref=recent)
+
+
+@real
+def test_research_stays_in_background_until_interaction(user, site, started, request):
+    owner = request.node.name
+    user("open", url=f"http://shop.test:{site.server_port}/")
+    assert started.state(owner)["present"] == 0
+    user("read")
+    assert started.state(owner)["present"] == 0
+    user.act("click", "Add up")
+    assert started.state(owner)["present"] == 1
+    user.act("click", "Add up")
+    assert started.state(owner)["present"] == 1
+    user("open", url=user.at + "/next")
+    assert started.state(owner)["present"] == 2

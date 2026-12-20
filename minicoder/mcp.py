@@ -1,8 +1,14 @@
 """MCP tools, text resources, and prompt templates over stdio and Streamable HTTP endpoints.
 
-Servers are configured in ~/.minicoder/mcp.json:
+Servers are configured in ~/.minicoder/mcp.json, and for one project in the .mcp.json at
+its root, which Claude Code reads too. Of two with the same name the project's wins:
 
     {"mcpServers": {"fs": {"command": "npx", "args": ["-y", "some-fs-server", "/tmp"]}}}
+
+More that a server may say (U6e): "enabled": false keeps it without starting it,
+"disabled_tools": [...] leaves those of its tools out, "alwaysLoad": true sends its tools
+with every request even where tools are loaded on demand. A project's file comes with the
+repository, so its servers start only once the user has agreed to that content, see trust.py.
 
 Command entries spawn a subprocess speaking JSON-RPC 2.0 over stdin/stdout;
 URL entries use mcp_http. Startup discovers tools and optional resource or prompt support.
@@ -21,12 +27,13 @@ import threading
 import time
 from pathlib import Path
 
-from . import __version__
+from . import __version__, trust
 from .tools.base import Tool
 
 log = logging.getLogger(__name__)
 
 CONFIG_FILE = Path.home() / ".minicoder" / "mcp.json"
+PROJECT_FILE = ".mcp.json"  # at the root of the project
 PROTOCOL_VERSION = "2025-06-18"
 INIT_TIMEOUT = 15  # seconds for initialize + tools/list at startup
 CALL_TIMEOUT = 60  # seconds for one tools/call
@@ -377,34 +384,185 @@ class MCPPromptTool(Tool):
 
 
 _live_clients: list[MCPClient] = []
+_servers: dict[str, dict] = {}  # name -> what status() says of it
 
 
-def load_mcp_tools(path: Path = CONFIG_FILE) -> list[Tool]:
-    """Start the configured servers and return their tools. A missing file
-    means no MCP; a broken file or a server that won't start gets one clear
-    warning and the agent carries on with whatever loaded."""
+def read_config(path: Path) -> dict[str, dict]:
+    """The servers of one file. Raises ValueError for a file that is not a configuration; a missing one has none."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return []
-    except (json.JSONDecodeError, OSError) as e:
-        log.warning("ignoring %s: %s", path, e)
-        return []
-    tools: list[Tool] = []
-    for name, spec in (data.get("mcpServers") or {}).items():
-        try:
-            if "url" in spec:
-                from .mcp_http import HTTPMCPClient
+        return {}
+    except (OSError, ValueError) as e:
+        raise ValueError(f"ignoring {path}: {e}") from e
+    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    if servers is None:
+        return {}
+    if not isinstance(servers, dict) or not all(isinstance(v, dict) for v in servers.values()):
+        raise ValueError(f"{path}: mcpServers must map names to objects")
+    return servers
 
-                client = HTTPMCPClient(name, spec["url"], spec.get("headers"))
-            else:
-                client = MCPClient(name, spec["command"], spec.get("args", []), spec.get("env"))
-        except (MCPError, OSError, KeyError, TypeError) as e:
-            log.warning("MCP server %r skipped: %s", name, e)
+
+def configured(cwd: str | None, user_file: Path | None = None) -> tuple[list[dict], list[str]]:
+    """([{"name", "spec", "source", "file"}], problems): the servers of the user and of the project in cwd,
+    the project's winning. A file that cannot be read is a problem, not a crash."""
+    found: dict[str, dict] = {}
+    problems = []
+    files = [(user_file or CONFIG_FILE, "user")]
+    if cwd is not None:
+        from .skills import project_root
+
+        files.append((project_root(cwd) / PROJECT_FILE, "project"))
+    for path, source in files:
+        try:
+            servers = read_config(path)
+        except ValueError as e:
+            problems.append(str(e))
             continue
-        _live_clients.append(client)
-        tools.extend(client.tools)
+        for name, spec in servers.items():
+            found[name] = {"name": name, "spec": spec, "source": source, "file": str(path)}
+    return list(found.values()), problems
+
+
+def _tokens(tool: Tool) -> int:
+    """About what its description costs in every request: a quarter of the characters."""
+    return len(json.dumps(tool.schema(), ensure_ascii=False)) // 4
+
+
+def _start_server(entry: dict) -> MCPClient:
+    name, spec = entry["name"], entry["spec"]
+    if "url" in spec:
+        from .mcp_http import HTTPMCPClient
+
+        return HTTPMCPClient(name, spec["url"], spec.get("headers"))
+    if not isinstance(spec.get("command"), str) or not spec["command"]:
+        raise MCPError("a server needs a command or a url")
+    return MCPClient(name, spec["command"], spec.get("args", []), spec.get("env"))
+
+
+def _describe(entry: dict, status: str, client: MCPClient | None = None, error: str | None = None) -> dict:
+    spec = entry["spec"]
+    off = spec.get("disabled_tools") if isinstance(spec.get("disabled_tools"), list) else []
+    tools = []
+    for tool in client.tools if client is not None else ():
+        short = tool.name.removeprefix(f"mcp__{entry['name']}__")
+        tools.append({"name": short, "description": " ".join(tool.description.split())[:200], "tokens": _tokens(tool), "enabled": short not in off})
+    return {"name": entry["name"], "source": entry["source"], "transport": "http" if "url" in spec else "stdio",
+            "status": status, "error": error, "always_load": spec.get("alwaysLoad") is True, "tools": tools,
+            "restartable": client is not None}
+
+
+def _connect(entry):
+    spec = entry["spec"]
+    if spec.get("enabled") is False:
+        return _describe(entry, "disabled")
+    if entry["source"] == "project" and not trust.known(Path(entry["file"])):
+        return _describe(entry, "untrusted", error="the project's .mcp.json has not been agreed to")
+    try:
+        return _start_server(entry)
+    except (MCPError, OSError, KeyError, TypeError, ValueError) as e:
+        log.warning("MCP server %r skipped: %s", entry["name"], e)
+        return _describe(entry, "failed", error=str(e) or type(e).__name__)
+
+
+def _register(entry, client):
+    tools = []
+    if isinstance(client, dict):
+        _servers[entry["name"]] = client
+        return []
+    spec = entry["spec"]
+    client.entry = entry
+    _live_clients.append(client)
+    _servers[entry["name"]] = _describe(entry, "connected", client)
+    off = set(spec.get("disabled_tools") or ()) if isinstance(spec.get("disabled_tools"), list) else set()
+    for tool in client.tools:
+        if tool.name.removeprefix(f"mcp__{entry['name']}__") not in off:
+            tool.always_load = spec.get("alwaysLoad") is True
+            tools.append(tool)
     return tools
+
+
+def load_servers(cwd: str | None, user_file: Path | None = None, *, pending=None) -> tuple[list[Tool], list[dict]]:
+    """Start the servers that are on, and return (their tools, the status of every configured server). A server
+    that will not start gets its reason in the status; the agent carries on with whatever loaded."""
+    entries, problems = configured(cwd, user_file)
+    _servers.clear()
+    for problem in problems:
+        log.warning("MCP: %s", problem)
+    tools: list[Tool] = []
+
+    if pending is not None:
+        for entry in entries:
+            spec = entry["spec"]
+            if "url" in spec and spec.get("enabled") is not False and (
+                    entry["source"] != "project" or trust.known(Path(entry["file"]))):
+                pending[entry["name"]] = entry
+                _servers[entry["name"]] = _describe(entry, "connecting")
+        entries = [e for e in entries if e["name"] not in pending]
+    if len(entries) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            clients = list(pool.map(_connect, entries))
+    else:
+        clients = map(_connect, entries)
+    for entry, client in zip(entries, clients):
+        tools.extend(_register(entry, client))
+    return tools, status()
+
+
+def background(agent, entries, events, defer):
+    """Publish one server at a time. Daemon workers never hold up engine shutdown."""
+    from collections import deque
+
+    queue = deque(entries.values())
+    lock = threading.Lock()
+
+    def worker():
+        while True:
+            with lock:
+                if not queue:
+                    return
+                entry = queue.popleft()
+            name = entry["name"]
+            try:
+                client = _connect(entry)
+                with lock:
+                    tools = _register(entry, client)
+                    agent.add_mcp(tools, defer)
+                    events.emit("mcp_changed", servers=status())
+            except (MCPError, OSError, TypeError, ValueError, AttributeError, KeyError) as exc:
+                with lock:
+                    _servers[name] = _describe(entry, "failed", error=str(exc))
+                    events.emit("mcp_changed", servers=status())
+            finally:
+                agent.mcp_pending[name].set()
+
+    for _ in range(min(4, len(queue))):
+        threading.Thread(target=worker, name="mcp-connect", daemon=True).start()
+
+
+def load_mcp_tools(path: Path | None = None) -> list[Tool]:
+    """The tools of the user's servers only, without a project."""
+    return load_servers(None, path)[0]
+
+
+def status() -> list[dict]:
+    """What the window shows: each configured server, its state, and its tools with what they cost."""
+    return list(_servers.values())
+
+
+def reconnect(name: str) -> list[dict]:
+    """Start a server that has died or hung again. Raises MCPError, or ValueError for one that never started:
+    that needs a new engine, since its tools are not among the agent's."""
+    client = next((c for c in _live_clients if c.name == name), None)
+    if client is None:
+        raise ValueError(f"the server {name} did not start with this conversation: it starts when the conversation starts again")
+    try:
+        client.reconnect()
+        _servers[name] = _describe(client.entry, "connected", client)
+    except (MCPError, OSError) as e:
+        _servers[name] = _describe(client.entry, "failed", client, error=str(e) or type(e).__name__)
+    return status()
 
 
 @atexit.register

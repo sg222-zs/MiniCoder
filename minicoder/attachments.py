@@ -16,7 +16,9 @@ The text of a document is kept there too, as "text". So whatever treats messages
 as text (compaction, memory, goal, search) needs no change and sees only what
 the user wrote, the session file stays small, and a message that loses its picture still
 says what was there and where. Only LLM turns this into what the API wants, right
-before it sends a request: to_api().
+before it sends a request: to_api(). It also drops "added", the mark of a message
+that the user sent while a turn ran (Agent._deliver_messages): some services refuse
+fields they do not know.
 
 Files are kept in ~/.minicoder/uploads/<session>/ under a name made from their
 content. The type is read from the content too. The name somebody gave a file
@@ -55,14 +57,27 @@ class TooLarge(ValueError):
 
 
 class ToolResult(str):
-    """The text result of a tool that also has pictures to show."""
+    """The text result of a tool, with what the text alone does not say: pictures
+    to show, and whether it worked (ok or error), as the tool itself knows it.
+    The model reads only the text. A plain str has no status: events.tool_status
+    then judges it by its words, as it does for saved conversations."""
 
     attachments: tuple[dict, ...] = ()
+    status: str | None = None
+    background_id: str | None = None
+    exit_code: int | None = None
 
-    def __new__(cls, text: str, attachments):
+    def __new__(cls, text: str, attachments=(), status: str | None = None, *, background_id=None, exit_code=None):
         result = super().__new__(cls, text)
         result.attachments = tuple(attachments)
+        result.status = status
+        result.background_id = background_id
+        result.exit_code = exit_code
         return result
+
+
+def failed(text: str) -> ToolResult:
+    return ToolResult(text, status="error")
 
 
 # -- files --------------------------------------------------------------------------
@@ -70,6 +85,11 @@ class ToolResult(str):
 
 def folder(session_id: str) -> Path:
     return UPLOADS / session_id
+
+
+def session_paths(session_id: str) -> list[Path]:
+    """What goes when the conversation is deleted, see session.delete_session()."""
+    return [folder(session_id)]
 
 
 def image_suffix(head: bytes) -> str | None:
@@ -251,7 +271,7 @@ def user_message(text: str, attachments=()) -> dict:
 
 def tool_message(call_id: str, result: str) -> dict:
     message = {"role": "tool", "tool_call_id": call_id, "content": quote(result)}
-    if isinstance(result, ToolResult):
+    if isinstance(result, ToolResult) and result.attachments:
         message["attachments"] = list(result.attachments)
     return message
 
@@ -273,6 +293,9 @@ def images(message: dict) -> list[dict]:
 # -- requests ---------------------------------------------------------------------------
 
 
+_LOCAL = frozenset({"added", "user_quotes", "source_id", "task_scope", "pins", "pin_change"})
+
+
 def to_api(messages: list[dict], blind: bool = False, refused: dict[str, str] | None = None) -> tuple[list[dict], set[str]]:
     """The messages as the API wants them, and the paths of the pictures in them.
     Documents stand in front of what the user wrote about them.
@@ -281,7 +304,8 @@ def to_api(messages: list[dict], blind: bool = False, refused: dict[str, str] | 
     says so instead of guessing: the model is `blind`, the service `refused` this
     one ({path: why}, or noted in the attachment), or newer ones have used up the room."""
     if not any(m.get("attachments") for m in messages):
-        return messages, set()
+        marked = any(not _LOCAL.isdisjoint(m) for m in messages)
+        return ([_unmarked(m) for m in messages] if marked else messages), set()
     sent, room, out = set(), MAX_IMAGES_SENT, []
     for message in reversed(messages):
         parts, missing = [], []
@@ -309,5 +333,11 @@ def to_api(messages: list[dict], blind: bool = False, refused: dict[str, str] | 
             text = "\n\n".join([*document_texts(message), "\n".join([message["content"], *missing])])
             message = {k: v for k, v in message.items() if k != "attachments"}
             message["content"] = [{"type": "text", "text": text}, *parts] if parts else text
-        out.append(message)
+        out.append(_unmarked(message))
     return out[::-1], sent
+
+
+def _unmarked(message: dict) -> dict:
+    if not _LOCAL.isdisjoint(message):
+        return {k: v for k, v in message.items() if k not in _LOCAL}
+    return message

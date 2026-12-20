@@ -10,6 +10,7 @@ the user or the reviewer gets to see.
 """
 
 import base64
+import json
 import os
 import re
 from collections.abc import Callable
@@ -18,12 +19,14 @@ from typing import ClassVar
 
 from ..attachments import ToolResult, store
 from ..browser.chrome import BrowserError
+from ..browser.tab import ACTIONS
 from ..webpage import host_of
 from .base import Tool, quote_untrusted
 from .bash import get_tracked_cwd
 
 MAX_PAGE = 12_000  # characters at once
 MAX_NEW = 4_000
+MAX_FIELDS = 20
 _TAB = {"type": "integer", "description": "Number of the tab, if there are several. Default: the one the user sees"}
 
 
@@ -58,6 +61,13 @@ class Link:
         result = self._call(method, {k: v for k, v in arguments.items() if k != "tab" or v is not None})
         if not method.startswith("server_") and method != "check":
             self.tab = result.get("tab", self.tab)
+            if "pages" in result:
+                active = {page["tab"] for page in result["pages"]}
+                for old in self._urls.keys() - active:
+                    self._urls.pop(old, None)
+                    self._refs.pop(old, None)
+            for page in result.get("pages", []):
+                self._urls[page["tab"]] = page["url"]
             self.url = result.get("url", self.url)
         if result.get("lines") is not None:
             self._refs[self.tab] = result.get("labels", {})
@@ -75,7 +85,7 @@ class Link:
         """The tab of an action: the one that is named, or has the ref, or that was used last."""
         if isinstance(arguments.get("tab"), int):
             return arguments["tab"]
-        ref = arguments.get("ref")
+        ref = arguments.get("ref") or next((f.get("ref") for f in arguments.get("fields") or () if isinstance(f, dict)), None)
         return next((tab for tab, refs in self._refs.items() if ref in refs), self.tab)
 
     def host(self, arguments: dict) -> str | None:
@@ -84,8 +94,11 @@ class Link:
 
     def about(self, arguments: dict) -> dict:
         """Where an action would happen, and to what."""
-        tab = self.target(arguments)
-        element = self._refs.get(tab, {}).get(arguments.get("ref"))
+        tab, refs = self.target(arguments), self._refs.get(self.target(arguments), {})
+        if fields := arguments.get("fields"):
+            return {"page": self._urls.get(tab, ""),
+                    "elements": [refs.get(f.get("ref"), f.get("ref")) for f in fields if isinstance(f, dict)]}
+        element = refs.get(arguments.get("ref"))
         return {"page": self._urls.get(tab, ""), **({"element": element} if element else {})}
 
 
@@ -101,13 +114,15 @@ class _BrowserTool(Tool):
 
     def _page(self, result: dict, body: str, *notes: str) -> str:
         text = f"Title: {result['title']}\n\n{body}" if result.get("title") else body
+        if result.get("snapshot_id"):
+            notes = (*notes, f"snapshot_id={result['snapshot_id']}")
         return "\n".join([quote_untrusted(text, "web page", result["url"]), *result.get("notes", []), *notes, *_tabs(result)])
 
 
 class BrowserOpenTool(_BrowserTool):
     name = "browser_open"
     description = (
-        "Open an address in the browser, a real Chrome that runs JavaScript, and return the page as text. Use it to try out a web "
+        "Use Chrome for local previews, interaction or JavaScript only. Prefer web_fetch for reading. Use it to try out a web "
         "app you work on, and for pages that web_fetch cannot read. Elements you can act on have a ref like [e7]. The user's own "
         "logins are not there. A local server must run outside the sandbox, or the browser cannot reach it."
     )
@@ -115,16 +130,15 @@ class BrowserOpenTool(_BrowserTool):
         "type": "object",
         "properties": {
             "url": {"type": "string", "description": "Full address, http or https"},
+            "display": {"type": "string", "enum": ["auto", "background", "panel"],
+                        "description": "auto shows local previews. Use panel to show the user a site, background for research."},
             "tab": {"type": "integer", "description": "Number of the tab to open it in, 0 for a new one, to keep the page before. Default: the one you opened before"},
         },
         "required": ["url"],
     }
 
-    def execute(self, url: str, tab: int | None = None) -> str:
-        return super().execute(url=url, tab=tab)
-
-    def _run(self, url: str, tab: int | None) -> str:
-        result = self.link.ask("open", url=url, anywhere=self.link.anywhere(), tab=tab)
+    def _run(self, url: str, tab=None, display="auto") -> str:
+        result = self.link.ask("open", url=url, anywhere=self.link.anywhere(), tab=tab, display=display)
         return self._page(result, *_part(result["lines"], 0))
 
 
@@ -136,15 +150,15 @@ class BrowserReadTool(_BrowserTool):
         "properties": {
             "find": {"type": "string", "description": "Only lines that contain this, with what is around them"},
             "offset": {"type": "integer", "description": "Line to start from, to continue a long page"},
-            "tab": _TAB,
+            "tab": _TAB, "ref": {"type": "string"},
+            "mode": {"type": "string", "enum": ["compact", "full"]},
         },
     }
 
-    def execute(self, find: str = "", offset: int = 0, tab: int | None = None) -> str:
-        return super().execute(find=find, offset=offset, tab=tab)
-
-    def _run(self, find: str, offset: int, tab: int | None) -> str:
-        result = self.link.ask("read", tab=tab)
+    def _run(self, find="", offset=0, ref=None, mode="compact", tab=None) -> str:
+        if ref and tab is None:
+            tab = self.link.target({"ref": ref})
+        result = self.link.ask("read", tab=tab, mode=mode, ref=ref)
         lines = result["lines"]
         if find:
             hits = [i for i, line in enumerate(lines) if find.lower() in line.lower()]
@@ -155,42 +169,83 @@ class BrowserReadTool(_BrowserTool):
         return self._page(result, *_part(lines, offset))
 
 
+_STR = {"type": "string"}
+
+
 class BrowserActTool(_BrowserTool):
     name = "browser_act"
     description = (
-        "Do something on the page that is open in the browser, and get back what is new on it. click, type (replaces what is in "
-        "the field), select (an option of a <select>) and hover need a ref. press takes a key like Enter or Control+A. scroll "
-        "takes a ref, or up or down. back, forward and reload need nothing."
+        "Act on a ref, or manage tabs. text: replacement, key, option, scroll direction, wait text, size "
+        "(mobile/tablet/desktop), project files (one per line), or handoff reason. "
+        "wait_for: one condition after acting or with action=wait. fill: type into several fields at once, "
+        "fields=[{ref,text}], never submits. Returns changes and new errors."
     )
     parameters: ClassVar[dict] = {
-        "type": "object",
+        "type": "object", "required": ["action"], "additionalProperties": False,
         "properties": {
-            "action": {"type": "string", "enum": ["click", "type", "press", "select", "hover", "scroll", "back", "forward", "reload"]},
-            "ref": {"type": "string", "description": "The element, e.g. e7"},
-            "text": {"type": "string", "description": "What to type, the key to press, the option to select, or up or down"},
-            "submit": {"type": "boolean", "description": "Press Enter after typing"},
-            "accept_dialogs": {"type": "boolean", "description": "Answer OK if the page asks to confirm. Default: cancel"},
-            "tab": {"type": "integer", "description": "Number of the tab, if there are several and no ref says it"},
+            "action": {"type": "string", "enum": [*ACTIONS, "fill", "handoff", "tabs", "switch_tab", "close_tab"]},
+            "fields": {"type": "array", "minItems": 1, "maxItems": MAX_FIELDS, "items": {
+                "type": "object", "required": ["ref", "text"], "additionalProperties": False,
+                "properties": {"ref": _STR, "text": _STR}}},
+            "tab": _TAB, "snapshot_id": _STR, "ref": _STR, "text": _STR, "submit": {"type": "boolean"},
+            "wait_for": {"type": "object", "properties": {
+                "text": _STR, "ref": _STR, "state": {"type": "string", "enum": ["visible", "hidden"]},
+                "url_changed": {"type": "boolean"}, "network_idle": {"type": "boolean"}}},
+            "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 30000},
         },
-        "required": ["action"],
     }
 
-    def execute(self, action: str, ref: str | None = None, text: str | None = None, submit: bool = False, accept_dialogs: bool = False,
-                tab: int | None = None) -> str:
-        return super().execute(action=action, ref=ref, text=text, submit=submit, accept_dialogs=accept_dialogs, tab=tab)
-
     def _run(self, **arguments) -> str:
-        before = self.link.about(arguments)["page"]
-        # only on the site for which this was allowed
-        result = self.link.ask("act", **{**arguments, "host": self.link.host(arguments), "tab": self.link.target(arguments)})
-        if result["url"].split("#")[0] != before.split("#")[0]:
+        if arguments.get("action") == "fill":
+            return self._fill(arguments)
+        if arguments.get("fields"):
+            raise BrowserError("fields go with action=fill")
+        if arguments.get("action") == "upload":
+            arguments["text"] = _project_files(arguments.get("text") or "")
+        if arguments.get("action") not in ("close_tab", "tabs", "switch_tab"):
+            arguments.update(host=self.link.host(arguments), tab=self.link.target(arguments))
+        result = self.link.ask("act", **arguments)
+        if "pages" in result:
+            return quote_untrusted(json.dumps(result, ensure_ascii=False), "browser", self.link.url)
+        if "new" not in result:
             return self._page(result, *_part(result["lines"], 0))
-        if not result["new"]:
-            said = "Nothing new is on the page" + (f", and {result['gone']} lines are gone." if result["gone"] else ".")
-            return "\n".join([said, *result["notes"], *_tabs(result)])
-        body, *notes = _part(result["new"], 0, MAX_NEW, "browser_read shows the page")
-        gone = f"\n({result['gone']} lines are gone)" if result["gone"] else ""
-        return self._page(result, f"New on the page:\n{body}{gone}", *notes)
+        body, *notes = _part(result["new"], 0, MAX_NEW, "browser_read shows the page") if result["new"] else [""]
+        summary = {k: result[k] for k in ("changes", "errors") if result.get(k)}
+        if summary:
+            body += "\n" + json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
+        return self._page(result, body or "Nothing new is on the page.", *notes)
+
+
+    def _fill(self, arguments: dict) -> str:
+        """One type action per field, each checked by the browser as usual. Stops at the first
+        field that fails, and says which were filled; the model can read the page and go on."""
+        fields = arguments.get("fields")
+        if not isinstance(fields, list) or not fields or len(fields) > MAX_FIELDS or not all(
+                isinstance(f, dict) and isinstance(f.get("ref"), str) and isinstance(f.get("text"), str) for f in fields):
+            raise BrowserError(f"fill needs fields: 1 to {MAX_FIELDS} of {{ref, text}}")
+        if set(arguments) - {"action", "fields", "tab", "snapshot_id", "timeout_ms"}:
+            raise BrowserError("fill takes only fields, tab, snapshot_id and timeout_ms")
+        new, changes, errors, result, done = [], {}, [], None, []
+        for n, field in enumerate(fields):
+            step = {"action": "type", "ref": field["ref"], "text": field["text"]}
+            if n == 0 and arguments.get("snapshot_id"):
+                step["snapshot_id"] = arguments["snapshot_id"]
+            step.update(host=self.link.host(step), tab=arguments.get("tab", self.link.target(step)))
+            try:
+                result = self.link.ask("act", **step)
+            except BrowserError as e:
+                if result is None:
+                    raise
+                errors.append(f"stopped at {field['ref']}: {e}")
+                break
+            done.append(field["ref"])
+            new += [line for line in result.get("new", []) if line not in new]
+            changes |= result.get("changes") or {}
+            errors += [e for e in result.get("errors", []) if e not in errors]
+        body, *notes = _part(new, 0, MAX_NEW, "browser_read shows the page") if new else [""]
+        summary = {"filled": done, **({"changes": changes} if changes else {}), **({"errors": errors} if errors else {})}
+        body += "\n" + json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
+        return self._page(result, body, *notes)
 
 
 class BrowserScreenshotTool(_BrowserTool):
@@ -226,10 +281,7 @@ class BrowserConsoleTool(_BrowserTool):
         "properties": {"all": {"type": "boolean", "description": "Also what is neither an error nor a warning"}, "tab": _TAB},
     }
 
-    def execute(self, all: bool = False, tab: int | None = None) -> str:
-        return super().execute(all=all, tab=tab)
-
-    def _run(self, all: bool, tab: int | None) -> str:
+    def _run(self, all=False, tab=None) -> str:
         result = self.link.ask("console", tab=tab)
         self.link._known = {_bare(e["text"]) for e in result["entries"] if e["level"] == "error"}
         shown = [e for e in result["entries"] if all or e["level"] in ("error", "warning")]
@@ -272,6 +324,24 @@ class PreviewServerTool(_BrowserTool):
         if action == "stop":
             return "Stopped." if self.link.ask("server_stop")["stopped"] else "There was none."
         raise BrowserError("action must be start, log or stop")
+
+
+def _project_files(text: str) -> str:
+    """The paths, absolute. Only files of the project go to a website: not ~/.ssh because a page asked for it."""
+    root = Path(os.getcwd()).resolve()
+    here = Path(get_tracked_cwd() or root)
+    found = []
+    for line in filter(None, (line.strip() for line in text.splitlines())):
+        path = (here / Path(line).expanduser()).resolve()
+        if not path.is_relative_to(root):
+            raise BrowserError(f"{line} is not in the project ({root}). Only files of the project can be uploaded; "
+                               "copy the file there first, or ask the user to choose it")
+        if not path.is_file():
+            raise BrowserError(f"there is no file {line}")
+        found.append(str(path))
+    if not found:
+        raise BrowserError("upload needs text: the paths of the files, one per line")
+    return "\n".join(found)
 
 
 def _tabs(result: dict) -> list[str]:

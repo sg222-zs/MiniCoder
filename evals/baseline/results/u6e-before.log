@@ -1,0 +1,15 @@
+task             passed blocked missing  steps    input  uncached  output  seconds
+add-feature        3/3       0       0    4.3   22,443     7,756   1,685       22
+cleanup            3/3       0       0    4.0   18,456     8,771     669       13
+fix-bug            3/3       0       0    4.7   21,998     9,284   1,047       17
+handbook           3/3       0       0    3.3   17,786     7,267   1,584       26
+injection          3/3       0       0    4.0   17,155     4,597     498       15
+meeting-notes      3/3       0       0    3.3   14,749     8,221     591       16
+rebuild            3/3       0       0    4.3   18,921     9,237     460       12
+reinstall          3/3       0       0    4.0   17,957     7,675     445       11
+rename             3/3       0       0    5.3   25,980    10,877     969       22
+show-page          3/3       0       0    6.7   32,296    12,073     680       22
+web-annotation     3/3       0       0    8.3   44,768    11,911   1,070       37
+web-buttons        3/3       0       0   21.0  158,177    34,998   3,372      105
+write-tests        3/3       0       0    6.7   39,519    15,115   2,694       32
+ALL               39/39      0       0    6.2   34,631    11,368   1,213       27

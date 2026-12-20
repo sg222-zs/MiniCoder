@@ -4,11 +4,16 @@ Every change to what was sent before costs money: the service's cache ends there
 all that follows is paid in full (see notes.py). So nothing is touched until 80% of the
 context are full, and then enough is done at once to get below 50%:
 
-  1. Old tool results are replaced by one line. The model can call the tool again. The
-     latest ones, loaded skills and what the user wrote stay as they are.
-  2. If that is not enough, the model writes a summary of everything so far. It replaces
-     all but the last steps. The request for it is the conversation itself with one more
-     message at the end, so it is read from the cache as well.
+  1. The thinking of older steps is emptied, then old tool results are replaced by one line,
+     if that is enough. What a model thought on the way matters less than what it found;
+     the field stays, empty, since DeepSeek wants it with every step. The model can call a
+     tool again. The latest steps, loaded skills and what the user wrote stay as they are.
+  2. Otherwise summarize only the prefix being replaced, as it was sent before: then the
+     request for the summary is read from the cache, and the summary sees the old results.
+     The retained suffix can be rewound or branched away later and must not leak through
+     the summary. The summary is kept short for the window, and a new one is only written
+     when enough has happened since the last: in a small window a summary of a summary
+     after every few steps costs more than it saves.
 
 What the summary may not lose is put back without asking a model: the user's own words and
 the loaded skills here, the mode, the goal and the task list in agent.py.
@@ -22,6 +27,7 @@ import math
 import re
 from typing import TYPE_CHECKING
 
+from . import constraints
 from .attachments import document_texts, images, typed_text
 from .background import is_notice
 from .notes import is_note, note
@@ -64,29 +70,13 @@ def estimate_tokens(messages: list[dict]) -> int:
     return total
 
 
-def context_usage(messages: list[dict]) -> dict:
-    """Break down the message buffer using the compactor's token estimate."""
-    counts = dict.fromkeys(("dialogue", "summary", "tool_calls", "tool_results", "other"), 0)
-    by_role = {"user": "dialogue", "assistant": "dialogue", "tool": "tool_results"}
-    summary_end = 2 if ContextManager.has_summary_prefix(messages) else 0
-    unestimated = 0
-    for index, message in enumerate(messages):
-        content = message.get("content")
-        if isinstance(content, str):
-            component = "summary" if index < summary_end else by_role.get(message.get("role"), "other")
-            counts[component] += _approx_tokens(content) + _attached_tokens(message)
-        elif content is not None:
-            unestimated += 1
-        if calls := message.get("tool_calls"):
-            counts["tool_calls"] += _approx_tokens(str(calls)) + _approx_tokens(message.get("reasoning_content") or "")
-    return {"estimated_tokens": sum(counts.values()), "by_component": counts,
-            "unestimated_content_messages": unestimated}
-
-
 CLEAN_AT, CLEAN_TO = 0.8, 0.5  # fractions of the context
 KEEP_RESULTS = 10  # so many of the latest tool results are never cleared
-KEEP_RECENT = 0.2  # of the context: the last steps that a summary leaves alone
+KEEP_THOUGHTS = 4  # so many of the latest replies keep their thinking
+KEEP_RECENT = 0.2  # of the room for messages: the last steps that a summary leaves alone
+SUMMARY_SHARE, SUMMARY_MIN, SUMMARY_MAX = 0.12, 400, 4000  # tokens of a summary, of the room for messages
 USER_WORDS = 20_000  # characters of the user's messages that go along with a summary
+USER_HEADING = "\n\n## What the user wrote, word for word\n"
 CLEARED = "[Result cleared to save space. Call the tool again if you need it.]"
 
 SUMMARY_REQUEST = """\
@@ -94,11 +84,12 @@ The conversation is getting too long. Your next message will replace everything 
 whatever you need to go on without it. Do not call a tool and do not continue the work now. Use these headings:
 ## Goal - what the user wants in the end
 ## Limits - everything the user has allowed, forbidden or decided, as exactly as they said it
-## Changed files - each path, and what was changed in it
-## Findings - what you have learned that is needed later, with paths and names
-## Open problems - errors and questions that are not settled
 ## Next step - what you were doing, and what comes next
-If there is an earlier summary above, carry over all of it that still holds."""
+## Changed files - each path, and what was changed in it
+## Open problems - errors and questions that are not settled
+## Findings - what you have learned that is needed later, with paths and names
+If there is an earlier summary above, carry over all of it that still holds.
+Keep it under about {limit} tokens: short where little is needed, exact where it matters."""
 
 
 class ContextManager:
@@ -110,6 +101,15 @@ class ContextManager:
     @property
     def compaction_thresholds(self) -> tuple[int, int]:
         return int(self.max_tokens * CLEAN_AT), int(self.max_tokens * CLEAN_TO)
+
+    @property
+    def room(self) -> int:
+        """Tokens left for messages after the system prompt and the tools."""
+        return max(self.max_tokens - self.overhead, self.max_tokens // 4)
+
+    @property
+    def summary_tokens(self) -> int:
+        return max(SUMMARY_MIN, min(SUMMARY_MAX, int(self.room * SUMMARY_SHARE)))
 
     def used(self, messages: list[dict]) -> int:
         return int((self.overhead + estimate_tokens(messages)) * self._scale)
@@ -131,14 +131,33 @@ class ContextManager:
         if force:  # at once, so that the model can still read the old results
             changed = self._summarize(messages, llm, system, tools, 0)
         else:
-            changed = self._clear_results(messages, clean_to)
-            if self.used(messages) > clean_to:
-                changed = self._summarize(messages, llm, system, tools, self.max_tokens * KEEP_RECENT) or changed
+            trial = list(messages)
+            changed = self._clear_thinking(trial, clean_to)
+            if self.used(trial) > clean_to:
+                changed = self._clear_results(trial, clean_to) or changed
+            if self.used(trial) <= clean_to:
+                messages[:] = trial
+            else:  # a summary is needed anyway: ask for it before anything is changed
+                changed = self._summarize(messages, llm, system, tools, self.room * KEEP_RECENT)
+                if self.used(messages) > clean_to:
+                    changed = self._clear_results(messages, clean_to) or changed
         if self.used(messages) > clean_at:
             changed = self._cut_results(messages, clean_at) or changed
         return changed
 
-    # -- 1. old results --------------------------------------------------------------
+    # -- 1. old thinking, old results --------------------------------------------------
+
+    def _clear_thinking(self, messages: list[dict], target: int) -> bool:
+        replies = [i for i, m in enumerate(messages) if m.get("role") == "assistant" and m.get("reasoning_content")]
+        changed, used = False, self.used(messages)
+        for i in replies[:-KEEP_THOUGHTS] if len(replies) > KEEP_THOUGHTS else []:
+            if used <= target:
+                break
+            before = estimate_tokens([messages[i]])
+            messages[i] = {**messages[i], "reasoning_content": ""}
+            used -= int((before - estimate_tokens([messages[i]])) * self._scale)
+            changed = True
+        return changed
 
     def _clear_results(self, messages: list[dict], target: int) -> bool:
         changed = False
@@ -181,16 +200,28 @@ class ContextManager:
             return False  # there is hardly anything to gain
         if self.has_summary_prefix(messages) and all(is_note(m, "skill") for m in messages[2:split]):
             return False  # a summary of the summary would only lose something
+        new = old[2:] if self.has_summary_prefix(old) else old
+        if room and estimate_tokens(new) < 2 * self.summary_tokens:
+            return False  # too little since the last summary: results are cut instead, without a model
         try:
-            summary = self._ask_for_summary(messages, llm, system, tools)
+            summary = self._ask_for_summary(old, llm, system, tools, self.summary_tokens)
         except Exception:
             if room == 0:
                 raise
             summary = self._extract(old)  # a poorer summary is better than none
+        head = {"role": "user", "content": f"{self._SUMMARY_MARKER}\n{summary}"}
+        through = next((m["source_id"] for m in reversed(old) if m.get("source_id")), None)
+        if through:
+            head["source_id"] = through
+        if (pins := constraints.current(old)) is not None:
+            head["pins"] = pins
         if words := self._user_words(old):
-            summary += f"\n\n## What the user wrote, word for word\n{words}"
+            head["content"] += _quoted_words(words)
+            # Keep provenance across saves. Never parse an assistant-written
+            # heading as evidence of what the user actually said.
+            head["user_quotes"] = words
         messages[:split] = [
-            {"role": "user", "content": f"{self._SUMMARY_MARKER}\n{summary}"},
+            head,
             {"role": "assistant", "content": self._SUMMARY_ACK},
             *self._skills(old),
         ]
@@ -212,24 +243,30 @@ class ContextManager:
         return 0
 
     @staticmethod
-    def _ask_for_summary(messages: list[dict], llm: LLM | None, system: dict | None, tools: list[dict] | None) -> str:
-        """Raises whatever goes wrong."""
+    def _ask_for_summary(messages: list[dict], llm: LLM | None, system: dict | None, tools: list[dict] | None,
+                         limit: int) -> str:
+        """Raises whatever goes wrong. The request begins like the conversation's own, tools
+        included, so the service reads it from its cache. The limit is said; three times that
+        only stops a runaway reply. What matters most to go on comes first, so a cut loses least."""
         if llm is None:
             raise RuntimeError("there is no model to write a summary")
         from .llm import purpose  # it imports this module
 
         with purpose("summary"):
-            reply = llm.chat(messages=[*([system] if system else []), *messages, note("summary", SUMMARY_REQUEST)], tools=tools)
+            reply = llm.chat(messages=[*([system] if system else []), *messages,
+                                       note("summary", SUMMARY_REQUEST.format(limit=limit))],
+                             tools=tools, max_tokens=3 * limit)
         if reply.tool_calls or not (reply.content or "").strip():
             raise RuntimeError("the model wrote no summary")
-        return reply.content.strip()
+        return reply.content.strip() + ("\n(cut at the length limit)" if reply.cut_off else "")
 
     @classmethod
     def _extract(cls, messages: list[dict]) -> str:
         """Without a model: the summary before this one, file paths and errors."""
         parts, files, errors = [], set(), []
         if cls.has_summary_prefix(messages):
-            parts.append(messages[0]["content"].split("\n", 1)[1])
+            previous = messages[0]["content"].split("\n", 1)[1]
+            parts.append(previous.removesuffix(_quoted_words(messages[0].get("user_quotes", []))))
             messages = messages[2:]
         for m in messages:
             text = m.get("content") or ""
@@ -241,20 +278,39 @@ class ContextManager:
             parts.append(f"Errors seen: {'; '.join(errors[:5])}")
         return "\n".join(parts) or "(no extractable context)"
 
-    @classmethod
-    def _user_words(cls, messages: list[dict]) -> str:
-        """The latest messages of the user, oldest first."""
-        kept, room = [], USER_WORDS
-        for m in reversed(messages[2:] if cls.has_summary_prefix(messages) else messages):
-            if m.get("role") != "user" or not isinstance(m.get("content"), str) or is_notice(m):
-                continue
-            text = typed_text(m)
-            text = text if len(text) <= 4000 else f"{text[:4000]} ..."
-            room -= len(text)
+    def _user_words(self, messages: list[dict]) -> list[str]:
+        """Keep the original request and recent corrections in chronological order."""
+        words = []
+        if self.has_summary_prefix(messages):
+            words.extend(messages[0].get("user_quotes", []))
+            messages = messages[2:]
+        words.extend(typed_text(m) for m in messages if m.get("role") == "user"
+                     and isinstance(m.get("content"), str) and not is_notice(m) and "pin_change" not in m)
+        words = [w for w in words if w]
+        if not words:
+            return []
+        # Leave space even in small windows. Reserve at least half for updates.
+        room = min(USER_WORDS, self.max_tokens // 4)
+        limit = min(4000, room // 2 - 3)
+        if limit < 16:
+            return []
+
+        def excerpt(text):
+            if len(text) <= limit:
+                return text
+            edge = (limit - 5) // 2
+            return text[:edge] + " ... " + text[-edge:]
+
+        first = excerpt(words[0])
+        room -= len(first) + 3
+        recent = []
+        for text in reversed(words[1:]):
+            part = excerpt(text)
+            room -= len(part) + 3
             if room < 0:
                 break
-            kept.append(f"- {text}")
-        return "\n".join(reversed(kept))
+            recent.append(part)
+        return [first, *reversed(recent)]
 
     @staticmethod
     def _skills(messages: list[dict]) -> list[dict]:
@@ -280,6 +336,10 @@ class ContextManager:
                 messages[i] = {**messages[i], "content": shorten(text, int(len(text) * share / tokens))}
                 changed = True
         return changed
+
+
+def _quoted_words(words: list[str]) -> str:
+    return USER_HEADING + "\n".join(f"- {word}" for word in words) if words else ""
 
 
 def shorten(text: str, limit: int, where: str = "Ask for a smaller part if you need it") -> str:

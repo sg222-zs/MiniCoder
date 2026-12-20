@@ -5,14 +5,23 @@ conversation history and tool access. This lets the main agent delegate
 work like "go research this codebase and report back" without polluting
 its own context window.
 
-A named task list fans out a small team concurrently without sharing
-message history or checklist state between its workers.
+A named task list fans out a small team without sharing message history or
+checklist state between its workers. Those that only look run at the same
+time; those that may change files take turns, so that none works on a file
+another one is changing.
+
+A worker that did not finish (no answer after its rounds, going in circles,
+an error) is reported as such, and workers that depend on it do not start.
 """
 
 import concurrent.futures
 import copy
 from typing import ClassVar
 
+from .. import constraints
+from ..attachments import ToolResult
+from ..notes import note
+from ..subagents import Recorder
 from .base import Tool
 
 _MAX_TEAM_SIZE = 8
@@ -25,7 +34,8 @@ class AgentTool(Tool):
         "The sub-agent has its own context and tool access. Use this for: "
         "researching a codebase, implementing a multi-step change in isolation, "
         "or any task that would benefit from a fresh context window. "
-        "For independent work, pass named tasks to run a small team concurrently."
+        "For independent work, pass named tasks to run a small team: research workers run concurrently, "
+        "coder workers one after another."
     )
     parameters: ClassVar[dict] = {
         "type": "object",
@@ -42,7 +52,7 @@ class AgentTool(Tool):
             },
             "tasks": {
                 "type": "array",
-                "description": "Independent tasks to run concurrently and report in input order",
+                "description": "Independent tasks, reported in input order. Research workers run concurrently, coder workers one after another",
                 "items": {
                     "type": "object",
                     "properties": {
@@ -89,14 +99,14 @@ class AgentTool(Tool):
         parent = self._parent_agent
         tools = []
         for original in parent.tools:
-            if original.name == "agent" or original.name.startswith(("browser_", "preview_")):
-                continue  # no recursive agents, and there is one page, which the main agent uses
+            if original.name in ("agent", "tool_search", "history_search") or original.name.startswith(("browser_", "preview_")):
+                continue  # no recursive agents, there is one page, which the main agent uses, and a search of its own
             if mode == "research" and original.name not in Permission.CHANGES_NOTHING:
                 continue
             if isinstance(original, BackgroundBashTool):
                 # results are delivered to the parent's conversation, and a
                 # worker may be gone by then: workers run bash in the foreground
-                original = BashTool(original.runner, original.outside, original.confined)
+                original = BashTool(original.runner, original.outside, original.confined, original.manager)
             tool = copy.copy(original)
             if isinstance(tool, TodoWriteTool):
                 tool._tasks = []
@@ -110,9 +120,16 @@ class AgentTool(Tool):
             permission=parent.permission,
             hooks=parent.hooks,
             project_doc=parent.project_doc,
+            deferred=parent.deferred,
         )
+        worker.is_worker = True
+        if pins := constraints.current(parent.messages):
+            worker.messages.append({**note("parent", "Inherit the current constraints of the main conversation."), "pins": pins})
+        worker.load(parent.loaded)  # what the parent has found is there from the start
         worker.check_interrupt = parent.check_interrupt
         worker.history_before = parent.review_history
+        # its commands run in the parent's task list, but what ends there is the parent's to hear
+        worker.background = None
         return worker
 
     @staticmethod
@@ -155,12 +172,14 @@ class AgentTool(Tool):
             pending = [item for item in pending if item["name"] not in ready_names]
         return waves
 
-    def _run_one(self, item: dict, cwd: str | None, dependency_reports: dict | None = None) -> str:
+    def _run_one(self, item: dict, cwd: str | None, dependency_reports: dict | None = None) -> tuple[str, str]:
+        """Its report, and how it ended: done, max_rounds, cut_off, circling or error (Agent.ended)."""
         # Each worker gets the session cwd without leaking its own cd back.
         from ..llm import purpose
         from .bash import get_tracked_cwd, set_tracked_cwd
 
         previous = get_tracked_cwd()
+        recorder, outcome = None, None
         try:
             set_tracked_cwd(cwd)
             name = item.get("name")
@@ -170,6 +189,10 @@ class AgentTool(Tool):
                     f"### {dependency}\n{report}" for dependency, report in dependency_reports.items()
                 )
             worker = self._new_subagent(item.get("mode", "coder"))
+            # in a window, what it does is shown beside the conversation (subagents.py)
+            events = self._parent_agent.events
+            if events is not None:
+                recorder = worker.events = Recorder(events, name, item["task"], item.get("mode", "coder"))
             check = worker.check_interrupt
             # checked per token too: a long reply must not outlive the interrupt
             on_token = (lambda _token: check()) if check is not None else None
@@ -177,11 +200,15 @@ class AgentTool(Tool):
                 result = worker.chat(prompt, on_token=on_token, on_reasoning=on_token)
             if len(result) > 5000:
                 result = result[:4500] + "\n... (sub-agent output truncated)"
-            return result
+            outcome = result, worker.ended
         except Exception as e:  # noqa: BLE001
-            return f"Sub-agent error: {e}"
-        finally:
+            outcome = f"Sub-agent error: {e}", "error"
+        finally:  # also when the turn is interrupted, which is no Exception
             set_tracked_cwd(previous)
+            if recorder is not None:
+                report, status = outcome or ("", "interrupted")
+                recorder.finished(status, report)
+        return outcome
 
     def execute(self, task: str | None = None, tasks: list[dict] | None = None, mode: str = "coder") -> str:
         if self._parent_agent is None:
@@ -222,46 +249,54 @@ class AgentTool(Tool):
 
         cwd = get_tracked_cwd()
         if task is not None:
-            result = self._run_one(work[0], cwd)
-            if result.startswith("Sub-agent error:"):
-                return result
-            return f"[Sub-agent completed]\n{result}"
+            result, ended = self._run_one(work[0], cwd)
+            if ended == "error":
+                return ToolResult(result, status="error")
+            if ended != "done":
+                return ToolResult(f"[Sub-agent did not finish: {ended}]\n{result}", status="error")
+            return ToolResult(f"[Sub-agent completed]\n{result}", status="ok")
 
         try:
             waves = self._dependency_waves(work)
         except ValueError as e:
             return f"Error: {e}"
 
-        results = {}
+        results, ended = {}, {}
         for wave in waves:
             ready = []
             for item in wave:
-                failed_dependency = next(
-                    (
-                        dependency
-                        for dependency in item["depends_on"]
-                        if results[dependency].startswith(("Sub-agent error:", "Sub-agent skipped:"))
-                    ),
-                    None,
-                )
-                if failed_dependency is not None:
-                    results[item["name"]] = f"Sub-agent skipped: dependency {failed_dependency!r} failed"
+                failed = next((d for d in item["depends_on"] if ended[d] != "done"), None)
+                if failed is not None:
+                    why = "failed" if ended[failed] in ("error", "skipped") else f"did not finish ({ended[failed]})"
+                    results[item["name"]], ended[item["name"]] = f"Sub-agent skipped: dependency {failed!r} {why}", "skipped"
                 else:
                     ready.append(item)
-            if not ready:
-                continue
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(ready))) as pool:
-                with self._parent_agent.starting_threads():
-                    running = pool.map(
-                        lambda item: self._run_one(
-                            item,
-                            cwd,
-                            {dependency: results[dependency] for dependency in item["depends_on"]},
-                        ),
-                        ready,
-                    )
-                completed = list(running)
-            results.update({item["name"]: result for item, result in zip(ready, completed)})
+            for item, (result, how) in zip(ready, self._run_wave(ready, cwd, results)):
+                results[item["name"]], ended[item["name"]] = result, how
 
-        reports = [f"### {item['name']}\n{results[item['name']]}" for item in work]
-        return f"[Sub-agent team: {len(work)} reports]\n\n" + "\n\n".join(reports)
+        def report(name: str) -> str:
+            how = ended[name]
+            return results[name] if how in ("done", "error", "skipped") else f"[did not finish: {how}]\n{results[name]}"
+
+        reports = [f"### {item['name']}\n{report(item['name'])}" for item in work]
+        return ToolResult(f"[Sub-agent team: {len(work)} reports]\n\n" + "\n\n".join(reports),
+                          status="ok" if all(how == "done" for how in ended.values()) else "error")
+
+    def _run_wave(self, ready: list[dict], cwd: str | None, results: dict) -> list[tuple[str, str]]:
+        """Research workers at the same time; coder workers one after another, beside them."""
+        def one(item):
+            return self._run_one(item, cwd, {d: results[d] for d in item["depends_on"]})
+
+        def coders():
+            return [(item, one(item)) for item in ready if item.get("mode") != "research"]
+
+        if not ready:
+            return []
+        readers = [item for item in ready if item.get("mode") == "research"]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(readers) + 1)) as pool:
+            with self._parent_agent.starting_threads():
+                read = [pool.submit(one, item) for item in readers]
+                written = pool.submit(coders)
+            done = {id(item): future.result() for item, future in zip(readers, read)}
+            done |= {id(item): outcome for item, outcome in written.result()}
+        return [done[id(item)] for item in ready]

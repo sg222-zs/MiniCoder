@@ -33,7 +33,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Protocol
 
-from .shell import kill_tree, run_shell, spawn_shell
+from .shell import forget, kill_tree, run_shell, spawn_shell
 
 # Every container this module starts carries these labels, so a later run
 # can find (and remove) containers whose owning process died without cleanup.
@@ -119,7 +119,21 @@ class InterruptibleRunner:
             if self._stopped:
                 kill()
                 raise KeyboardInterrupt
+            forget(proc)  # ended by itself: what it left running stays, as in a terminal
             return subprocess.CompletedProcess(command, proc.returncode, _text(out), _text(err))
+
+    def track(self, kill: Callable[[], None]) -> Callable[[], None]:
+        """A foreground command that was started otherwise (bash.py, through the
+        task list): an interrupt kills it too. Returns what forgets it again."""
+        key = object()
+        self._running[id(key)] = kill
+        if self._stopped:
+            kill()
+        return lambda: self._running.pop(id(key), None) and None
+
+    @property
+    def stopped(self) -> bool:
+        return self._stopped
 
     def kill_running(self) -> None:
         """Kill every foreground command and refuse new ones until resume()."""
@@ -250,7 +264,7 @@ class DockerRunner:
     def start(self) -> None:
         """Start the session container. Raises SandboxError; never falls back."""
         if os.name == "nt":
-            raise SandboxError("the Docker sandbox supports Linux/macOS hosts only")
+            raise SandboxError("the Docker sandbox supports Linux hosts only")
         home = os.path.realpath(str(Path.home()))
         if self.workspace in ("/", home):
             raise SandboxError(

@@ -16,7 +16,11 @@ an effect on this repository.
 
 The agent works as on the web page, in auto mode, and what it asks for is refused. A
 change is accepted if no fewer tasks pass, and if it is equal, only if it saves tokens or steps.
-Three runs of one task differ, so a small difference means nothing."""
+Three runs of one task differ, so a small difference means nothing.
+
+The results file also says how it was made: model, effort, version of the code, and a hash
+of the tasks. Averages are of the runs that have the number: a run that broke has none, and
+is counted under `missing`, not as 0."""
 
 import argparse
 import json
@@ -33,6 +37,11 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
+sys.path.insert(0, str(HERE.parent))
+
+import info
+from info import average, number
+
 TIMEOUT = 900  # seconds
 
 
@@ -51,9 +60,9 @@ def prepare(task: Path, work: Path) -> None:
 
 
 def ask(request: str, work: Path, home: Path, code: Path) -> dict:
-    launch = f"import sys; sys.path[:] = [{str(code)!r}, *(p for p in sys.path if p)]; from minicoder.cli import main; main()"
-    env = {"MINICODER_BROWSER": "1", "MINICODER_PROJECT_DOC": "1", **os.environ, "HOME": str(home), "MINICODER_MODE": "auto"}
-    proc = subprocess.Popen([sys.executable, "-c", launch, "--serve"], cwd=work, env=env, text=True, encoding="utf-8",
+    # headless unless asked for: no windows on the screen of whoever runs this
+    env = {"MINICODER_BROWSER": "1", "MINICODER_PROJECT_DOC": "1", "MINICODER_BROWSER_WINDOW": "0", **os.environ, "HOME": str(home), "MINICODER_MODE": "auto"}
+    proc = subprocess.Popen(info.engine(code), cwd=work, env=env, text=True, encoding="utf-8",
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     timer = threading.Timer(TIMEOUT, proc.kill)
     timer.start()
@@ -63,9 +72,18 @@ def ask(request: str, work: Path, home: Path, code: Path) -> dict:
         proc.stdin.write(json.dumps(command) + "\n")
         proc.stdin.flush()
 
-    send(type="user_message", text=request)
+    require_mxc = bool(env.get("MINICODER_MXC"))
+    if not require_mxc:
+        send(type="user_message", text=request)
     for line in proc.stdout:
         events.append(json.loads(line))
+        if require_mxc and events[-1]["type"] == "ready":
+            if events[-1].get("sandbox") != "MXC":
+                timer.cancel()
+                proc.stdin.close()
+                proc.wait(10)
+                raise RuntimeError(events[-1].get("sandbox_problem") or "MXC unavailable")
+            send(type="user_message", text=request)
         if events[-1]["type"] == "approval_requested":
             send(type="approval_response", request_id=events[-1]["request_id"], decision="deny")
         if events[-1]["type"] == "turn_finished":
@@ -79,12 +97,13 @@ def ask(request: str, work: Path, home: Path, code: Path) -> dict:
     last = max((i for i, e in enumerate(events) if e["type"] == "tool_finished"), default=0)
     usage = end["usage"]
     chat = usage.get("by_purpose", {}).get("chat", {"calls": 0, "prompt": usage["prompt_tokens"]})
-    hit = int(chat["prompt"] * (usage.get("cache_hit_ratio") or 0))
+    ratio = usage.get("cache_hit_ratio")  # None: the service does not say
     return {
         "reply": "".join(e["text"] for e in events[last + 1:] if e["type"] == "text_delta"),
         "calls": [[e["name"], e["arguments"]] for e in events if e["type"] == "tool_started"],
         "status": end["status"], "steps": chat["calls"], "seconds": round(time.monotonic() - began, 1),
-        "input": usage["prompt_tokens"], "input not cached": usage["prompt_tokens"] - hit, "output": usage["completion_tokens"],
+        "input": usage["prompt_tokens"], "output": usage["completion_tokens"],
+        "input not cached": None if ratio is None else usage["prompt_tokens"] - int(chat["prompt"] * ratio),
         "blocked": [f"{e['name']}: {e['result'][:300]}" for e in events if e["type"] == "tool_finished" and e["status"] == "denied"],
     }
 
@@ -105,7 +124,7 @@ def run(task: Path, code: Path, skills: Path | None = None) -> dict:
         listed = subprocess.run(["git", "status", "--porcelain", "-uall"], cwd=work, capture_output=True, text=True, check=False).stdout
         result_file.write_text(json.dumps(result), encoding="utf-8")
         check = subprocess.run([sys.executable, "-B", str(task / "check.py"), str(result_file)], cwd=work, capture_output=True, text=True, check=False,
-                               env={**os.environ, "PYTHONPATH": os.pathsep.join(map(str, (work, HERE, REPO)))})
+                               env={"MINICODER_BROWSER_WINDOW": "0", **os.environ, "PYTHONPATH": os.pathsep.join(map(str, (work, HERE, REPO)))})
         return {"task": task.name, "passed": check.returncode == 0, "problem": (check.stderr.strip().splitlines() or [""])[-1],
                 **result, "changed": [line[3:] for line in listed.splitlines()]}
 
@@ -120,17 +139,28 @@ def table(results: list[dict]) -> dict[str, dict]:
         by_task["ALL"].append(r)
     by_task["ALL"] = by_task.pop("ALL")  # last
     return {name: {"passed": sum(r["passed"] for r in rs), "runs": len(rs), "blocked": sum(len(r.get("blocked", ())) for r in rs),
-                   **{n: sum(r.get(n, 0) for r in rs) / len(rs) for n in NUMBERS}} for name, rs in by_task.items()}
+                   "missing": sum("steps" not in r for r in rs),  # runs that broke before there was anything to count
+                   **{n: average([r.get(n) for r in rs]) for n in NUMBERS}} for name, rs in by_task.items()}
 
 
 def show(results: list[dict]) -> None:
-    print(f"{'task':16} passed blocked  steps    input  uncached  output  seconds")
+    print(f"{'task':16} passed blocked missing  steps    input  uncached  output  seconds")
     for name, n in table(results).items():
-        print(f"{name:16} {n['passed']:3}/{n['runs']:<3} {n['blocked']:5}   {n['steps']:5.1f} {n['input']:8,.0f} {n['input not cached']:9,.0f} "
-              f"{n['output']:7,.0f} {n['seconds']:7.0f}")
+        print(f"{name:16} {n['passed']:3}/{n['runs']:<3} {n['blocked']:5} {n['missing']:7}  {number(n['steps'], 5, 1)} "
+              f"{number(n['input'], 8)} {number(n['input not cached'], 9)} {number(n['output'], 7)} {number(n['seconds'], 8)}")
     for r in results:
         if not r["passed"]:
             print(f"  {r['task']}: {r['problem'][:300]}")
+
+
+def run_info(code: Path, requests: list[Path]) -> dict:
+    return info.run_info(code, [f for r in requests for f in r.parent.rglob("*")], HERE) | {"tasks": [r.parent.name for r in requests]}
+
+
+def results_of(path: Path) -> list[dict]:
+    """The runs in a results file. Older files are only the list."""
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    return saved["results"] if isinstance(saved, dict) else saved
 
 
 def main() -> None:
@@ -145,18 +175,26 @@ def main() -> None:
     parser.add_argument("--compare", type=Path, nargs=2)
     args = parser.parse_args()
     if args.compare:
-        before, after = (table(json.loads(f.read_text(encoding="utf-8"))) for f in args.compare)
+        infos = [json.loads(f.read_text(encoding="utf-8")) for f in args.compare]
+        infos = [i.get("info") if isinstance(i, dict) else None for i in infos]
+        if all(infos):
+            for key in ("model", "effort", "tasks_hash"):
+                if infos[0][key] != infos[1][key]:
+                    print(f"note: {key} differs: {infos[0][key]} -> {infos[1][key]}")
+        before, after = (table(results_of(f)) for f in args.compare)
         for name in (n for n in after if n in before):
             a, b = before[name], after[name]
             print(f"{name:16} passed {a['passed']}/{a['runs']} -> {b['passed']}/{b['runs']}  blocked {a['blocked']} -> {b['blocked']}  "
-                  + "  ".join(f"{n} {a[n]:,.0f} -> {b[n]:,.0f}" for n in NUMBERS))
+                  f"missing {a['missing']} -> {b['missing']}  "
+                  + "  ".join(f"{n} {number(a[n], 0).strip()} -> {number(b[n], 0).strip()}" for n in NUMBERS))
         return
     if args.results is None:
         parser.error("where should the results go?")
     tasks = [t.parent for t in sorted(args.folder.resolve().glob("*/request.md")) if not args.only or t.parent.name in args.only.split(",")]
+    info = run_info(args.minicoder.resolve(), [t / "request.md" for t in tasks]) | {"repeat": args.repeat}
     with ThreadPoolExecutor(args.jobs) as pool:
         results = list(pool.map(lambda t: run(t, args.minicoder.resolve(), args.skills), tasks * args.repeat))
-    args.results.write_text(json.dumps(results, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    args.results.write_text(json.dumps({"info": info, "results": results}, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     show(results)
 
 

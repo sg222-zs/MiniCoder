@@ -4,7 +4,7 @@ A program that was started from an icon does not see the variables that a
 terminal has, so there must be another way to set them. The page fills in
 ~/.minicoder/settings.json, and an engine gets each value as the variable that
 the command line would use. A variable that is really there wins: whoever typed
-`MINICODER_MODE=x minicoder-web` meant it. The page then says so (`fixed`).
+`MINICODER_MODE=x` before starting the program meant it. The page then says so (`fixed`).
 
 The model service is different, see providers.py: what the environment says is one
 of several to choose from. When the user has chosen another one, all of its
@@ -28,26 +28,34 @@ MODES = ("review", "auto")
 SWITCHES = {
     "web": "MINICODER_WEB", "memory": "MINICODER_MEMORY", "skills": "MINICODER_SKILLS",
     "background": "MINICODER_BACKGROUND", "code_search": "MINICODER_CODE_SEARCH",
-    "browser": "MINICODER_BROWSER", "browser_check": "MINICODER_BROWSER_CHECK",
+    "browser": "MINICODER_BROWSER", "browser_check": "MINICODER_BROWSER_CHECK", "browser_window": "MINICODER_BROWSER_WINDOW",
 }
-VARIABLES = {"mode": "MINICODER_MODE", "max_context": "MINICODER_MAX_CONTEXT", **SWITCHES}
-DEFAULTS = {"mode": "review", "max_context": 512_000, **dict.fromkeys(SWITCHES, False), "skills": True, "browser_check": True, "efforts": {}}
+VARIABLES = {"search": "MINICODER_SEARCH", "mode": "MINICODER_MODE", "max_context": "MINICODER_MAX_CONTEXT", "disabled_skills": "MINICODER_DISABLED_SKILLS", **SWITCHES}
+DEFAULTS = {"search": "auto", "mode": "review", "max_context": 512_000, **dict.fromkeys(SWITCHES, False), "skills": True, "browser_check": True, "efforts": {},
+            "disabled_skills": []}
 CONTEXT = (16_000, 2_000_000)  # tokens. With less there is no room for the tools and a few files
 
 
-def read() -> dict:
+def _stored() -> dict:
     """Every setting. One that is missing or makes no sense has its default."""
     try:
         stored = json.loads(FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return dict(DEFAULTS)
+        return {}
+    return stored if isinstance(stored, dict) else {}
+
+
+def read() -> dict:
+    stored = _stored()
     values = dict(DEFAULTS)
-    for name, value in stored.items() if isinstance(stored, dict) else ():
+    for name, value in stored.items():
         if name in DEFAULTS:
             try:
                 values[name] = _checked(name, value)
             except ValueError:
                 pass
+    if "web" not in stored:
+        values["web"] = os.environ.get("MINICODER_BROWSER", str(values["browser"])).lower() in ("1", "true", "yes", "on")
     return values
 
 
@@ -58,6 +66,12 @@ def save(changes: dict) -> None:
     values = {**read(), **{name: _checked(name, value) for name, value in changes.items()}}
     # only what is different, so that a default that changes later reaches everybody who has not chosen
     values = {name: value for name, value in values.items() if value != DEFAULTS[name]}
+    # Preserve explicit opt-out even when False is the static default.
+    old = _stored()
+    if "web" in changes or "web" in old:
+        values["web"] = changes.get("web", old.get("web"))
+    else:
+        values.pop("web", None)
     _replace(FILE, json.dumps(values, ensure_ascii=False, indent=2) + "\n")
 
 
@@ -68,11 +82,17 @@ def _checked(name: str, value):
         value = {m: choice(e) if isinstance(e, str) else e for m, e in value.items()}
         if not all(isinstance(m, str) and e in LEVELS for m, e in value.items()):
             raise ValueError("efforts: not a valid value")
+    if name == "disabled_skills":
+        if not all(isinstance(n, str) and n.strip() and "," not in n for n in value):
+            raise ValueError("disabled_skills: names of skills")
+        return sorted({n.strip() for n in value})
     if name == "max_context" and not CONTEXT[0] <= value <= CONTEXT[1]:
         raise ValueError(f"max_context must be between {CONTEXT[0]} and {CONTEXT[1]}")
     if not isinstance(value, str):
         return value
     value = value.strip()
+    if name == "search" and value not in ("auto", "off", "tavily", "searxng"):
+        raise ValueError("unknown search service")
     if name == "mode" and value not in MODES:
         raise ValueError(f"mode must be one of: {', '.join(MODES)}")
     return value
@@ -83,8 +103,13 @@ def environment(service: dict | None = None) -> dict[str, str]:
     service: one of providers.py, with its key."""
     values = read()
     found = {"MINICODER_MODE": values["mode"], **{variable: "1" if values[name] else "0" for name, variable in SWITCHES.items() if values[name] != DEFAULTS[name] or values[name]}}
+    if values["browser"] or "MINICODER_BROWSER" in os.environ:
+        found["MINICODER_WEB"] = "1" if values["web"] else "0"
+    found["MINICODER_SEARCH"] = values["search"]  # also "off": the engine's own default is auto
     if values["max_context"] != DEFAULTS["max_context"]:
         found["MINICODER_MAX_CONTEXT"] = str(values["max_context"])
+    if values["disabled_skills"]:
+        found["MINICODER_DISABLED_SKILLS"] = ",".join(values["disabled_skills"])
     found = {name: value for name, value in found.items() if name not in os.environ}
     if service is None:  # none is left, so that of the environment must not be used either
         return found | dict.fromkeys(providers.KEY_NAMES, "")
@@ -111,9 +136,13 @@ def describe() -> dict:
                 values[name] = raw != "0" if DEFAULTS[name] else raw.lower() in ("1", "true", "yes", "on")
             elif name == "max_context":
                 values[name] = int(raw) if raw.isdecimal() else DEFAULTS[name]
+            elif name == "disabled_skills":
+                values[name] = [n.strip() for n in raw.split(",") if n.strip()]
             else:
                 values[name] = raw or DEFAULTS[name]
-    return {"values": values, "fixed": fixed}
+    return {"values": values, "fixed": fixed, "searchAvailable": [
+        service for service, key in (("tavily", "TAVILY_API_KEY"), ("searxng", "MINICODER_SEARXNG_URL"))
+        if os.getenv(key, "").strip()]}
 
 
 # -- permission rules ----------------------------------------------------------------------
