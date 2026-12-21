@@ -179,3 +179,38 @@ def test_sub_agent_inherits_the_permission_layer(tmp_path):
     assert agent.chat("go") == "parent done"
     assert seen == ["agent", "write_file"]  # consent followed into the sub-agent
     assert not target.exists()
+
+
+def test_delete_file_tool_permissions_and_undo(tmp_path, monkeypatch):
+    from minicoder import checkpoints
+    from minicoder.serve import change_preview
+    from minicoder.tools.delete import DeleteFileTool
+
+    monkeypatch.setattr(checkpoints, "CHECKPOINTS_FILE", tmp_path / "cp.json")
+    checkpoints.clear()
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    f = ws / "tmp_check.txt"
+    f.write_text("hello\n", encoding="utf-8")
+    d = ws / "sub"
+    d.mkdir()
+    env_file = ws / ".env"
+    env_file.write_text("SECRET=1\n", encoding="utf-8")
+
+    # Preview generates a deletion diff
+    preview = change_preview("delete_file", {"file_path": str(f)})
+    assert "-hello" in preview
+
+    # Permission checks: normal workspace file allowed in auto/review, control file & outside ask
+    p = Permission(workspace=ws, mode="auto")
+    assert p.check("delete_file", {"file_path": str(f)}) is None
+    assert p.check("delete_file", {"file_path": str(env_file)}) is not None
+    assert p.check("delete_file", {"file_path": str(tmp_path / "outside.txt")}) is not None
+
+    # Execution: refuses directory, deletes file, and /undo restores it
+    tool = DeleteFileTool()
+    assert "directory" in tool.execute(str(d))
+    assert tool.execute(str(f)) == f"Deleted {f}"
+    assert not f.exists()
+    assert "Restored" in checkpoints.undo()
+    assert f.read_text(encoding="utf-8") == "hello\n"

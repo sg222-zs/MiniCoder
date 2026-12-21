@@ -15,7 +15,9 @@ What is different over there:
 - only what stands before a mark is cached, so the request has to bring marks along
 """
 
+import contextlib
 import json
+import socket
 from types import SimpleNamespace as Chunk
 
 from openai import (
@@ -48,11 +50,29 @@ def auth_headers(api_key: str, protocol: str, auth: str) -> dict[str, str]:
 
 
 class AnthropicClient:
-    def __init__(self, api_key: str, base_url: str, auth: str = "x-api-key"):
+    def __init__(self, api_key: str, base_url: str, auth: str = "x-api-key", *, timeout=None, limits=None):
         self.base_url = base_url.rstrip("/")  # ends with /v1
-        self._http = httpx.Client(headers=auth_headers(api_key, "anthropic", auth),
-                                  timeout=httpx.Timeout(600, connect=15))
+        self._http = httpx.Client(
+            headers=auth_headers(api_key, "anthropic", auth),
+            timeout=timeout or httpx.Timeout(45.0, connect=15.0, write=30.0, pool=15.0),
+            limits=limits or httpx.Limits(max_connections=20, max_keepalive_connections=10, keepalive_expiry=10.0),
+        )
         self.chat = Chunk(completions=self)
+
+    def close(self) -> None:
+        transport = getattr(self._http, "_transport", None)
+        pool = getattr(transport, "_pool", None)
+        for conn in list(getattr(pool, "_connections", ()) or ()):
+            inner = getattr(conn, "_connection", None)
+            stream = getattr(inner, "_network_stream", None) or getattr(conn, "_network_stream", None)
+            sock = getattr(stream, "_sock", None)
+            if sock is not None:
+                with contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+                with contextlib.suppress(OSError):
+                    sock.close()
+        with contextlib.suppress(Exception):
+            self._http.close()
 
     def create(self, **params):
         request = self._http.build_request("POST", f"{self.base_url}/messages", json=to_request(params))

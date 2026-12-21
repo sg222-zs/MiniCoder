@@ -9,10 +9,12 @@ from pathlib import Path
 
 import pytest
 
+from minicoder import mxc, start
 from minicoder.background import BackgroundManager
-from minicoder.mxc import MxcSandbox
+from minicoder.mxc import MxcSandbox, find_mxc
 from minicoder.permissions import Permission
 from minicoder.sandbox import SandboxError
+from minicoder.start import start_local_sandbox
 
 from .test_local_sandbox import work  # noqa: F401
 
@@ -61,6 +63,71 @@ def test_request_with_nested_protections(work, tmp_path, monkeypatch):  # noqa: 
     assert str(work.parent) not in paths["readwritePaths"]
 
 
+def test_mxc_non_git_workspace_does_not_create_fake_git_dir(tmp_path, monkeypatch):
+    monkeypatch.setenv("SystemRoot", r"C:\Windows")
+    ws = tmp_path / "plain_project"
+    ws.mkdir()
+    box = sandbox(ws, sys.executable)
+    box._tmp = str(tmp_path / "priv")
+    (tmp_path / "priv").mkdir()
+    request = box.request("Get-ChildItem", ws, 10)
+    assert not (ws / ".git").exists()
+    assert str(ws / ".git") in request["filesystem"]["deniedPaths"]
+    assert str(ws / ".git") not in request["filesystem"]["readonlyPaths"]
+
+
+def test_mxc_script_does_not_force_stop_on_native_stderr(work, tmp_path, monkeypatch):  # noqa: F811
+    import base64
+    monkeypatch.setenv("SystemRoot", r"C:\Windows")
+    box = sandbox(work, sys.executable)
+    box._tmp = str(tmp_path)
+    request = box.request("python -m pip install -e . 2>&1", work, 10)
+    cmd = request["process"]["commandLine"]
+    encoded = cmd.split("-EncodedCommand", 1)[1].strip()
+    decoded = base64.b64decode(encoded).decode("utf-16le")
+    assert "$ErrorActionPreference = 'Stop'" not in decoded
+    assert "$__mc_ok = $?" in decoded
+
+
+def test_bash_tool_detects_windows_mxc_boundary_errors():
+    from minicoder.tools.bash import BashTool
+
+    class FakeMxcRunner:
+        name = "MXC"
+        description_note = MxcSandbox.description_note
+
+        def __init__(self, stderr):
+            self.stderr = stderr
+
+        def run(self, command, cwd, timeout):
+            return subprocess.CompletedProcess(command, 1, "", self.stderr)
+
+    for err in (
+        "Remove-Item : Access is denied",
+        "NewConnectionError: Failed to establish a new connection: [Errno 11001] getaddrinfo failed",
+        "Get-ChildItem : 对路径“E:\\git-project”的访问被拒绝。",
+    ):
+        tool = BashTool(FakeMxcRunner(err), FakeMxcRunner(""), lambda out: not out)
+        result = tool.execute("cmd")
+        assert result.status == "error"
+        assert result.error_kind == "sandbox"
+        assert "MXC sandbox" in result
+        assert "Git Bash" in tool.parameters["properties"]["outside_sandbox"]["description"]
+
+    clixml = (
+        '#< CLIXML\n'
+        '<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04">'
+        '<S S="Error">pip : NewConnectionError [Errno 11001]_x000D__x000A_</S>'
+        '<S S="Error">getaddrinfo failed_x000D__x000A_</S></Objs>'
+    )
+    tool = BashTool(FakeMxcRunner(clixml), FakeMxcRunner(""), lambda out: not out)
+    decoded = tool.execute("pip install x 2>&1")
+    assert "#< CLIXML" not in decoded
+    assert "NewConnectionError [Errno 11001]" in decoded
+    assert "getaddrinfo failed" in decoded
+    assert decoded.error_kind == "sandbox"
+
+
 def test_probe_failure_cleans_up_and_never_retries_on_host(work, monkeypatch):  # noqa: F811
     box = sandbox(work, sys.executable)
     monkeypatch.setenv("SystemRoot", r"C:\Windows")
@@ -88,11 +155,52 @@ def acl(directory):
     ], cwd=directory, timeout=180).splitlines()
 
 
-def test_mxc_still_reviews_commands():
+def test_mxc_follows_linux_sandbox_policy():
     permission = Permission()
     permission.sandbox = {"sandbox": "MXC"}
+    permission.sandboxed = True
     assert permission.confined() and not permission.confined(True)
-    assert permission.check("bash", {"command": "Get-Location"}) is not None
+    # Ordinary commands inside MXC run without asking (same as Linux bubblewrap)
+    assert permission.check("bash", {"command": "Get-Location"}) is None
+    # Permanent system/data deletions and high-risk commands still require review/approval
+    assert permission.check("bash", {"command": r"Remove-Item -Recurse -Force C:\Windows"}) is not None
+    assert permission.check("bash", {"command": "git reset --hard"}) is not None
+    # Leaving the sandbox still requires review/approval
+    assert permission.check("bash", {"command": "Get-Location", "outside_sandbox": True}) is not None
+
+
+def test_find_mxc_auto_discovers_and_skips_workspace(work, monkeypatch):  # noqa: F811
+    monkeypatch.delenv("MINICODER_MXC", raising=False)
+    inside = work / "wxc-exec.exe"
+    inside.touch()
+    bundled = work.parent / "runtime" / "mxc" / "wxc-exec.exe"
+    bundled.parent.mkdir(parents=True)
+    bundled.touch()
+    # Inside-workspace candidate is ignored; falls through to trusted outside binary.
+    monkeypatch.setattr(mxc, "_bundled_candidates", lambda: [inside, bundled])
+    assert find_mxc(str(work)) == str(bundled.resolve())
+    # Explicit MINICODER_MXC always wins over auto-discovery.
+    explicit = work.parent / "custom" / "wxc-exec.exe"
+    monkeypatch.setenv("MINICODER_MXC", str(explicit))
+    assert find_mxc(str(work)) == str(explicit)
+    # Nothing outside workspace -> returns None so start_local_sandbox falls back to host.
+    monkeypatch.delenv("MINICODER_MXC", raising=False)
+    monkeypatch.setattr(mxc, "_bundled_candidates", lambda: [inside])
+    assert find_mxc(str(work)) is None
+    # Windows \\?\ extended-length prefix from Tauri resource_dir is stripped before workspace checks.
+    monkeypatch.setattr(mxc, "_bundled_candidates", lambda: [Path(f"\\\\?\\{inside}"), Path(f"\\\\?\\{bundled}")])
+    assert find_mxc(str(work)) == str(bundled.resolve())
+
+
+def test_start_local_sandbox_falls_back_when_probe_fails(work, monkeypatch):  # noqa: F811
+    monkeypatch.delenv("MINICODER_MXC", raising=False)
+    monkeypatch.setattr(start.sys, "platform", "win32")
+    monkeypatch.setattr(mxc, "find_mxc", lambda workspace: sys.executable)
+    monkeypatch.setattr(mxc, "spawn_shell", lambda argv, **kwargs: subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(1)"], **kwargs))
+    permission = Permission(workspace=work)
+    assert start_local_sandbox(permission) is None
+    assert "MXC does not work here" in permission.sandbox["sandbox_problem"]
+    assert not permission.sandboxed
 
 
 @pytest.mark.skipif(not os.getenv("MINICODER_TEST_MXC"), reason="opt-in Windows MXC trial")

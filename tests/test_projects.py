@@ -49,10 +49,10 @@ def test_a_conversation_works_in_the_folder_that_was_opened(window, script, repo
     assert ready["cwd"] == str(shop.resolve())
     s = ready["session_id"]
     window.send("user_message", session_id=s, text="go")
-    for nth, path in enumerate(("new.txt", str(repo / "a.txt"))):  # the first project is now outside
-        request = window.wait(s, "approval_requested", nth)
-        assert request["arguments"]["file_path"] == path
-        window.send("approval_response", session_id=s, request_id=request["request_id"], decision="once")
+    # writing inside shop needs no approval in review mode; reading the first project (now outside) does
+    request = window.wait(s, "approval_requested", 0)
+    assert request["arguments"]["file_path"] == str(repo / "a.txt")
+    window.send("approval_response", session_id=s, request_id=request["request_id"], decision="once")
     assert window.wait(s, "turn_finished")["status"] == "done"
     results = [e["result"] for e in window.logs[s] if e["type"] == "tool_finished"]
     assert "42" in results[0]

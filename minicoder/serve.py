@@ -92,6 +92,7 @@ from .events import EventStream
 from .llm import purpose
 from .permissions import MODES
 from .runs import Run, summary
+from .tools.ask_user import safe_answers
 from .tools.edit import unified_diff
 from .verification import Verification, invalidate
 
@@ -142,6 +143,8 @@ class Server:
         self._task_ids = deque(maxlen=128)
         self._approvals: dict[str, queue.SimpleQueue] = {}  # request_id -> where ask() waits
         self._approval_ids = itertools.count(1)
+        self._questions: dict[str, dict] = {}  # request_id -> {"queue": SimpleQueue, "held": bool}
+        self._question_ids = itertools.count(1)
         self._browsing: dict[str, queue.SimpleQueue] = {}  # request_id -> where browse() waits
         self._side_ids = itertools.count(1)
         self._lock = threading.Lock()  # guards the interrupt state against the end of a turn
@@ -484,6 +487,11 @@ class Server:
             self._requested = self._cancelled = False
             for runner in self._runners:
                 runner.resume()
+            if self._agent is not None:
+                for llm in self._agent._models():
+                    reset = getattr(llm, "reset_cancel", None)
+                    if reset is not None:
+                        reset()
 
     def _blind(self) -> str | None:
         """Why the model cannot be shown a picture, if it cannot. Asking it
@@ -531,25 +539,46 @@ class Server:
 
     def interrupt(self, expired=None) -> None:
         """Stop the current turn, or the next one if it is queued but not started."""
+        kills = []
         with self._lock:
             if expired is not None:
                 if self._agent.run is not expired or not self._active:
                     return
                 expired.expired = True
-            if not self._unfinished or self._requested:
+            if not self._unfinished:
                 return
+            first = not self._requested
             self._requested = True
-            # the signal goes first: an interrupted worker passes its
-            # KeyboardInterrupt on to the main thread, which must not get two
-            if hasattr(signal, "pthread_kill"):
-                signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
-            else:
-                signal.raise_signal(signal.SIGINT)
+            if first or self._armed:
+                # the signal goes first: an interrupted worker passes its
+                # KeyboardInterrupt on to the main thread, which must not get two
+                if hasattr(signal, "pthread_kill"):
+                    signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+                else:
+                    signal.raise_signal(signal.SIGINT)
             self._cancelled = True
-            for answer in list(self._approvals.values()):
-                answer.put(None)
+            approvals = list(self._approvals.values())
+            questions = [entry["queue"] for entry in self._questions.values()]
+            browsing = list(self._browsing.values())
+            models = self._agent._models() if self._agent is not None else []
+            background = getattr(self._agent, "background", None)
             for runner in self._runners:
-                runner.kill_running()
+                kills.extend(runner.stop() if hasattr(runner, "stop") else [runner.kill_running])
+        for answer in approvals:
+            answer.put(None)
+        for q in questions:
+            q.put(None)
+        for b in browsing:
+            b.put(None)
+        for llm in models:
+            abort = getattr(llm, "abort", None)
+            if abort is not None:
+                abort()
+        if background is not None:
+            with background._changed:
+                background._changed.notify_all()
+        for kill in kills:
+            kill()
 
     def shutdown(self) -> None:
         self._closing = True
@@ -596,6 +625,55 @@ class Server:
             del self._approvals[request_id]
             self.events.emit("approval_resolved", request_id=request_id, decision=decision or "interrupted")
 
+    def ask_user(self, questions: list[dict], timeout_s: int = 0) -> dict:
+        """AskUserTool callback: emit question_requested and wait for response or safe timeout."""
+        request_id = f"question_{next(self._question_ids)}"
+        entry = {"queue": queue.SimpleQueue(), "held": False}
+        self._questions[request_id] = entry
+        defaults = safe_answers(questions)
+        status, answers = "interrupted", defaults
+        try:
+            self.events.emit("question_requested", request_id=request_id, questions=questions, timeout_s=timeout_s)
+            if self._cancelled:
+                self.check()
+            if self._eof:
+                status = "dismissed"
+                return {"status": status, "answers": defaults}
+            elapsed = 0.0
+            last = time.monotonic()
+            while True:
+                self.check()
+                if self._eof:
+                    status = "dismissed"
+                    return {"status": status, "answers": defaults}
+                now = time.monotonic()
+                if not entry["held"]:
+                    elapsed += now - last
+                last = now
+                if timeout_s > 0 and elapsed >= timeout_s:
+                    status = "timed_out"
+                    return {"status": status, "answers": defaults}
+                wait = 0.2 if timeout_s <= 0 or entry["held"] else min(0.2, max(0.01, timeout_s - elapsed))
+                try:
+                    reply = entry["queue"].get(timeout=wait)
+                except queue.Empty:
+                    continue
+                if reply is None:
+                    self.check()
+                    status = "interrupted"
+                    return {"status": status, "answers": defaults}
+                action = reply.get("action")
+                if action == "dismiss":
+                    status = "dismissed"
+                    return {"status": status, "answers": defaults}
+                raw_answers = reply.get("answers")
+                answers = raw_answers if isinstance(raw_answers, dict) else defaults
+                status = "answered"
+                return {"status": status, "answers": answers}
+        finally:
+            self._questions.pop(request_id, None)
+            self.events.emit("question_resolved", request_id=request_id, status=status, answers=answers)
+
     def history_search(self, query, limit):
         return self.browse("history_search", {"query": query, "limit": limit}, history=True)["rows"]
 
@@ -612,6 +690,9 @@ class Server:
                 self.check()
                 with contextlib.suppress(queue.Empty):
                     reply = answer.get(timeout=0.2)
+                    if reply is None:
+                        self.check()
+                        raise BrowserError("interrupted")
                     if "error" in reply:
                         raise BrowserError(str(reply["error"]))
                     return reply["result"]
@@ -675,6 +756,8 @@ class Server:
             self.shutdown()
         for answer in list(self._approvals.values()):
             answer.put("deny")
+        for entry in list(self._questions.values()):
+            entry["queue"].put({"action": "dismiss"})
         self._put(None)
 
     def _handle(self, line: bytes) -> str | None:
@@ -735,6 +818,23 @@ class Server:
             if answer is None:
                 return f"no approval is waiting under request_id {request_id!r}"
             answer.put(command["decision"])
+        elif kind == "question_response":
+            request_id = command.get("request_id")
+            action = command.get("action")
+            if action not in ("answer", "dismiss"):
+                return "question_response needs an 'action': answer, dismiss"
+            entry = self._questions.get(request_id) if isinstance(request_id, str) else None
+            if entry is None:
+                return f"no question is waiting under request_id {request_id!r}"
+            entry["queue"].put({"action": action, "answers": command.get("answers")})
+        elif kind == "question_hold":
+            request_id = command.get("request_id")
+            held = command.get("held")
+            if not isinstance(held, bool):
+                return "question_hold needs a boolean 'held'"
+            entry = self._questions.get(request_id) if isinstance(request_id, str) else None
+            if entry is not None:
+                entry["held"] = held
         elif kind == "browser_response":
             waiting = self._browsing.get(str(command.get("request_id")))
             if waiting is not None:  # or the turn was interrupted meanwhile
@@ -823,12 +923,14 @@ def change_preview(name: str, arguments: dict) -> str:
     """The diff a file change would make, for the person asked to approve it.
     Never shortened: nobody should approve lines they were not shown. Empty
     for other tools, and for a change that will fail anyway."""
-    if name not in ("edit_file", "write_file"):
+    if name not in ("edit_file", "write_file", "delete_file"):
         return ""
     try:
         path = Path(arguments["file_path"]).expanduser().resolve()
         old = path.read_text(encoding="utf-8") if path.exists() else ""
-        if name == "write_file":
+        if name == "delete_file":
+            new = ""
+        elif name == "write_file":
             new = arguments["content"]
         else:
             target = arguments["old_string"].replace("\r\n", "\n")

@@ -1,7 +1,7 @@
 // What a tool call is about, in words.
 import { t } from "./i18n.ts";
 import { rows } from "./diff.ts";
-import type { Arguments, Change } from "./protocol.ts";
+import type { Arguments, Change, ToolErrorKind } from "./protocol.ts";
 import type { Item, Tool } from "./state.ts";
 
 export function shorten(path: string, cwd: string): string {
@@ -12,6 +12,13 @@ export function shorten(path: string, cwd: string): string {
 /** the one argument that says it */
 export function what(args: Arguments, cwd: string, names: Record<string, string>): string {
   if (typeof args.action === "string") return args.action in SERVER ? `${t(SERVER[args.action]!)} ${args.command ?? ""}`.trim() : act(args);
+  if (Array.isArray(args.questions)) {
+    const labels = args.questions
+      .map((q) => (q && typeof q === "object" ? String((q as Record<string, unknown>).header || (q as Record<string, unknown>).question || "").trim() : ""))
+      .filter(Boolean);
+    return labels.join(" · ");
+  }
+  if (typeof args.question === "string") return args.question;
   const value = args.command ?? args.file_path ?? args.url ?? args.pattern ?? args.query ?? args.task ?? args.path ?? args.name
     ?? (Array.isArray(args.tasks) ? args.tasks.map((t) => t?.name ?? t?.task ?? t?.content).join(", ") : Object.values(args)[0]);
   if (typeof value !== "string") return value === undefined ? "" : JSON.stringify(value);
@@ -43,14 +50,26 @@ export function duration(ms: number | null): string {
 }
 
 const KINDS: Record<string, string> = {
-  read_file: "read", read_document: "read", grep: "search", glob: "search", search_code: "search", edit_file: "edit", write_file: "edit",
+  read_file: "read", read_document: "read", grep: "search", glob: "search", search_code: "search", edit_file: "edit", write_file: "edit", delete_file: "edit",
   browser_open: "browser", browser_read: "browser", browser_act: "browser", browser_screenshot: "browser", browser_console: "browser", preview_server: "browser",
 };
 const WORDS: Record<string, (n: number) => string> = {
   read: (n) => t`看了 ${n} 个文件`, search: (n) => t`搜索 ${n} 次`, edit: (n) => t`改了 ${n} 个文件`,
   bash: (n) => t`运行 ${n} 条命令`, web_fetch: (n) => t`打开 ${n} 个网页`, web_search: (n) => t`联网搜索 ${n} 次`,
   browser: (n) => t`操作浏览器 ${n} 次`, agent: (n) => t`派出 ${n} 个子任务`, todo_write: () => t`更新计划`, load_skill: (n) => t`加载 ${n} 个技能`,
+  ask_user: (n) => t`确认问题 ${n} 次`, suggest_next: () => t`准备后续建议`,
 };
+
+const SANDBOX_ERR = /\[This ran in the (?:MXC )?sandbox\.|^Error: sandbox:|Access is denied|UnauthorizedAccessException|访问被拒绝|Errno 11001|No such host is known|NewConnectionError|Read-only file system|EROFS/i;
+
+/** Classify a failed/denied tool call so the UI can distinguish sandbox limits, permission blocks, workspace contention, and execution errors. */
+export function failureKind(tool: Tool): ToolErrorKind | null {
+  if (tool.status === "ok" || tool.status === "running" || tool.status === "interrupted") return null;
+  if (tool.error_kind) return tool.error_kind;
+  if (tool.status === "denied") return /^Workspace busy\b/.test(tool.result) ? "workspace_busy" : "permission";
+  if (tool.name === "bash" && SANDBOX_ERR.test(tool.result)) return "sandbox";
+  return "execution";
+}
 
 /** "看了 3 个文件，运行 2 条命令". A file that was read twice is one file. */
 export function summary(tools: Tool[]): string {
@@ -61,11 +80,25 @@ export function summary(tools: Tool[]): string {
     counted.set(kind, (counted.get(kind) ?? new Set()).add(one));
   }
   const parts = [...counted].map(([kind, set]) => WORDS[kind]?.(set.size) ?? t`${kind} ${set.size} 次`);
-  const failed = tools.filter((t) => t.status === "error" || t.status === "denied").length;
-  return parts.join(t`，`) + (failed ? t`，${failed} 个没有成功` : "");
+  let sandbox = 0, permission = 0, busy = 0, execution = 0;
+  for (const tool of tools) {
+    const kind = failureKind(tool);
+    if (kind === "sandbox") sandbox++;
+    else if (kind === "permission") permission++;
+    else if (kind === "workspace_busy") busy++;
+    else if (kind === "execution") execution++;
+  }
+  if (sandbox) parts.push(t`${sandbox} 个沙箱限制`);
+  if (permission) parts.push(t`${permission} 个权限拦截`);
+  if (busy) parts.push(t`${busy} 个工作区占用`);
+  if (execution) parts.push(t`${execution} 个执行失败`);
+  return parts.join(t`，`);
 }
 
 export type Segment = { type: "item"; item: Item } | { type: "steps"; key: number; items: Item[]; tools: Tool[] };
+
+/** Tools whose updates are shown in dedicated UI cards rather than inline tool rows. */
+export const isQuietTool = (item: Item): boolean => item.kind === "tool" && item.name === "todo_write";
 
 /** Neighbouring calls, with the thoughts between them, become one line. */
 export function segments(items: Item[]): Segment[] {
@@ -78,6 +111,7 @@ export function segments(items: Item[]): Segment[] {
     steps = [];
   };
   for (const item of items) {
+    if (isQuietTool(item)) continue;
     if (item.kind === "tool" || item.kind === "thinking") steps.push(item);
     else {
       flush();
@@ -134,9 +168,10 @@ export function ago(at: number, now = Date.now()): string {
 }
 
 const VERBS: Record<string, string> = {
-  read_file: "查看", read_document: "阅读", grep: "搜索", glob: "查找", search_code: "检索代码", edit_file: "修改", write_file: "写入",
+  read_file: "查看", read_document: "阅读", grep: "搜索", glob: "查找", search_code: "检索代码", edit_file: "修改", write_file: "写入", delete_file: "删除",
   bash: "运行", git: "Git 操作", web_fetch: "打开网页", web_search: "联网搜索", agent: "子任务", todo_write: "更新计划", load_skill: "使用技能",
   browser_open: "浏览器打开", browser_read: "读取页面", browser_act: "操作页面", browser_screenshot: "页面截图", browser_console: "查看控制台", preview_server: "本地服务",
+  ask_user: "询问确认", suggest_next: "后续建议",
 };
 export const verb = (name: string) => t(VERBS[name] ?? name);
 

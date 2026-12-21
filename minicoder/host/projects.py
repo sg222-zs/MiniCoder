@@ -53,9 +53,28 @@ def contains_home(folder: str) -> bool:
     return Path(os.path.realpath(Path.home())).is_relative_to(folder)
 
 
+def path_key(path: str) -> str:
+    """Case-insensitive canonical key on Windows so drive-letter casing does not split a project."""
+    return os.path.normcase(os.path.normpath(path))
+
+
+def same_path(a: str, b: str) -> bool:
+    return path_key(a) == path_key(b)
+
+
+def _lookup(stored: dict[str, dict], path: str) -> tuple[str, dict] | None:
+    if path in stored:
+        return path, stored[path]
+    key = path_key(path)
+    for k, entry in stored.items():
+        if path_key(k) == key:
+            return k, entry
+    return None
+
+
 def known(path: str) -> bool:
     """Has the user opened this folder before?"""
-    return path in _read() or any(p["path"] == path for p in list_projects())
+    return _lookup(_read(), path) is not None or any(same_path(p["path"], path) for p in list_projects())
 
 
 def in_repository(path: str) -> bool:
@@ -71,6 +90,7 @@ def _by_project() -> dict[str, list[dict]]:
     """Every saved conversation, archived ones too, under the project it belongs to."""
     copies = worktrees.records()
     found: dict[str, list[dict]] = {}
+    keys: dict[str, str] = {}
     for s in list_sessions(limit=None, include_cwd=True):
         cwd = s.pop("cwd")
         if cwd is None:
@@ -81,51 +101,69 @@ def _by_project() -> dict[str, list[dict]]:
         if (copy := copies.get(s["id"])) is not None:
             path = copy["project"]
             s["worktree"] = {"branch": copy["branch"], "path": copy["path"], "exists": os.path.isdir(copy["path"])}
-        found.setdefault(path, []).append(s)
+        canonical = keys.setdefault(path_key(path), path)
+        found.setdefault(canonical, []).append(s)
     return found
 
 
 def sessions_of(path: str) -> list[dict]:
     """The conversations of a project, archived ones too, whether it is on the list or not."""
-    return _by_project().get(path, [])
+    key = path_key(path)
+    for project_path, items in _by_project().items():
+        if path_key(project_path) == key:
+            return items
+    return []
 
 
 def list_projects(*in_use: str) -> list[dict]:
     """Every project with its conversations, the last used one first, pinned ones first within it.
     Archived ones are listed apart, all of them. Projects in use are listed even if they were taken off the list."""
     stored = _read()
-    sessions: dict[str, list[dict]] = {path: [] for path in in_use}
+    in_use_keys = {path_key(path) for path in in_use}
+    sessions: dict[str, list[dict]] = {}
+    canonical: dict[str, str] = {}
+    for path in in_use:
+        k = path_key(path)
+        canonical.setdefault(k, path)
+        sessions.setdefault(canonical[k], [])
     for path, entry in stored.items():
         if not entry.get("removed"):
-            sessions[path] = []
+            k = path_key(path)
+            canonical.setdefault(k, path)
+            sessions.setdefault(canonical[k], [])
     for path, items in _by_project().items():
-        if path in in_use or not stored.get(path, {}).get("removed"):
-            sessions.setdefault(path, []).extend(items)
+        k = path_key(path)
+        stored_entry = (_lookup(stored, path) or (None, {}))[1]
+        if k in in_use_keys or not stored_entry.get("removed"):
+            target = canonical.setdefault(k, path)
+            sessions.setdefault(target, []).extend(items)
     projects = []
     for path, items in sessions.items():
+        entry = (_lookup(stored, path) or (None, {}))[1]
         items.sort(key=lambda s: s["saved_at"], reverse=True)
-        used = max(stored.get(path, {}).get("used", ""), items[0]["saved_at"] if items else "")
+        used = max(entry.get("used", ""), items[0]["saved_at"] if items else "")
         listed = sorted((s for s in items if "archived_at" not in s), key=lambda s: "pinned" in s, reverse=True)  # stable: newest first in each
         projects.append({"path": path, "exists": os.path.isdir(path), "used": used, "git": in_repository(path),
                          "sessions": listed[:MAX_SESSIONS], "archived": [s for s in items if "archived_at" in s],
-                         "memory": stored.get(path, {}).get("memory")})
+                         "memory": entry.get("memory")})
     projects.sort(key=lambda p: p["used"], reverse=True)
     names = [Path(p["path"]).name or p["path"] for p in projects]
     for project, name in zip(projects, names):
         # two folders called "app": say whose
-        project["name"] = stored.get(project["path"], {}).get("name") or (
+        entry = (_lookup(stored, project["path"]) or (None, {}))[1]
+        project["name"] = entry.get("name") or (
             name if names.count(name) == 1 else "/".join(Path(project["path"]).parts[-2:]))
     return projects
 
 
 def memory_of(path: str, preferences: bool) -> bool:
     """Do the conversations of this project share a memory? preferences: the switch for all projects."""
-    chosen = _read().get(path, {}).get("memory")
+    chosen = (_lookup(_read(), path) or (None, {}))[1].get("memory")
     return preferences if chosen is None else chosen
 
 
 def describe(path: str) -> dict:
-    entry = _read().get(path, {})
+    entry = (_lookup(_read(), path) or (None, {}))[1]
     return {"name": entry.get("name") or Path(path).name or path, "memory": entry.get("memory")}
 
 
@@ -137,32 +175,40 @@ def change(path: str, name: str | None = None, memory: bool | None = None) -> No
         raise ValueError("memory is on or off")
     with _lock:
         stored = _read()
-        entry = {**stored.get(path, {}), **({"name": name.strip()} if name is not None else {}),
+        matched = _lookup(stored, path)
+        target, existing = matched if matched is not None else (path, {})
+        entry = {**existing, **({"name": name.strip()} if name is not None else {}),
                  **({"memory": memory} if memory is not None else {})}
-        _write({**stored, path: entry})
+        _write({**stored, target: entry})
 
 
 def touch(path: str) -> None:
     """The folder was opened, so it is on the list again if it was not. What else is known of it stays."""
     with _lock:
         stored = _read()
-        entry = {k: v for k, v in stored.get(path, {}).items() if k != "removed"}
-        _write({**stored, path: {**entry, "used": time.strftime("%Y-%m-%d %H:%M:%S")}})
+        matched = _lookup(stored, path)
+        target, existing = matched if matched is not None else (path, {})
+        entry = {k: v for k, v in existing.items() if k != "removed"}
+        _write({**stored, target: {**entry, "used": time.strftime("%Y-%m-%d %H:%M:%S")}})
 
 
 def remove(path: str) -> None:
     """Off the list. The folder and its conversations stay."""
     with _lock:
         stored = _read()
-        _write({**stored, path: {**stored.get(path, {}), "removed": True}})
+        matched = _lookup(stored, path)
+        target, existing = matched if matched is not None else (path, {})
+        _write({**stored, target: {**existing, "removed": True}})
 
 
 def restore(path: str) -> None:
     """Back on the list, as it was before remove()."""
     with _lock:
         stored = _read()
-        if path in stored:
-            _write({**stored, path: {k: v for k, v in stored[path].items() if k != "removed"}})
+        matched = _lookup(stored, path)
+        if matched is not None:
+            target, existing = matched
+            _write({**stored, target: {k: v for k, v in existing.items() if k != "removed"}})
 
 
 def _read() -> dict[str, dict]:

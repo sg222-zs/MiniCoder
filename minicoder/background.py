@@ -155,7 +155,7 @@ class BackgroundManager:
         """Done, and the model has not been told yet."""
         return [t for t in self.tasks() if t.done and not t.foreground]
 
-    def wait_all(self) -> None:
+    def wait_all(self, check=None) -> None:
         """Block until nothing is running in the background. Bounded by the task timeouts."""
         def running():
             return [t for t in self.running() if not t.foreground]
@@ -164,7 +164,9 @@ class BackgroundManager:
                 return
             self._notify(f"waiting for {', '.join(t.id for t in running())}")
             while running():
-                self._changed.wait(0.5)  # a bounded wait keeps Ctrl+C working on Windows
+                if check is not None:
+                    check()
+                self._changed.wait(0.2)  # a bounded wait keeps Ctrl+C working on Windows
 
     def collect(self, on_finished=None) -> list[str]:
         """Notices for every finished task, each handed out once."""

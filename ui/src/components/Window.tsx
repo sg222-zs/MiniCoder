@@ -12,9 +12,11 @@ import { Panel, Tabs } from "./Panel.tsx";
 import { Place } from "./Place.tsx";
 import { Branch } from "./Branch.tsx";
 import { CreateProject, ProjectSettings } from "./Project.tsx";
+import { AskCard, FollowupCard } from "./QuestionCard.tsx";
 import { Rewind } from "./Rewind.tsx";
 import { Settings } from "./Settings.tsx";
 import { Sidebar } from "./Sidebar.tsx";
+import { StepsCard } from "./StepsCard.tsx";
 
 /** below this width there is no room for the overview */
 const WIDE = "(min-width: 1180px)", ROOMY = "(min-width: 760px)";
@@ -105,10 +107,11 @@ function Frame() {
 }
 
 /** How everything looks is up to style.css; these are its knobs. */
-function look({ dataset, style }: HTMLElement, { theme, contrast, tint, size, font, mono }: Prefs): void {
+function look({ dataset, style }: HTMLElement, { theme, contrast, tint, fontStyle, size, font, mono }: Prefs): void {
   dataset.theme = theme;
   dataset.contrast = contrast;
   dataset.tint = tint;
+  dataset.fontStyle = fontStyle;
   style.fontSize = `${(16 * size) / 15}px`; // all sizes of text are in rem, and the usual text has 15/16 of one
   const named = (name: string) => (name.trim() ? `"${name.trim().replace(/["\\]/g, "")}"` : "");
   for (const [knob, name] of [["--font", font], ["--font-mono", mono]] as const) {
@@ -158,6 +161,9 @@ function Conversation({ session }: { session: Session | undefined }) {
         <Notices />
         {session && aside && <Aside session={session} />}
         {session && <Approvals session={session} />}
+        {session && <AskCard session={session} />}
+        {session && <FollowupCard session={session} />}
+        {session && <StepsCard session={session} />}
         <Composer />
       </div>
     </>
@@ -340,6 +346,7 @@ function useShortcuts(actions: { togglePanel: () => void; toggleSidebar: () => v
         : command && !e.shiftKey && key === "k" ? actions.search
         : command && !e.shiftKey && key === "b" ? actions.toggleSidebar
         : command && !e.shiftKey && key === "j" ? actions.togglePanel
+        : command && !e.shiftKey && key === "t" ? () => app.toggleSteps()
         : e.altKey && (key === "arrowup" || key === "arrowdown") ? () => neighbour(key === "arrowdown" ? 1 : -1)
         : key === "escape" && !command ? () => app.interrupt() : null;
       if (!action) return;

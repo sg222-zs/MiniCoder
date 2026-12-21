@@ -355,6 +355,36 @@ def test_a_forgotten_task_list_comes_up_again():
     assert len(after(20)) == 2  # nothing is left to do
 
 
+def test_skipped_tasks_count_as_settled_for_reminders_and_restore():
+    from minicoder.tools.todo import TodoWriteTool
+    todo = TodoWriteTool()
+    agent = Agent(llm=LLM.__new__(LLM), tools=[todo])
+    tasks = [{"content": "verify baseline", "status": "done"}, {"content": "optional step", "status": "skipped"}]
+    call = {
+        "id": "1",
+        "type": "function",
+        "function": {"name": "todo_write", "arguments": json.dumps({"tasks": tasks, "focus": "Finishing up"})},
+    }
+    agent.messages = [{"role": "assistant", "content": None, "tool_calls": [call]}, {"role": "tool", "tool_call_id": "1", "content": "ok"}]
+    agent.restore_tasks()
+    assert todo.settled
+    assert todo._focus == "Finishing up"
+    agent.messages += [{"role": "assistant", "content": "x"}] * 15
+    agent._tell_news()
+    assert not any("Your task list" in str(m.get("content", "")) for m in agent.messages)
+
+
+def test_steps_rules_included_only_with_todo_write():
+    from minicoder.prompt import system_prompt
+    from minicoder.tools.read import ReadFileTool
+    from minicoder.tools.todo import TodoWriteTool
+
+    with_todo = system_prompt([ReadFileTool(), TodoWriteTool()])
+    without_todo = system_prompt([ReadFileTool()])
+    assert "# Task steps and live progress" in with_todo
+    assert "# Task steps and live progress" not in without_todo
+
+
 # ---------------------------------------------------------------------------
 # LLM.chat() provider-dialect fallback (400 param adaptation)
 # ---------------------------------------------------------------------------
@@ -875,6 +905,36 @@ class TestMidStreamRetry:
         with mock.patch("minicoder.llm.time.sleep"), pytest.raises(APIConnectionError):
             llm.chat(messages=[{"role": "user", "content": "hi"}])
         assert create.call_count == 3
+
+    def test_timeout_retry_resets_owned_client_and_notifies(self):
+        from minicoder.llm import _llm_timeout
+
+        assert _llm_timeout().read == 45.0
+
+        llm = LLM(model="gpt-4o", api_key="sk-test")
+        first = mock.Mock()
+        second = mock.Mock()
+        first.chat.completions.create.side_effect = self._connection_error()
+        second.chat.completions.create.return_value = self._good_stream()
+        # Simulate an owned client being replaced after _reset_client() pops it
+        llm.__dict__["client"] = first
+        llm.__dict__["_owned_client"] = first
+        notices = []
+        llm.on_retry = lambda attempt, max_attempts, reason: notices.append((attempt, max_attempts, reason))
+
+        original_reset = llm._reset_client
+
+        def reset_and_rebind():
+            original_reset()
+            assert "client" not in llm.__dict__
+            llm.__dict__["client"] = second
+            llm.__dict__["_owned_client"] = second
+
+        with mock.patch.object(llm, "_reset_client", side_effect=reset_and_rebind), mock.patch("minicoder.llm.time.sleep"):
+            result = llm.chat(messages=[{"role": "user", "content": "hi"}])
+        assert result.content == "full"
+        assert notices == [(1, 2, "connection")]
+        first.close.assert_called_once()
 
 
 class TestModelFallback:

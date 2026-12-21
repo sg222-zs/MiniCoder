@@ -53,29 +53,44 @@ MAX_PROTECTED = 1000  # each one is a mount
 class Boundary:
     """Which paths a command must not see or change. Also used for Docker."""
 
-    def __init__(self, workspace: str, protected: Callable[[], tuple[list[str], list[str]]] = lambda: ([], [])):
+    def __init__(
+        self,
+        workspace: str,
+        protected: Callable[[], tuple[list[str], list[str]]] = lambda: ([], []),
+        *,
+        create_git_placeholder: bool = True,
+    ):
         self.workspace = os.path.realpath(workspace)
         # protected() -> (hidden, read-only) paths that exist right now, see Permission
         self._protected = protected
+        self._create_git_placeholder = create_git_placeholder
         self._placeholder = False  # .git is an empty directory of ours
 
     def paths(self) -> tuple[list[str], list[str]]:
-        """(hidden, read-only), all real paths that exist. Looked up for every
+        """(hidden, read-only), all real paths that exist (plus non-existent .git
+        in hidden when create_git_placeholder is False). Looked up for every
         command: the file a rule protects may be new."""
         hidden, readonly = self._protected()
         git, dotenv = (os.path.join(self.workspace, name) for name in (".git", ".env"))
         if os.path.islink(git):
             raise SandboxError(f"{git} is a link, which cannot be protected")
-        # only what exists can be a mount. git ignores an empty .git, also one
-        # that a session that crashed has left behind
-        with contextlib.suppress(FileExistsError):
-            os.mkdir(git)
-        self._placeholder = os.path.isdir(git) and not os.listdir(git)
+        missing_git = False
+        if self._create_git_placeholder:
+            # only what exists can be a mount. git ignores an empty .git, also one
+            # that a session that crashed has left behind
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(git)
+            self._placeholder = os.path.isdir(git) and not os.listdir(git)
+        else:
+            missing_git = not os.path.exists(git)
         hidden = {os.path.realpath(p) for p in (*map(os.path.expanduser, CREDENTIALS), *hidden) if os.path.exists(p)}
+        if missing_git:
+            hidden.add(git)
         # nothing below a hidden directory can be, or needs to be, hidden again
         hidden = sorted(p for p in hidden if not any(str(above) in hidden for above in Path(p).parents))
         own_code = map(str, permissions.OWN_CODE)
-        readonly = {git, *(os.path.realpath(p) for p in (dotenv, *own_code, *readonly) if os.path.exists(p))}
+        readonly_candidates = (dotenv, *own_code, *readonly) if missing_git else (git, dotenv, *own_code, *readonly)
+        readonly = {os.path.realpath(p) for p in readonly_candidates if os.path.exists(p)}
         readonly = sorted(p for p in readonly if not any(str(a) in readonly or str(a) in hidden for a in Path(p).parents))
         if len(hidden) + len(readonly) > MAX_PROTECTED:
             raise SandboxError(f"the rules protect more than {MAX_PROTECTED} files; name their directory instead")

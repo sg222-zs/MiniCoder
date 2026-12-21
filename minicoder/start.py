@@ -41,6 +41,7 @@ from .session import SavedSession, _new_session_id, _normalize_session_id, _sess
 from .skills import BUILTIN_DIR, SkillLoader
 from .snapshots import Turns, forget_old
 from .tools import ALL_TOOLS, BashTool
+from .tools.ask_user import AskUserTool, SuggestNextTool
 from .tools.background_bash import BackgroundBashTool
 from .tools.browser import Link, browser_tools
 from .tools.git import GitTool
@@ -242,9 +243,14 @@ def build(config: Config, session_id: str, server: Server | None = None, saved: 
             if loader.catalog():  # without one there is nothing to choose from for the model, only for the user
                 tools.append(LoadSkillTool(loader))
             own_dirs += [lambda: BUILTIN_DIR, lambda: loader.user_dir, lambda: loader.project_dir]
+    if server is not None:
+        tools.extend([AskUserTool(server.ask_user), SuggestNextTool()])
     docs = find_project_docs(os.getcwd()) if config.project_doc else []
     if server is not None:
         llm.on_images_hidden = lambda model, reason: server.events.emit("images_hidden", model=model, reason=reason)
+        llm.on_retry = lambda attempt, max_attempts, reason: server.events.emit(
+            "llm_retry", attempt=attempt, max_attempts=max_attempts, reason=reason,
+        )
         if llm.server_search is not None:
             llm.on_server_search = lambda search: show_search(server.events, search)
             def lost(reason: str) -> None:  # for this model: the next conversation need not try again
@@ -275,6 +281,9 @@ def build(config: Config, session_id: str, server: Server | None = None, saved: 
                         max_tokens=config.max_tokens, **protocol(config, llm_cls))
     judge = judge_model(config, llm_cls)
     agent.judge = judge
+    agent.ask_mode = config.ask_mode
+    agent.ask_timeout = config.ask_timeout
+    agent.suggest_next_enabled = config.suggest_next
     agent.new_goal = lambda condition: GoalController(condition, max_blocks=config.goal_max_blocks, judge_llm=judge)
     agent.skills = permission.skills
     # once, so that it does not say "I remember nothing" when it does, or the other way round
@@ -389,9 +398,9 @@ def start_local_sandbox(permission: Permission) -> LocalSandbox | None:
     windows = sys.platform == "win32"
     try:
         if windows:
-            from .mxc import MxcSandbox
-            if not (program := os.getenv("MINICODER_MXC")):
-                raise SandboxError("Windows MXC is not configured. Commands run on the host.")
+            from .mxc import MxcSandbox, find_mxc
+            if not (program := find_mxc(os.getcwd())):
+                raise SandboxError("Windows MXC (wxc-exec.exe) is not available. Commands run on the host.")
             runner = MxcSandbox(os.getcwd(), permission.protected, program)
         else:
             runner = LocalSandbox(os.getcwd(), permission.protected)
@@ -400,9 +409,7 @@ def start_local_sandbox(permission: Permission) -> LocalSandbox | None:
         permission.sandbox = {"sandbox_problem": str(e)}
         return None
     permission.sandbox = {"sandbox": runner.name}
-    if windows:
-        permission.sandbox["sandbox_problem"] = "Experimental PowerShell sandbox. Commands still require review."
-    permission.sandboxed = not windows
+    permission.sandboxed = True
     # like for Docker below: a `kill` must not leave the private /tmp behind
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     return runner

@@ -14,6 +14,7 @@ import os
 import re
 import subprocess
 import threading
+import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from typing import ClassVar
 
@@ -46,10 +47,13 @@ OUTSIDE_PARAMETER = {
     "description": "Run outside the sandbox. This has to be approved first, so only for commands that cannot work inside it",
 }
 
-# how a command that met the sandbox's boundary usually fails
+# how a command that met the sandbox's boundary usually fails (POSIX + Windows/MXC)
 _BOUNDARY_SIGNS = re.compile(
     r"Read-only file system|EROFS|Operation not permitted|Permission denied|Network is unreachable|resolve host|"
-    r"name resolution|nodename nor servname|EAI_AGAIN|ENOTFOUND|Cannot connect to the Docker daemon"
+    r"name resolution|nodename nor servname|EAI_AGAIN|ENOTFOUND|Cannot connect to the Docker daemon|"
+    r"Access is denied|UnauthorizedAccessException|访问被拒绝|Errno 11001|getaddrinfo failed|"
+    r"No such host is known|NewConnectionError|NameResolutionError|Failed to establish a new connection",
+    re.IGNORECASE,
 )
 
 
@@ -92,7 +96,13 @@ class BashTool(Tool):
         if note:
             self.description = type(self).description + note
         if outside is not None:
-            properties = {**self.parameters["properties"], "outside_sandbox": OUTSIDE_PARAMETER}
+            outside_param = dict(OUTSIDE_PARAMETER)
+            if getattr(self.runner, "name", "") == "MXC":
+                outside_param["description"] = (
+                    "Run outside the MXC sandbox on the host in Git Bash (use POSIX bash syntax, NOT PowerShell). "
+                    "Requires approval/review, so only use for commands that need network or host access."
+                )
+            properties = {**self.parameters["properties"], "outside_sandbox": outside_param}
             self.parameters = {**self.parameters, "properties": properties}
 
     def _runner_for(self, outside_sandbox: bool) -> Runner:
@@ -117,7 +127,7 @@ class BashTool(Tool):
             # never retried on the host: the sandbox fails closed. A directory
             # it does not have would fail every later command as well
             set_tracked_cwd(os.getcwd())
-            return failed(f"Error: sandbox: {e}. The next command starts in {os.getcwd()}.")
+            return failed(f"Error: sandbox: {e}. The next command starts in {os.getcwd()}.", error_kind="sandbox")
         except Exception as e:  # noqa: BLE001
             # anything else from the OS (spawn failure etc.) also comes back as text
             return failed(f"Error running command: {e}")
@@ -156,18 +166,59 @@ class BashTool(Tool):
         # track cd commands so next command runs in the right place
         if returncode == 0:
             _update_cwd(command, cwd)
+        if "#< CLIXML" in out:
+            out = _decode_clixml(out)
         # a pipe hides the exit code: `pip install x | tail` succeeds
-        if self.outside is not None and runner is self.runner and (returncode != 0 or "|" in command) \
-                and _BOUNDARY_SIGNS.search(out):
-            out += ("\n[This ran in the sandbox. If that is why it failed, call it again with "
-                    "outside_sandbox=true.]")
+        sandbox_blocked = (
+            self.outside is not None
+            and runner is self.runner
+            and (returncode != 0 or "|" in command)
+            and _BOUNDARY_SIGNS.search(out) is not None
+        )
+        if sandbox_blocked:
+            hint = (
+                "\n[This ran in the MXC sandbox. If it failed due to network/filesystem limits, "
+                "call it again with outside_sandbox=true using Git Bash syntax (or use delete_file for workspace deletions).]"
+                if getattr(self.runner, "name", "") == "MXC"
+                else "\n[This ran in the sandbox. If that is why it failed, call it again with outside_sandbox=true.]"
+            )
+            out += hint
         if returncode != 0:  # stays last: saved conversations are judged by it, see events.py
             out += f"\n[exit code: {returncode}]"
         if len(out) > 15_000:
             out = fit(out, 9_000)
-        return ToolResult(out.strip() or "(no output)", status="ok" if returncode == 0 else "error", exit_code=returncode)
+        return ToolResult(
+            out.strip() or "(no output)",
+            status="ok" if returncode == 0 else "error",
+            exit_code=returncode,
+            error_kind="sandbox" if returncode != 0 and sandbox_blocked else None,
+        )
 
 MOST = 8 << 20  # bytes of a log that are read; fit() keeps less of it anyway
+
+_CLIXML_BLOCK = re.compile(r"#< CLIXML\r?\n?<Objs\b[^>]*>.*?</Objs>", re.DOTALL)
+_CLIXML_ESC = re.compile(r"_x([0-9A-Fa-f]{4})_")
+
+
+def _decode_clixml(text: str) -> str:
+    """Turn PowerShell -EncodedCommand CLIXML stderr blocks into plain text."""
+    def replace(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        start = raw.find("<Objs")
+        try:
+            root = ET.fromstring(raw[start:])
+        except ET.ParseError:
+            return raw
+        lines: list[str] = []
+        for elem in root:
+            if elem.tag.endswith("}S") or elem.tag == "S":
+                if elem.attrib.get("S") == "progress":
+                    continue
+                val = _CLIXML_ESC.sub(lambda m: chr(int(m.group(1), 16)), elem.text or "")
+                lines.append(val)
+        return "".join(lines).replace("\r\n", "\n").replace("\r", "\n").strip()
+
+    return _CLIXML_BLOCK.sub(replace, text)
 
 
 def _read(log) -> str:

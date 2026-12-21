@@ -30,9 +30,11 @@ from .review import history
 from .runs import summary as run_summary
 from .tools import ALL_TOOLS
 from .tools.agent import AgentTool
+from .tools.ask_user import AskUserTool, SuggestNextTool
 from .tools.base import Tool, quote_untrusted
 from .tools.bash import BashTool
 from .tools.edit import digest
+from .tools.git import LOOKS as GIT_LOOKS
 from .tools.load_skill import LoadSkillTool
 from .tools.todo import TodoWriteTool
 from .tools.tool_search import ToolSearchTool, loaded_in, summary
@@ -140,10 +142,17 @@ class Agent:
         self.memory = memory  # memory.Memory or None; sub-agents neither recall nor extract
         self.memory_status: str | None = None  # told once, whether memory is on and what it holds, see start.py
 
-        # wire up sub-agent capability
+        # wire up sub-agent and interactive question capabilities
+        self.ask_mode: str = "auto"
+        self.ask_timeout: int = 60
+        self.suggest_next_enabled: bool = True
+        self._asks_in_turn: int = 0
+        self._pending_suggestion: dict | None = None
         for t in self.tools:
             if isinstance(t, AgentTool):
                 t._parent_agent = self
+            elif isinstance(t, (AskUserTool, SuggestNextTool)):
+                t._agent = self
 
         # every command runs through it when there is one, also without run_in_background
         bash = next((t for t in self.tools if isinstance(t, BashTool)), None)
@@ -190,7 +199,7 @@ class Agent:
 
     def _remind_of_tasks(self) -> None:
         """The task list is in the result of todo_write. Show it again if that was long ago."""
-        if self._todo is None or all(t["status"] == "done" for t in self._todo._tasks):
+        if self._todo is None or self._todo.settled:
             return
         requests = 0
         for m in reversed(self.messages):
@@ -285,6 +294,9 @@ class Agent:
                     status, error = "error", {"error": "Task time limit reached"}
                 self.run.finish(status, error.get("error"))
                 error["task"] = run_summary(self.task)
+            if status == "done" and self._pending_suggestion and not self.plan_mode:
+                self.events.emit("followup_suggested", **self._pending_suggestion)
+            self._pending_suggestion = None
             self.events.end_turn(status, usage=self._usage(), **undo, **error)
 
     def _also_emit(self, type: str, callback):
@@ -514,7 +526,7 @@ class Agent:
         if self._todo is None:
             return
         written = [c for m in self.messages for c in m.get("tool_calls") or () if c["function"]["name"] == "todo_write"]
-        self._todo._tasks = []
+        self._todo.clear()
         if written:
             with contextlib.suppress(ValueError, TypeError):
                 self._todo.execute(**json.loads(written[-1]["function"]["arguments"]))
@@ -558,6 +570,8 @@ class Agent:
     def _turn(self, turn_start: dict, on_token, on_tool, on_reasoning) -> str:
         self.ended = "done"
         self._edited, self._page_checks = False, 0
+        self._asks_in_turn = 0
+        self._pending_suggestion = None
         self._failures.clear()
         self._latest.clear()
         self._circles = 0
@@ -657,33 +671,58 @@ class Agent:
         if on_tool:
             on_tool(tc.name, tc.arguments)
 
+    def _writes_workspace(self, tc) -> bool:
+        """True only for tools that may mutate files or repo state in this workspace.
+        Browser, web, read-only, and external MCP tools never contend for the workspace lock."""
+        if tc.name not in Permission.WORKSPACE_WRITERS:
+            return False
+        if tc.name == "bash":
+            return not (self.permission is not None and self.permission.only_looks(tc.arguments.get("command")))
+        if tc.name == "git":
+            args = tc.arguments.get("args")
+            return not (isinstance(args, list) and bool(args) and args[0] in GIT_LOOKS)
+        if tc.name == "agent":
+            return not AgentTool.only_research(tc.arguments)
+        return True
+
     def _refusal(self, tc) -> str | None:
         """Hooks, then consent. A string is the result of a call that will not run."""
         refusal = self.run.replay_guard(tc) if self.run else None
+        error_kind = "permission"
         if not refusal and self.run and tc.name == "agent" and not AgentTool.only_research(tc.arguments):
             refusal = "Managed tasks keep writes in the main session. Use read-only research or work directly."
         if not refusal:
-            if self.writer and self.hooks and not self._skip_hooks() and not self.writer.acquire():
+            if self.run and self.writer and self.hooks and not self._skip_hooks() and not self.writer.acquire():
                 refusal = "Workspace busy. A hook may write to this directory."
+                error_kind = "workspace_busy"
             else:
                 refusal = self._pre_hooks(tc) or self._permit(tc)
-        if not refusal and self.writer and tc.name not in Permission.READ_ONLY:
-            # Serialize writers across sessions, including shells in the background.
-            # Interactive sessions can briefly wait for an already approved command.
-            until = time.monotonic() + (0 if self.run or self.permission.mode != "review" else 3)
-            while not self.writer.acquire():
-                self._checkpoint()
-                if time.monotonic() >= until:
-                    refusal = "Workspace busy: another session is writing here. Read only, retry later or use a worktree."
-                    break
-                time.sleep(0.05)
+        if not refusal and self.writer and self._writes_workspace(tc):
+            # Managed tasks (self.run) hold an exclusive workspace lock until the turn and its
+            # background commands finish so verification and rollback stay consistent.
+            # Interactive sessions do not hold a turn-wide lock (Claude Code style), so multiple
+            # sessions in the same folder can work in parallel; they only defer if a managed task
+            # currently owns the workspace lock.
+            if self.run:
+                if not self.writer.acquire():
+                    refusal = "Workspace busy: another task is writing here. Read only, retry later or use a worktree."
+                    error_kind = "workspace_busy"
+            else:
+                until = time.monotonic() + (3 if self.permission is None or self.permission.mode == "review" else 0)
+                while self.writer.busy():
+                    self._checkpoint()
+                    if time.monotonic() >= until:
+                        refusal = "Workspace busy: a managed task is writing here. Read only, retry later or use a worktree."
+                        error_kind = "workspace_busy"
+                        break
+                    time.sleep(0.05)
         if self.run and refusal:
             self.run.record(tc, "denied")
         if refusal is not None:
             self._failures[_call_key(tc)] += 1
         if refusal is not None and self.events is not None:
             self.events.emit("tool_finished", call_id=tc.id, name=tc.name, status="denied",
-                             result=refusal, duration_ms=0)
+                             result=refusal, duration_ms=0, error_kind=error_kind)
         return refusal
 
     def _run_tool(self, tc) -> str:
@@ -695,9 +734,11 @@ class Agent:
             self.turns.changing()
         result = self._exec_tool(tc)
         shown = {"attachments": public(result.attachments)} if isinstance(result, ToolResult) and result.attachments else {}
+        if isinstance(result, ToolResult) and result.error_kind:
+            shown["error_kind"] = result.error_kind
         if len(short := fit(result)) < len(result):
             result = (ToolResult(short, result.attachments, result.status, background_id=result.background_id,
-                                 exit_code=result.exit_code)
+                                 exit_code=result.exit_code, error_kind=result.error_kind)
                       if isinstance(result, ToolResult) else short)
         if self.events is not None:
             self.events.emit("tool_finished", call_id=tc.id, name=tc.name, status=tool_status(tc.name, result),
@@ -795,7 +836,7 @@ class Agent:
         if self.background is None or self.plan_mode:
             return False
         if self.run or (self.goal is not None and self.goal.active):
-            self.background.wait_all()
+            self.background.wait_all(self._checkpoint)
         return bool(self.background.finished())
 
     def _page_gate(self) -> str | None:
@@ -903,11 +944,12 @@ class Agent:
             return None
         # the user may change the file while the question is open: what was shown is then old
         path = Path(tc.arguments["file_path"]).expanduser().resolve() \
-            if tc.name == "write_file" and isinstance(tc.arguments.get("file_path"), str) else None
+            if tc.name in ("write_file", "delete_file") and isinstance(tc.arguments.get("file_path"), str) else None
         before = digest(path) if path is not None else None
         refusal = self.permission.check(tc.name, tc.arguments, self.review_history)
         if refusal is None and path is not None and digest(path) != before:
-            return (f"Error: {tc.arguments['file_path']} changed while the approval was pending, so it was not written. "
+            verb = "deleted" if tc.name == "delete_file" else "written"
+            return (f"Error: {tc.arguments['file_path']} changed while the approval was pending, so it was not {verb}. "
                     "Read it again and keep what changed.")
         return refusal
 
@@ -974,7 +1016,7 @@ class Agent:
         # nor may the dead conversation's checklist come up in the next one
         todo = self._tool_by_name.get("todo_write")
         if isinstance(todo, TodoWriteTool):
-            todo._tasks = []
+            todo.clear()
 
 
 def _described(call: dict) -> str:

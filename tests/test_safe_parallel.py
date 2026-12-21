@@ -74,9 +74,9 @@ def test_todo_writes_land_in_call_order():
     todo = TodoWriteTool()
     original = todo.execute
 
-    def slow_first(tasks):
+    def slow_first(tasks, focus=None):
         time.sleep(0.1 if tasks[0]["content"] == "first" else 0)
-        return original(tasks=tasks)
+        return original(tasks=tasks, focus=focus)
 
     todo.execute = slow_first
     agent = Agent(llm=ScriptedLLM([]), tools=[todo])
@@ -85,6 +85,22 @@ def test_todo_writes_land_in_call_order():
         for i, c in enumerate(("first", "second"))
     ])
     assert "second" in todo.render() and "first" not in todo.render()
+
+
+def test_todo_write_overlaps_parallel_reads_without_splitting_them():
+    log = []
+    todo = TodoWriteTool()
+    tools = [_Recorder("read_file", log), _Recorder("grep", log), todo]
+    agent = Agent(llm=ScriptedLLM([]), tools=tools)
+    results = agent._exec_tools([
+        ToolCall(id="0", name="read_file", arguments={"tag": "r1"}),
+        ToolCall(id="1", name="todo_write", arguments={"tasks": [{"content": "inspect code", "status": "in_progress"}]}),
+        ToolCall(id="2", name="grep", arguments={"tag": "r2"}),
+    ])
+    assert results[0] == "r1 done"
+    assert results[2] == "r2 done"
+    assert "inspect code" in results[1]
+    assert _overlap(log, "r1", "r2")
 
 
 def test_refused_calls_are_skipped_without_splitting_the_reads():

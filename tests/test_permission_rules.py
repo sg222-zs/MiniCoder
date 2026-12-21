@@ -113,11 +113,14 @@ def test_deny_patterns(work, tmp_path, pattern, hits, misses):
 
 def test_allow_is_narrow(work, tmp_path):
     p = rules(tmp_path, allow=["edit_file:src/**"])
-    assert allowed(p, "edit_file", file_path="src/a.py")
-    assert allowed(p, "edit_file", file_path="src/new/b.py")
+    rule = p.rules["allow"][0]
+    assert p._allows(rule, "edit_file", {"file_path": "src/a.py"})
+    assert p._allows(rule, "edit_file", {"file_path": "src/new/b.py"})
     for path in ("setup.py", "src/../setup.py", "SRC2/a.py", "~/src/a.py"):
-        assert not allowed(p, "edit_file", file_path=path)
-    assert not allowed(p, "write_file", file_path="src/a.py")  # only the tool it names
+        assert not p._allows(rule, "edit_file", {"file_path": path})
+    assert not p._allows(rule, "write_file", {"file_path": "src/a.py"})  # only the tool it names
+    assert not allowed(p, "edit_file", file_path="~/src/a.py")
+    assert not allowed(p, "edit_file", file_path=".env")
 
 
 def test_allow_reaches_outside_only_with_an_absolute_path(work, tmp_path):

@@ -19,11 +19,12 @@ export function Kind({ path }: { path: string }) {
 /** What a reply calls `cart.py`, as a path, or null */
 export const Finder = createContext<(text: string) => string | null>(() => null);
 
-export function FileLink({ path, children }: { path: string; children: ReactNode }) {
-  const open = (e: React.UIEvent) => { e.preventDefault(); e.stopPropagation(); app.openFile(path); };
+export function FileLink({ path, line, endLine, children }: { path: string; line?: number; endLine?: number; children: ReactNode }) {
+  const open = (e: React.UIEvent) => { e.preventDefault(); e.stopPropagation(); app.openFile(path, line, endLine); };
+  const label = line ? `${path}#L${line}${endLine && endLine > line ? `-L${endLine}` : ""}` : path;
   // not a <button>: its text could not be selected
   return (
-    <span role="button" tabIndex={0} className="file-link" title={t`打开 ${path}`} onClick={open} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") open(e); }}>
+    <span role="button" tabIndex={0} className="file-link" title={t`打开 ${label}`} onClick={open} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") open(e); }}>
       <Kind path={path} /><span>{children}</span>
     </span>
   );

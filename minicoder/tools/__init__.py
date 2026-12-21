@@ -2,6 +2,7 @@
 
 from .agent import AgentTool
 from .bash import BashTool
+from .delete import DeleteFileTool
 from .edit import EditFileTool
 from .glob_tool import GlobTool
 from .grep import GrepTool
@@ -14,6 +15,7 @@ ALL_TOOLS = [
     ReadFileTool(),
     WriteFileTool(),
     EditFileTool(),
+    DeleteFileTool(),
     GlobTool(),
     GrepTool(),
     TodoWriteTool(),

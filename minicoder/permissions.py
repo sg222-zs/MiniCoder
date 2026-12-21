@@ -57,10 +57,10 @@ that can never arrive. The refusal travels back as an ordinary tool result, so
 the loop survives and the model can route around it.
 """
 
+import ipaddress
 import json
 import os
 import re
-import shlex
 import sys
 import threading
 from dataclasses import dataclass
@@ -72,12 +72,12 @@ from .review import Verdict
 from .sandbox import SandboxError
 from .tools.git import LOOKS as GIT_LOOKS
 from .tools.git import destructive as git_destructive
-from .webpage import host_of, is_local
+from .webpage import FetchError, host_of, is_local, split_url
 
 DEFAULT_STORE = Path.home() / ".minicoder" / "permissions.json"
 
 FILE_READERS = frozenset({"read_file", "read_document", "grep", "glob"})
-FILE_WRITERS = frozenset({"edit_file", "write_file"})
+FILE_WRITERS = frozenset({"edit_file", "write_file", "delete_file"})
 KINDS = ("allow", "ask", "deny")
 MODES = ("review", "auto", "full")
 # In auto mode changes of these are reviewed, since they act later: git runs what .git says,
@@ -103,9 +103,51 @@ _SEPARATORS = re.compile(r"[;&|()`{}\r\n]+")
 _ASSIGNMENTS = re.compile(r"^(?:\w+=\S*\s+)+")
 
 # commands that only look, as long as their arguments are plain, see only_looks()
-_LOOKS = frozenset(["ls", "pwd", "cat", "head", "tail", "wc", "grep", "stat", "file", "du", "df", "diff", "cmp", "which", "echo", "true", "whoami", "uname", "nl", "cut"])
+_LOOKS = frozenset([
+    "ls", "pwd", "cat", "head", "tail", "wc", "grep", "stat", "file", "du", "df", "diff", "cmp", "which", "echo",
+    "true", "whoami", "uname", "nl", "cut", "date",
+    "dir", "type", "where", "get-childitem", "gci", "get-content", "gc", "get-location", "gl", "select-string", "sls",
+    "test-path", "write-output", "get-item", "gi", "select-object", "select", "format-table", "ft",
+    "format-list", "fl", "sort-object", "sort", "measure-object", "measure", "out-string",
+])
+_CD_CMDS = frozenset(["cd", "set-location", "sl"])
 _GIT_LOOKS = frozenset(["status", "log", "diff", "show", "ls-files", "rev-parse", "blame", "shortlog", "describe"])
-_EVERYTHING = re.compile(r"(?:/|~|\$\{?HOME\}?|\.\.?)/?\**")  # rm -rf with one of these
+# Non-mutating browser navigation/view actions that do not submit forms or mutate external state.
+_SAFE_BROWSER_ACTIONS = frozenset({
+    "wait", "resize", "handoff", "scroll", "back", "forward", "reload", "tabs", "switch_tab", "hover",
+})
+_SAFE_BROWSER_KEYS = frozenset({
+    "escape", "esc", "pagedown", "pageup", "arrowdown", "arrowup", "arrowleft", "arrowright", "home", "end",
+})
+_SENSITIVE_QUERY_RE = re.compile(
+    r"(?:^|&)(?:token|access_token|api_?key|key|secret|passw(?:ord)?|auth|cookie|session|credential|payload|data|content)=",
+    re.IGNORECASE,
+)
+_DEV_CMD_RE = re.compile(
+    r"^(?:(?:&\s*)?(?:\.?[\\/])?(?:\.venv[\\/](?:Scripts|bin)[\\/])?python(?:3(?:\.\d+)?)?(?:\.exe)?\s+-m\s+(?:pip\s+install|pytest|ruff|mypy)"
+    r"|(?:pip|pip3|uv\s+pip)\s+install|uv\s+sync"
+    r"|(?:npm|pnpm|yarn)\s+(?:install|ci|test|run\s+(?:test|build|lint))"
+    r"|pytest|ruff|mypy|cargo\s+(?:test|check|build)|go\s+(?:test|build))\b",
+    re.IGNORECASE,
+)
+# Permanent deletion targets: root, home, current/parent dir, wildcards, POSIX system roots, Windows drive roots & OS/user dirs.
+_EVERYTHING = re.compile(
+    r"^(?:"
+    r"(?:/|~|\.\.?|\*)/?\**"
+    r"|/(?:etc|usr|bin|sbin|lib|lib64|var|boot|sys|proc|dev|root|system|library|applications|users)(?:/.*)?"
+    r"|[a-z]:(?:/(?:\*|windows|program files(?: \(x86\))?|programdata|users|system32|boot|recovery|perflogs|efi)(?:/.*)?)?/?"
+    r"|/[a-z]/(?:\*|(?:windows|program files(?: \(x86\))?|programdata|users|system32)(?:/.*)?)?"
+    r")$",
+    re.IGNORECASE,
+)
+_DELETE_CMDS = frozenset({"rm", "rmdir", "shred", "unlink", "remove-item", "ri", "del", "erase", "rd", "clear-content", "clc"})
+_DISK_WIPE_CMDS = frozenset({"format-volume", "clear-disk", "initialize-disk", "diskpart", "wipefs", "fdisk", "parted"})
+_DATA_WIPE_RE = re.compile(r"\b(?:drop\s+(?:database|schema|table)|truncate\s+table|flushall|flushdb)\b", re.IGNORECASE)
+_PIPE_EXEC_RE = re.compile(
+    r"\b(?:curl|wget|irm|iwr|invoke-restmethod|invoke-webrequest)\b[^|\r\n]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|fish|pwsh|powershell(?:\.exe)?|iex|invoke-expression)\b",
+    re.IGNORECASE,
+)
+_SYSTEM_ADMIN_CMDS = frozenset({"shutdown", "reboot", "halt", "poweroff", "stop-computer", "restart-computer", "set-executionpolicy", "schtasks", "takeown"})
 
 
 @dataclass(frozen=True)
@@ -139,11 +181,15 @@ class Permission:
     why and no rule is in force; whoever passed the path has to check it."""
 
     READ_ONLY = frozenset({"read_file", "read_document", "glob", "grep", "search_code", "load_skill", "todo_write", "tool_search", "history_search",
-                           "web_search", "browser_read", "browser_screenshot", "browser_console"})
+                           "web_search", "browser_read", "browser_screenshot", "browser_console", "ask_user", "suggest_next"})
     # browser_read and the like show a page that was agreed to when it was opened.
     # What plan mode and research sub-agents may use. web_fetch changes nothing
     # here either, but the address itself can carry data away, so it asks first
     CHANGES_NOTHING = READ_ONLY | {"web_fetch", "browser_open"}
+    # Tools that may modify files or repository state in the local workspace.
+    # Browser, web, MCP, and read-only tools do not touch workspace files and
+    # must never contend for the workspace writer lock.
+    WORKSPACE_WRITERS = FILE_WRITERS | {"bash", "git", "preview_server", "agent"}
 
     def __init__(self, ask=None, allow_all: bool = False, persist_path: Path | None = None,
                  workspace: str | Path | None = None, readable=None, mode: str = "review"):
@@ -170,7 +216,9 @@ class Permission:
         self.blocked: str | None = None  # while the user is asked after refusals: the reason of the last one
         self._written: set[str] = set()  # the allow rules that the file had when we last looked
         self._reason = ""
+        self._last_verdict = ""
         self._in_a_row = self._blocked = 0
+        self._reviewed_cache: set[tuple] = set()
         if persist_path is not None:
             try:
                 self.rules = _parse_rules(_read_store(persist_path))
@@ -187,29 +235,37 @@ class Permission:
     def confined(self, outside_sandbox=False) -> bool:
         """Does a bash call with this argument run in the sandbox? BashTool asks
         the same question, so what was not approved never runs outside."""
-        return (self.sandboxed or self.sandbox.get("sandbox") == "MXC") and self.mode != "full" and not outside_sandbox
+        return self.sandboxed and self.mode != "full" and not outside_sandbox
 
     def _needs_no_question(self, tool_name: str, arguments: dict) -> bool:
         """The default of the current mode, for a call that no rule covers."""
         if tool_name in self.READ_ONLY:
             return not self.outside(tool_name, arguments) and not _holds_secrets(tool_name, arguments)
         if tool_name == "bash":
-            # the sandbox lets a command write in the working directory, so also delete all of it
-            return self.sandboxed and self.confined(arguments.get("outside_sandbox")) and not _deletes_everything(arguments.get("command"))
+            # the sandbox lets a command write in the working directory, so permanent deletions
+            # (and high-risk commands in review mode) still go through the reviewer
+            if not (self.sandboxed and self.confined(arguments.get("outside_sandbox"))):
+                return False
+            command = arguments.get("command")
+            if _deletes_everything(command):
+                return False
+            return not (self.mode == "review" and _is_high_risk_command(command))
         if tool_name == "git":  # tools/git.py: local only, nothing it runs comes from the sandbox
             args = arguments.get("args") or [""]
             if args[0] in GIT_LOOKS:
                 return True
             return self.mode == "auto" and self.workspace is not None and not git_destructive(args)
-        if tool_name == "browser_act" and arguments.get("action") in ("wait", "resize", "handoff"):
-            return True  # they change nothing on the site: handoff gives it to the user, who decides
+        if tool_name == "browser_act" and _is_safe_browser_act(arguments):
+            return True  # navigation/view actions change nothing on the site; handoff gives it to the user
         if tool_name in ("browser_open", "browser_act"):
             return is_local(self._host(tool_name, arguments))  # the user's own projects
+        if tool_name == "web_fetch" and self.mode == "auto" and _is_safe_public_fetch(arguments.get("url")):
+            return True  # clean public GET without long/sensitive query parameters
+        if tool_name in FILE_WRITERS:
+            return self.mode in ("review", "auto") and self.workspace is not None and not self.outside(tool_name, arguments) \
+                and not self._is_control_file(tool_name, arguments)
         if self.mode != "auto":
             return False
-        if tool_name in FILE_WRITERS:
-            return self.workspace is not None and not self.outside(tool_name, arguments) \
-                and not self._is_control_file(tool_name, arguments)
         return tool_name == "agent"  # each of its calls is checked by itself
 
     def _is_control_file(self, tool_name: str, arguments: dict) -> bool:
@@ -243,6 +299,8 @@ class Permission:
         if tool_name == "bash":
             if not self.sandboxed or arguments.get("outside_sandbox"):
                 return "Permission denied: unattended commands require an offline sandbox."
+            if _is_high_risk_command(arguments.get("command")):
+                return "Permission denied: high-risk commands are not allowed during unattended tasks."
         elif tool_name not in FILE_WRITERS | {"git", "read_file", "read_document", "glob", "grep", "search_code",
                                               "todo_write", "load_skill", "tool_search", "history_search"}:
             return "Permission denied: external actions and delegation are disabled for unattended tasks."
@@ -262,16 +320,24 @@ class Permission:
         if self._stopped_by("ask", tool_name, arguments) is None:
             if self._needs_no_question(tool_name, arguments):
                 return None
-            if not (tool_name == "bash" and self.sandbox.get("sandbox") == "MXC") and any(
-                    self._allows(rule, tool_name, arguments) and not self._too_broad(rule) for rule in self.rules["allow"]):
+            if any(self._allows(rule, tool_name, arguments) and not self._too_broad(rule) for rule in self.rules["allow"]):
                 return None
-            if self._reviews() and not self._only_the_user(tool_name, arguments):
+            if self._reviews(tool_name) and not self._only_the_user(tool_name, arguments):
                 if tool_name == "bash" and self.only_looks(arguments.get("command")):
+                    return None
+                cache_key = self._session_review_key(tool_name, arguments)
+                if cache_key is not None and cache_key in self._reviewed_cache:
                     return None
                 refusal = self._review(tool_name, arguments, history)
                 if refusal is None:
                     self._in_a_row = 0
+                    if cache_key is not None:
+                        self._reviewed_cache.add(cache_key)
                     return None
+                # Transient reviewer errors fail closed without counting as security blocks
+                # or escalating to an approval dialog claiming repeated refusals.
+                if self._last_verdict != "block":
+                    return refusal
                 self._in_a_row += 1
                 self._blocked += 1
                 if self.ask is None or (self._in_a_row < MAX_BLOCKED_IN_A_ROW and self._blocked < MAX_BLOCKED):
@@ -315,20 +381,24 @@ class Permission:
 
     # -- auto mode ---------------------------------------------------------------
 
-    def _reviews(self) -> bool:
-        return self.mode == "auto" and self.reviewer is not None
+    def _reviews(self, tool_name: str | None = None) -> bool:
+        if self.reviewer is None:
+            return False
+        if self.mode == "auto":
+            return True
+        return self.mode == "review" and self._is_command(tool_name or "")
 
     def _too_broad(self, rule: Rule) -> bool:
         """Allow rules that would leave the reviewer nothing to do."""
-        return self._reviews() and rule.tool == "bash" and not rule.pattern.startswith("=") and (
+        return self._reviews(rule.tool) and rule.tool == "bash" and not rule.pattern.startswith("=") and (
             rule.pattern == "*" or rule.pattern in _INTERPRETERS)
 
     def _only_the_user(self, tool_name: str, arguments: dict) -> bool:
-        """What no model should decide: whether it stays supervised, and deleting everything."""
+        """What no model should decide: changing MiniCoder's own permission rules and config."""
         if tool_name in FILE_WRITERS:
             path = _path_of(tool_name, arguments)
             return path is None or _resolve(path).is_relative_to(DEFAULT_STORE.parent.resolve())
-        return self._is_command(tool_name) and _deletes_everything(arguments.get("command"))
+        return False
 
     def _review(self, tool_name: str, arguments: dict, history, plan: bool = False) -> str | None:
         facts = {"working directory": str(self._base())}
@@ -347,6 +417,7 @@ class Permission:
             verdict = self.reviewer.review(tool_name, arguments, history(), facts, plan)
         finally:
             self._tell(tool_name, arguments, verdict or Verdict("error", "interrupted"))
+        self._last_verdict = verdict.decision
         if verdict.decision == "allow":
             return None
         self._reason = verdict.reason
@@ -367,29 +438,110 @@ class Permission:
         if self.on_review is not None:
             self.on_review(tool_name, arguments, verdict)
 
+    def _session_review_key(self, tool_name: str, arguments: dict) -> tuple | None:
+        """Session-scoped key for caching low-risk auto-review approvals.
+        Returns None for anything risky, destructive, or sensitive so it is always reviewed."""
+        if self.mode != "auto" or self.unattended:
+            return None
+        if tool_name == "web_fetch":
+            url = arguments.get("url")
+            if not _is_cacheable_fetch(url):
+                return None
+            host = host_of(url)
+            return ("web_fetch", host) if host else None
+        if tool_name == "bash":
+            command = arguments.get("command")
+            if not isinstance(command, str) or not command.strip():
+                return None
+            if _deletes_everything(command) or _is_high_risk_command(command) or _has_delete_cmd(command):
+                return None
+            if ".env" in command.lower() or ".git" in command.lower():
+                return None
+            outside = bool(arguments.get("outside_sandbox"))
+            core = self._normalize_dev_command(command)
+            if core is not None:
+                return ("bash_dev", outside, core)
+            # Only cache exact repeats of simple commands without expansion or redirection.
+            if not re.search(r"[`$<>]|<\(|>\(", command):
+                return ("bash_exact", outside, " ".join(command.split()))
+        return None
+
+    def _normalize_dev_command(self, command: str) -> str | None:
+        """Normalize harmless workspace `cd` and tail/exit wrappers around standard dev/test commands."""
+        text = command.strip()
+        if "\n" in text or "\r" in text or re.search(r"`|<\(|>\(", text):
+            return None
+        # Strip one leading `cd <dir inside workspace> &&` or `;`
+        m = re.match(r"^(?:cd|set-location|sl)\s+([^;&|]+?)\s*(?:&&|;)\s*(.+)$", text, re.IGNORECASE)
+        if m:
+            raw_dir = m.group(1).strip().strip("\"'")
+            if self.workspace is not None:
+                # Support Git Bash `/e/foo` style drive paths alongside Windows `E:\foo`
+                drive_match = re.fullmatch(r"/([a-zA-Z])(/.*)?", raw_dir)
+                if drive_match and os.name == "nt":
+                    raw_dir = f"{drive_match.group(1).upper()}:{drive_match.group(2) or '/'}"
+                if raw_dir.startswith("~") or self._is_outside(_resolve(Path(raw_dir))):
+                    return None
+            text = m.group(2).strip()
+        # Strip trailing harmless status echo (`; echo "exit=..."` / `; Write-Output "exit=..."`)
+        text = re.sub(r";\s*(?:echo|write-output)\s+[^;|&]+$", "", text, flags=re.IGNORECASE).strip()
+        # Strip trailing read-only output slicing pipe (`| tail -20`, `| head -20`, `| Select-Object -Last 20`)
+        text = re.sub(
+            r"\s*(?:2>&1\s*)?\|\s*(?:(?:tail|head)\s+-\d+|(?:select-object|select)\s+-(?:first|last)\s+\d+|out-string(?:\s+-width\s+\d+)?)\s*$",
+            "",
+            text,
+            flags=re.IGNORECASE,
+        ).strip()
+        text = re.sub(r"\s+2>&1$", "", text).strip()
+        # Reject any shell expansion, chaining, or redirection inside the core command itself
+        if re.search(r"[;$|`<>]|(?<!^)&", text):
+            return None
+        if not _DEV_CMD_RE.match(text):
+            return None
+        # Canonicalize path separators and leading PowerShell call operator `& `
+        norm = re.sub(r"^&\s+", "", text).replace("\\", "/")
+        return " ".join(norm.split()).lower()
+
     def only_looks(self, command) -> bool:
         """Is it obvious that a command changes nothing and stays in the working
         directory? Doubtful ones are not: then somebody has a look at it."""
-        if self.sandbox.get("sandbox") == "MXC":
-            return False  # POSIX shortcuts do not describe PowerShell
-        if not isinstance(command, str) or self.workspace is None or re.search(r"[<>`$\\\r\n(){}*?\[\]#!]|(?<!&)&(?!&)", command) \
+        if not isinstance(command, str) or self.workspace is None or re.search(r"[<>`$\r\n(){}*?\[\]#!]|(?<!&)&(?!&)", command) \
                 or any(rule.tool in FILE_READERS for rule in (*self.rules["deny"], *self.rules["ask"])):
             return False  # with a rule for files, what it reads is not our guess to make
         from .tools.bash import get_tracked_cwd
-        here = Path(get_tracked_cwd() or self.workspace)
+        here = _resolve(Path(get_tracked_cwd() or self.workspace))
         for part in re.split(r"&&|\|\||[|;]", command):
-            try:
-                program, *words = shlex.split(part)
-            except ValueError:  # nothing there, or an open quote
+            tokens = _split_only_looks_tokens(part)
+            if not tokens:
                 return False
-            if program == "git":
+            program, *words = tokens
+            if "/" in program or "\\" in program:
+                return False
+            name = program.lower().removesuffix(".exe")
+            if name in _CD_CMDS:
+                # Allow `cd` / `Set-Location` only when staying inside the workspace.
+                target = None
+                if len(words) == 1 and not words[0].startswith("-"):
+                    target = words[0]
+                elif len(words) == 2 and words[0].lower() in ("-path", "-literalpath"):
+                    target = words[1]
+                else:
+                    return False
+                if not target or target.startswith("~"):
+                    return False
+                resolved = _resolve(here / target)
+                if self._is_outside(resolved):
+                    return False
+                here = resolved
+                continue
+            if name == "git":
                 if not words or words.pop(0) not in _GIT_LOOKS:
                     return False
-            elif program not in _LOOKS:
+            elif name not in _LOOKS:
                 return False
             for word in words:
                 if word.startswith("-"):
-                    if re.search(r"[/~]|^--(?:out|ext|text|no-index|file)", word):
+                    if re.search(r"[/\\~]|^--(?:out|ext|text|no-index|file)", word, re.IGNORECASE):
                         return False
                 elif word.startswith("~") or ".env" in word.lower() or self._is_outside(_resolve(here / word)):
                     return False
@@ -623,6 +775,7 @@ class Permission:
         now = set(map(str, rules["allow"]))
         taken_back, self._written = self._written - now, now
         self.rules["allow"] = [rule for rule in self.rules["allow"] if str(rule) not in taken_back]
+        self._reviewed_cache.clear()
 
     # -- remembering ---------------------------------------------------------------
 
@@ -775,14 +928,208 @@ def _holds_secrets(tool_name: str, arguments: dict) -> bool:
     return path is not None and (_is_dotenv(path.name) or _is_dotenv(_resolve(path).name))
 
 
-def _deletes_everything(command) -> bool:
-    """rm with the root, the home or the whole working directory."""
-    for part in _SEPARATORS.split(command.replace("${HOME}", "~").replace("$HOME", "~")) if isinstance(command, str) else ():
-        words = part.replace('"', "").replace("'", "").split()
-        at = next((i for i, w in enumerate(words) if w.rsplit("/", 1)[-1] in ("rm", "rmdir")), None)
-        # only what comes after it: the dot in `find . -name x -exec rm` is where to search
-        if at is not None and any(_EVERYTHING.fullmatch(w) for w in words[at + 1:]):
+def _normalize_command_vars(command: str) -> str:
+    """Replace common home/system-drive env vars with canonical paths for risk matching."""
+    text = re.sub(r"\$\{?HOME\}?|\$env:(?:HOME|USERPROFILE)\b|%USERPROFILE%", "~", command, flags=re.IGNORECASE)
+    text = re.sub(
+        r"\$env:(?:SystemRoot|WINDIR|ProgramFiles(?:\(x86\))?)\b|%(?:SystemRoot|WINDIR|ProgramFiles(?:\(x86\))?)%",
+        "C:/Windows",
+        text,
+        flags=re.IGNORECASE,
+    )
+    return re.sub(r"\$env:SystemDrive\b|%SystemDrive%", "C:/", text, flags=re.IGNORECASE)
+
+
+def _split_only_looks_tokens(part: str) -> list[str] | None:
+    """Split one read-only clause without stripping Windows backslashes; None on empty or open quote."""
+    tokens, buf, quote = [], [], None
+    for ch in part:
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            else:
+                buf.append(ch)
+        elif ch in ('"', "'"):
+            quote = ch
+        elif ch.isspace():
+            if buf:
+                tokens.append("".join(buf))
+                buf = []
+        else:
+            buf.append(ch)
+    if quote is not None:
+        return None
+    if buf:
+        tokens.append("".join(buf))
+    return tokens or None
+
+
+def _is_safe_browser_act(arguments: dict) -> bool:
+    action = arguments.get("action")
+    if action in _SAFE_BROWSER_ACTIONS:
+        return True
+    if action == "press":
+        key = (arguments.get("text") or "").strip().lower()
+        return key in _SAFE_BROWSER_KEYS
+    return False
+
+
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        return True
+    except ValueError:
+        return False
+
+
+def _is_safe_public_fetch(url) -> bool:
+    """True for clean public GET URLs unlikely to exfiltrate data via URL parameters."""
+    try:
+        parts = split_url(url)
+    except FetchError:
+        return False
+    host = (parts.hostname or "").rstrip(".").lower()
+    if not host or is_local(host) or _is_ip_literal(host):
+        return False
+    if parts.port not in (None, 80, 443):
+        return False
+    if len(parts.path) > 200 or any(len(seg) > 80 for seg in parts.path.split("/")):
+        return False
+    return not (parts.query and (len(parts.query) > 80 or _SENSITIVE_QUERY_RE.search(parts.query)))
+
+
+def _is_cacheable_fetch(url) -> bool:
+    """True when a reviewer-approved web_fetch host can be reused for non-sensitive URLs this session."""
+    try:
+        parts = split_url(url)
+    except FetchError:
+        return False
+    host = (parts.hostname or "").rstrip(".").lower()
+    if not host or is_local(host) or _is_ip_literal(host):
+        return False
+    if parts.port not in (None, 80, 443):
+        return False
+    return not (len(parts.query) > 200 or _SENSITIVE_QUERY_RE.search(parts.query))
+
+
+def _has_delete_cmd(command: str) -> bool:
+    for part in _SEPARATORS.split(command):
+        if any(_cmd_name(w) in _DELETE_CMDS for w in _split_tokens(part)):
             return True
+    return False
+
+
+def _split_tokens(part: str) -> list[str]:
+    """Tokenize one command clause preserving quoted paths (including Windows spaces like Program Files)."""
+    tokens, buf, quote = [], [], None
+    for ch in part:
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            else:
+                buf.append(ch)
+        elif ch in ('"', "'"):
+            quote = ch
+        elif ch.isspace():
+            if buf:
+                tokens.append("".join(buf))
+                buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        tokens.append("".join(buf))
+    return tokens
+
+
+def _cmd_name(word: str) -> str:
+    base = word.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return base[:-4] if base.endswith((".exe", ".cmd", ".bat", ".com")) else base
+
+
+def _deletes_everything(command) -> bool:
+    """Permanent deletion of system/drive/home/broad paths, disk wipes, or database drops."""
+    if not isinstance(command, str):
+        return False
+    if _DATA_WIPE_RE.search(command):
+        return True
+    normalized = _normalize_command_vars(command)
+    for part in _SEPARATORS.split(normalized):
+        words = _split_tokens(part)
+        if not words:
+            continue
+        names = [_cmd_name(w) for w in words]
+        if any(n in _DISK_WIPE_CMDS or n.startswith("mkfs") for n in names):
+            return True
+        if (at := next((i for i, n in enumerate(names) if n in _DELETE_CMDS), None)) is not None:
+            for raw in words[at + 1:]:
+                target = raw.replace("\\", "/")
+                if target.lower().startswith(("-path:", "-literalpath:")):
+                    target = target.split(":", 1)[1]
+                elif (target.startswith("-") or (target.startswith("/") and len(target) == 2 and target[1].isalpha())) \
+                        and not (names[at] in ("rm", "rmdir", "shred", "unlink") and target.startswith("/")):
+                    continue
+                if _EVERYTHING.fullmatch(target):
+                    return True
+        for i, n in enumerate(names):
+            rest = [w.lower() for w in words[i + 1:]]
+            if n == "format" and any(re.fullmatch(r"[a-z]:", w) for w in rest):
+                return True
+            if n == "cipher" and any(w.startswith("/w") for w in rest):
+                return True
+            if n in ("vssadmin", "wbadmin", "reg") and "delete" in rest:
+                return True
+            if n == "bcdedit":
+                return True
+            if n == "dd" and any(w.startswith("of=/dev/") for w in rest):
+                return True
+    return False
+
+
+def _is_high_risk_command(command) -> bool:
+    """Destructive or irreversible commands (aligned with Claude Code & Codex safeguards)."""
+    if not isinstance(command, str):
+        return False
+    if _deletes_everything(command) or _PIPE_EXEC_RE.search(command):
+        return True
+    for part in _SEPARATORS.split(command):
+        words = _split_tokens(part)
+        if not words:
+            continue
+        names = [_cmd_name(w) for w in words]
+        if any(n in _SYSTEM_ADMIN_CMDS for n in names):
+            return True
+        for i, n in enumerate(names):
+            rest = words[i + 1:]
+            lower = [w.lower() for w in rest]
+            if n == "git":
+                # Skip global options like `git -C dir`
+                j = 0
+                while j < len(lower) and lower[j].startswith("-"):
+                    j += 2 if lower[j] in ("-c", "--git-dir", "--work-tree") else 1
+                if j >= len(lower):
+                    continue
+                sub, args = lower[j], lower[j + 1:]
+                if sub == "reset" and "--hard" in args:
+                    return True
+                if sub == "clean" and any(a == "--force" or (a.startswith("-") and not a.startswith("--") and "f" in a[1:]) for a in args):
+                    return True
+                if sub == "checkout" and ("." in args or (args[-2:] == ["--", "."])):
+                    return True
+                if sub == "restore" and "." in args:
+                    return True
+                if sub == "push" and any(a in ("-f", "--force", "--force-with-lease", "--delete") or a.startswith("--force") for a in args):
+                    return True
+                if sub == "stash" and any(a in ("drop", "clear") for a in args):
+                    return True
+                if sub == "branch" and "-D" in rest[j + 1:]:
+                    return True
+            elif (
+                (n == "chmod" and any(a in ("-r", "--recursive") for a in lower) and any("777" in a for a in lower))
+                or (n == "sc" and any(a in ("delete", "config") for a in lower))
+                or (n == "net" and lower and lower[0] in ("user", "localgroup"))
+                or (n == "icacls" and any(a.startswith(("/grant", "/remove", "/deny", "/reset")) for a in lower))
+            ):
+                return True
     return False
 
 

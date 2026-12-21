@@ -67,9 +67,12 @@ function Card({ provider: p, active, onEdit }: { provider: Provider; active: boo
   const test = () => run(() => app.refreshModels(p.id), () => t`连接成功，有 ${app.state.settings?.providers.find((x) => x.id === p.id)?.models.length} 个模型`);
   return (
     <article className="provider" aria-label={nameOf(p)} data-active={active || undefined}>
-      <h3>{nameOf(p)}{active && <span className="badge">{t`生效中`}</span>}</h3>
+      <h3>{nameOf(p)}{active && <span className="badge"><i aria-hidden="true" />{t`生效中`}</span>}</h3>
       <p>{p.supplier || t`通用供应商`}</p>
-      <code>{p.base_url}</code>
+      <div className="endpoint">
+        <code title={p.base_url}>{p.base_url}</code>
+        <button type="button" className="quiet" onClick={() => void navigator.clipboard?.writeText(p.base_url).then(() => app.toast(t`已复制`))}>{t`复制`}</button>
+      </div>
       <p>{t`协议：${PROTOCOLS[p.protocol]} · `}{!p.key ? <b>{t`缺少 API Key`}</b> : p.models.length ? t`${p.models.length} 个模型` : t`还没有获取模型`}{p.model && <>{t` · 默认 ${p.model}`}</>}</p>
       {p.remark && <p>{p.id === ENVIRONMENT ? t(p.remark) : p.remark}</p>}
       {p.key && search && <p className="search" title={t(SEARCH[search]![1])}>{t(SEARCH[search]![0])}
@@ -79,9 +82,9 @@ function Card({ provider: p, active, onEdit }: { provider: Provider; active: boo
       <div className="row">
         <button type="button" onClick={onEdit}>{t`编辑`}</button>
         {p.key && <button type="button" disabled={busy} onClick={test}>{busy ? <span className="spinner" /> : <Icon name="pulse" />}{t`测试`}</button>}
-        <button type="button" className="quiet danger" disabled={busy} onClick={() => run(() => app.removeProvider(p.id, p.name))}>{t`删除`}</button>
         <span className="space" />
-        {active ? <small><Icon name="check" />{t`当前生效`}</small> : <button type="button" className="main" disabled={busy} onClick={() => run(() => app.activateProvider(p.id))}>{t`应用此配置`}</button>}
+        <button type="button" className="quiet danger" disabled={busy} onClick={() => run(() => app.removeProvider(p.id, p.name))}>{t`删除`}</button>
+        {!active && <button type="button" className="main" disabled={busy} onClick={() => run(() => app.activateProvider(p.id))}>{t`应用此配置`}</button>}
       </div>
     </article>
   );

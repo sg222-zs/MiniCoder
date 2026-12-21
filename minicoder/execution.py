@@ -16,8 +16,8 @@ from .events import tool_status
 from .permissions import Permission
 from .tools.agent import AgentTool
 
-# Todos and the browser each operate on a single shared object.
-PARALLEL_SAFE = frozenset(n for n in Permission.CHANGES_NOTHING if n != "todo_write" and not n.startswith("browser_"))
+# Todos, browser actions, and user-facing question tools each interact with shared state/UI.
+PARALLEL_SAFE = frozenset(n for n in Permission.CHANGES_NOTHING if n not in {"todo_write", "ask_user", "suggest_next"} and not n.startswith("browser_"))
 
 
 def may_overlap(tc) -> bool:
@@ -44,6 +44,21 @@ def finish_call(agent, tc, result) -> None:
     agent._count_failure(tc, status)
 
 
+def _can_join(segment: list[int], tc, tool_calls) -> bool:
+    """May `tc` join an existing parallel segment?
+
+    Parallel-safe calls freely overlap with each other and with at most one
+    `todo_write` in the same segment so checklist updates never serialize
+    neighbouring reads, while consecutive `todo_write` calls still run strictly
+    in call order.
+    """
+    if tc.name == "todo_write":
+        return all(may_overlap(tool_calls[j]) for j in segment)
+    if not may_overlap(tc):
+        return False
+    return all(may_overlap(tool_calls[j]) or tool_calls[j].name == "todo_write" for j in segment)
+
+
 def execute_batch(agent, tool_calls, pending, results, record) -> None:
     """Keep the model's order around every call that changes something.
 
@@ -55,7 +70,7 @@ def execute_batch(agent, tool_calls, pending, results, record) -> None:
     """
     segments: list[list[int]] = []
     for i in pending:
-        if segments and may_overlap(tool_calls[i]) and may_overlap(tool_calls[segments[-1][-1]]):
+        if segments and _can_join(segments[-1], tool_calls[i], tool_calls):
             segments[-1].append(i)
         else:
             segments.append([i])
@@ -108,4 +123,9 @@ def _exec_pool(agent, tool_calls, indices, results) -> None:
         with agent.starting_threads():
             futures = {i: pool.submit(run, i) for i in indices}
         for i, future in futures.items():
-            results[i] = future.result()
+            while True:
+                try:
+                    results[i] = future.result(timeout=0.1)
+                    break
+                except concurrent.futures.TimeoutError:
+                    agent._checkpoint()

@@ -1,24 +1,22 @@
-// The card beside a conversation: what has come of it so far.
+// The compact floating card beside a conversation (Antigravity-style restraint).
 import { t } from "../i18n.ts";
 import { useMemo, useState, type ReactNode } from "react";
-import { app, frontPage, nameOf, NO_FILES, useApp } from "../store.ts";
+import { app, frontPage, NO_FILES, useApp } from "../store.ts";
 import type { Session } from "../state.ts";
 import { lines, shorten } from "../tools.ts";
 import { Icon } from "./bits.tsx";
-import { EFFORT_NAMES } from "./Choosers.tsx";
 import { Count } from "./Diff.tsx";
 import { Kind } from "./FileName.tsx";
 import { Subagents } from "./Subagent.tsx";
 import { Jobs } from "./Terminal.tsx";
 
-const FEW = 6;
+const FEW = 4;
 
 export function Overview({ session }: { session: Session }) {
   const files = useApp((s) => s.files[session.id]) ?? NO_FILES;
-  const provider = useApp((s) => s.settings?.providers.find((p) => p.id === s.listing.find((l) => l.session_id === session.id)?.provider));
   const counted = useMemo(() => files.all.map((c) => ({ path: c.path, ...(c.diff ? lines(c.diff) : { add: 0, del: 0 }) })), [files.all]);
   const total = counted.reduce((sum, c) => ({ add: sum.add + c.add, del: sum.del + c.del }), { add: 0, del: 0 });
-  const { todos, sandbox } = session, done = todos.filter((t) => t.status === "done").length;
+  const { todos } = session, done = todos.filter((t) => t.status === "done" || t.status === "skipped").length;
   const page = useApp((s) => frontPage(s.listing.find((l) => l.session_id === session.id)));
   const server = useApp((s) => s.listing.find((l) => l.session_id === session.id)?.server);
   const changes = () => app.review("all");
@@ -36,19 +34,13 @@ export function Overview({ session }: { session: Session }) {
         ))}
         {counted.length > FEW && <button type="button" className="entry" onClick={changes}><span>{t`还有 ${counted.length - FEW} 个文件`}</span></button>}
         <button type="button" onClick={() => app.openTab("files")}><Icon name="folder" /><span>{t`文件`}</span></button>
-        <button type="button" title={page?.url} onClick={() => app.browse()}><Icon name="globe" /><span>{page ? page.title || page.url : t`浏览器`}</span></button>
         <button type="button" title={t`在这个对话的工作目录打开终端`} onClick={() => app.openTab("terminal")}><Icon name="terminal" /><span>{t`终端`}</span>
           {running > 0 ? <small>{t`${running} 个在运行`}</small> : terminal && !terminal.ended && <small>{t`已打开`}</small>}</button>
+        <button type="button" title={page?.url} onClick={() => app.browse()}><Icon name="globe" /><span>{page ? page.title || page.url : t`浏览器`}</span></button>
         {files.branch && <p title={t`git 分支`}><Icon name="branch" /><span>{files.branch}</span>{files.worktree && <small>{t`独立副本`}</small>}</p>}
-        <p title={t`模型`}><Icon name="cube" /><span>{session.model || "…"}</span>{provider && <small>{nameOf(provider)}</small>}</p>
-        {session.effort && session.effort.levels?.length !== 0 && <p title={t`思考程度`}><Icon name="pulse" /><span>{t`思考程度`}</span><small>{t(EFFORT_NAMES[session.effort.chosen])}</small></p>}
-        <p title={session.sandboxProblem || t`命令在这里面运行`}><Icon name="box" /><span>{t`沙箱`}</span><small>{sandbox ? `${sandbox}${session.sandboxProblem && t`（受限）`}` : t`没有`}</small></p>
         <Abilities session={session} />
         {todos.length > 0 && (
-          <div className="part">
-            <button type="button" onClick={() => app.openTab("plan")}><Icon name="plan" /><span>{t`进度`}</span><small>{done}/{todos.length}</small></button>
-            <ol className="todos">{todos.map((t, i) => <li key={i} data-status={t.status}>{t.content}</li>)}</ol>
-          </div>
+          <button type="button" onClick={() => app.openTab("plan")}><Icon name="plan" /><span>{t`进度`}</span><small>{done}/{todos.length}</small></button>
         )}
         {session.subagents.length > 0 && <Section title={t`子 agent`} count={session.subagents.length}><Subagents session={session} few={FEW} /></Section>}
         {(session.commands.length > 0 || running > 0 || server) && <Section title={t`终端任务`} count={session.commands.length}><Jobs session={session} few={FEW} /></Section>}
@@ -73,7 +65,7 @@ function Abilities({ session }: { session: Session }) {
   const page = mcp.length ? "mcp" : "skills";
   return (
     <button type="button" className="abilities" data-warn={failed + waiting > 0 || undefined} title={t`打开设置`} onClick={() => app.openSettings(page)}>
-      <Icon name="box" /><span>{parts.join(" · ")}</span>
+      <Icon name="box" /><span>{parts.join(" · ")}</span><Icon name="chevron" />
     </button>
   );
 }

@@ -12,6 +12,7 @@ import { Count, Diff } from "./Diff.tsx";
 import { Kind } from "./FileName.tsx";
 import { Markdown } from "./Markdown.tsx";
 import { Home } from "./Start.tsx";
+import { StepsList } from "./StepsCard.tsx";
 import { SubagentView } from "./Subagent.tsx";
 import { JobView, TerminalView } from "./Terminal.tsx";
 import { Tree } from "./Tree.tsx";
@@ -37,7 +38,7 @@ export function Tabs({ session }: { session: Session }) {
           const file = typeof one === "object" && "file" in one ? one.file : null, job = typeof one === "object" && "job" in one ? one : null;
           const agent = typeof one === "object" && "agent" in one ? one : null;
           const name = file !== null ? file.split(/[\\/]/).pop()! : job ? short(job.command) : agent ? short(agent.title) : t(NAMES[one as keyof typeof NAMES][1]);
-          const count = one === "changes" && changed ? changed : one === "plan" && todos.length ? `${todos.filter((x) => x.status === "done").length}/${todos.length}` : null;
+          const count = one === "changes" && changed ? changed : one === "plan" && todos.length ? `${todos.filter((x) => x.status === "done" || x.status === "skipped").length}/${todos.length}` : null;
           return (
             <span key={file !== null ? `/${file}` : job ? `job:${job.job}` : agent ? `agent:${agent.agent}` : String(one)} className="tab">
               <button type="button" role="tab" aria-selected={sameTab(tab, one)} aria-label={name} title={file ?? job?.command ?? agent?.title ?? name} onClick={() => app.openTab(one)} onAuxClick={(e) => e.button === 1 && app.closeTab(one)}>
@@ -68,7 +69,7 @@ export function Panel({ session }: { session: Session }) {
       {file !== undefined ? <FileView key={file} session={session} path={file} /> : job ? <JobView key={job.job} session={session} job={job.job} command={job.command} />
         : agent ? <SubagentView session={session} agent={agent} /> : tab === "plan" ? (
         <div className="content">
-          {todos.length ? <ol className="todos">{todos.map((t, i) => <li key={i} data-status={t.status}>{t.content}</li>)}</ol>
+          {todos.length ? <StepsList steps={todos} active={session.running} />
             : <p className="nothing">{t`它把任务分成几步时，进度会显示在这里。`}</p>}
         </div>
       ) : tab === "start" ? <Home session={session} /> : tab === "files" ? <Tree session={session} /> : tab === "browser" ? <BrowserView session={session} />
@@ -141,7 +142,7 @@ const PROBLEMS = { large: "文件太大，不在这里显示。", binary: "这�
 
 function FileView({ session, path }: { session: Session; path: string }) {
   const [file, setFile] = useState<Shown | null>(null), [problem, setProblem] = useState(""), [raw, setRaw] = useState(false);
-  const changes = useApp((s) => s.files[session.id]), asked = useRef(0);
+  const changes = useApp((s) => s.files[session.id]), target = useApp((s) => s.fileTarget), asked = useRef(0);
   const load = () => {
     const turn = ++asked.current;
     app.transport.request("show_file", { session_id: session.id, path }).then((found) => {
@@ -149,7 +150,10 @@ function FileView({ session, path }: { session: Session; path: string }) {
     }, (error) => { if (turn === asked.current) setProblem(explain(error)); });
   };
   useEffect(load, [changes]); // it may be among them
-  const rendered = /\.(md|markdown|svg)$/i.test(path), name = file?.name ?? shorten(path, session.cwd);
+  const isMd = /\.(md|markdown)$/i.test(path), isSvg = /\.svg$/i.test(path), isCsv = /\.(csv|tsv)$/i.test(path), isJson = /\.json$/i.test(path);
+  const rendered = isMd || isSvg || isCsv || isJson, name = file?.name ?? shorten(path, session.cwd);
+  const matchTarget = target && (target.path === path || target.path === file?.path || target.path === name) ? target : null;
+  useEffect(() => { if (matchTarget && rendered) setRaw(true); }, [matchTarget?.seq]);
   return (
     <>
       <div className="tools">
@@ -166,13 +170,63 @@ function FileView({ session, path }: { session: Session; path: string }) {
       </div>
       <div className="content shown">
         {problem ? <p className="nothing">{problem}</p> : !file ? <p className="nothing working">{t`正在打开…`}</p>
-          : /\.(png|jpe?g|gif|webp)$/i.test(name) || (/\.svg$/i.test(name) && !raw) ? <Seen key={asked.current} path={file.path} />
+          : /\.(png|jpe?g|gif|webp)$/i.test(name) || (isSvg && !raw) ? <Seen key={asked.current} path={file.path} />
           : file.text === null ? <p className="nothing">{t(PROBLEMS[file.problem!])}</p>
-          : rendered && !raw ? <Markdown text={file.text} />
-          : <Text text={file.text} name={file.name} />}
+          : isMd && !raw ? <Markdown text={file.text} />
+          : isCsv && !raw ? <CsvView text={file.text} sep={/\.tsv$/i.test(name) ? "\t" : ","} />
+          : isJson && !raw ? <JsonView text={file.text} name={file.name} />
+          : <Text text={file.text} name={file.name} target={matchTarget} />}
       </div>
     </>
   );
+}
+
+const MAX_CSV_ROWS = 500;
+
+function parseDelimited(text: string, sep: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [], cell = "", quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (quoted) {
+      if (c === '"' && text[i + 1] === '"') { cell += '"'; i++; }
+      else if (c === '"') quoted = false;
+      else cell += c;
+    } else if (c === '"') quoted = true;
+    else if (c === sep) { row.push(cell); cell = ""; }
+    else if (c === "\r" || c === "\n") {
+      if (c === "\r" && text[i + 1] === "\n") i++;
+      row.push(cell); cell = "";
+      if (row.some((x) => x !== "")) rows.push(row);
+      row = [];
+      if (rows.length > MAX_CSV_ROWS) break;
+    } else cell += c;
+  }
+  if (cell || row.length) { row.push(cell); rows.push(row); }
+  return rows;
+}
+
+function CsvView({ text, sep }: { text: string; sep: string }) {
+  const parsed = parseDelimited(text, sep);
+  if (!parsed.length) return <p className="nothing">{t`文件是空的。`}</p>;
+  const [head, ...body] = parsed, shown = body.slice(0, MAX_CSV_ROWS);
+  return (
+    <div className="md">
+      <div className="table">
+        <table>
+          <thead><tr>{head!.map((c, i) => <th key={i}>{c}</th>)}</tr></thead>
+          <tbody>{shown.map((r, i) => <tr key={i}>{head!.map((_, j) => <td key={j}>{r[j] ?? ""}</td>)}</tr>)}</tbody>
+        </table>
+      </div>
+      {body.length >= MAX_CSV_ROWS && <p className="nothing">{t`只预览前 ${MAX_CSV_ROWS} 行，切换到“原文”查看全部。`}</p>}
+    </div>
+  );
+}
+
+function JsonView({ text, name }: { text: string; name: string }) {
+  let formatted = text;
+  try { formatted = JSON.stringify(JSON.parse(text), null, 2); } catch { /* show as-is */ }
+  return <Text text={formatted} name={name} target={null} />;
 }
 
 function Seen({ path }: { path: string }) {
@@ -182,11 +236,26 @@ function Seen({ path }: { path: string }) {
 
 const MOST = 5000; // lines
 
-function Text({ text, name }: { text: string; name: string }) {
+function Text({ text, name, target }: { text: string; name: string; target: { line: number; endLine?: number; seq: number } | null }) {
   const all = text.replace(/\n$/, "").split("\n"), shown = all.slice(0, MOST);
+  const nums = useRef<HTMLPreElement>(null);
+  const start = target?.line ?? 0, end = target?.endLine ?? start;
+  useEffect(() => {
+    if (!start || !nums.current) return;
+    const mark = nums.current.querySelector<HTMLElement>("[data-hit]");
+    mark?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+  }, [target?.seq, start]);
   return (
     <>
-      <div className="source"><pre aria-hidden="true">{shown.map((_, i) => i + 1).join("\n")}</pre><pre><Colored text={shown.join("\n")} name={name} /></pre></div>
+      <div className="source">
+        <pre ref={nums} aria-hidden="true">
+          {shown.map((_, i) => {
+            const n = i + 1, hit = start > 0 && n >= start && n <= end;
+            return <span key={n} className={hit ? "hit-line" : undefined} data-hit={hit && n === start ? "" : undefined}>{n}{"\n"}</span>;
+          })}
+        </pre>
+        <pre><Colored text={shown.join("\n")} name={name} /></pre>
+      </div>
       {all.length > MOST && <p className="nothing">{t`只显示前 ${MOST} 行，一共 ${all.length} 行。`}</p>}
     </>
   );

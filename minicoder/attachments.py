@@ -66,18 +66,29 @@ class ToolResult(str):
     status: str | None = None
     background_id: str | None = None
     exit_code: int | None = None
+    error_kind: str | None = None
 
-    def __new__(cls, text: str, attachments=(), status: str | None = None, *, background_id=None, exit_code=None):
+    def __new__(
+        cls,
+        text: str,
+        attachments=(),
+        status: str | None = None,
+        *,
+        background_id=None,
+        exit_code=None,
+        error_kind: str | None = None,
+    ):
         result = super().__new__(cls, text)
         result.attachments = tuple(attachments)
         result.status = status
         result.background_id = background_id
         result.exit_code = exit_code
+        result.error_kind = error_kind
         return result
 
 
-def failed(text: str) -> ToolResult:
-    return ToolResult(text, status="error")
+def failed(text: str, *, error_kind: str | None = None) -> ToolResult:
+    return ToolResult(text, status="error", error_kind=error_kind)
 
 
 # -- files --------------------------------------------------------------------------

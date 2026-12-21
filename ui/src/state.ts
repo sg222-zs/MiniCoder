@@ -5,12 +5,13 @@
 // reduce() returns a new Session and leaves the old one as it is. Turns and items
 // that have not changed stay the same objects, so that only what is new is drawn.
 import type {
-  ApprovalRequest, Arguments, Attachment, Constraint, Decision, EffortState, HostMessage, McpStatus, Memory, Mode, Review, SessionEvent, Task, TaskInfo, ToolStatus, Unfinished, Usage,
+  ApprovalRequest, Arguments, Attachment, Constraint, Decision, EffortState, FollowupSuggestion, HostMessage, McpStatus, Memory, Mode, QuestionRequest, QuestionResolutionStatus, Review, SessionEvent, Task, TaskInfo, ToolErrorKind, ToolStatus, Unfinished, Usage,
 } from "./protocol.ts";
 
 export interface Tool {
   kind: "tool"; key: number; call_id: string; name: string; arguments: Arguments;
   status: ToolStatus | "running"; result: string; duration_ms: number | null; attachments: Attachment[];
+  error_kind?: ToolErrorKind;
   /** in auto mode, if it was not harmless from the start */
   review?: { decision: Review | "running"; reason: string };
 }
@@ -23,6 +24,7 @@ export type Note =
   | { note: "page_checked"; url: string; errors: string }
   | { note: "blocked"; reason: string; name: string; arguments: Arguments }
   | { note: "subtask"; decision: Decision | "interrupted"; name: string; arguments: Arguments }
+  | { note: "question"; status: QuestionResolutionStatus; summary: string }
   | { note: "remembered"; memory: Memory };
 /** A message of the user that was sent while the turn ran, and joined it */
 export interface AddedMessage { kind: "added"; key: number; id: string | null; text: string; attachments: Attachment[] }
@@ -42,6 +44,10 @@ export interface Turn {
   duration_ms: number | null;
   /** when it ended, in ms since 1970, if that is known */
   at: number | null;
+  /** how this turn ended, if finished */
+  status?: "done" | "max_rounds" | "cut_off" | "circling" | "interrupted" | "error";
+  /** latest checklist snapshot written during this turn */
+  steps?: Todo[];
   /** it has changed files, and they can be taken back */
   undo?: boolean;
   checked?: TaskInfo["verification"];
@@ -52,7 +58,12 @@ export interface Approval extends ApprovalRequest {
   linked: boolean;
 }
 
-export interface Todo { content: string; status: "pending" | "in_progress" | "done" }
+export type TodoStatus = "pending" | "in_progress" | "done" | "skipped" | "failed";
+export interface Todo { content: string; status: TodoStatus }
+export interface LlmRetry { attempt: number; max_attempts: number; reason: string }
+
+/** True when every task in the list is completed or intentionally skipped. */
+export const isTodoSettled = (list: Todo[]): boolean => list.every((t) => t.status === "done" || t.status === "skipped");
 
 /** A command the conversation has run, also after it has ended. key: unique, also across engines.
  * gone: of an engine before this one, whose logs went with it */
@@ -100,7 +111,13 @@ export interface Session {
   usage: Usage | null;
   turns: Turn[];
   approvals: Approval[];
+  questions: QuestionRequest[];
+  followup: FollowupSuggestion | null;
   todos: Todo[];
+  /** high-level live activity phrase for the running turn */
+  focus: string;
+  /** transient upstream retry currently in progress, cleared as soon as output resumes */
+  retry: LlmRetry | null;
   /** commands in the background */
   tasks: Task[];
   /** every command it has run, the oldest first, and every sub-agent */
@@ -117,7 +134,7 @@ export function begin(message: Extract<HostMessage, { type: "reset" }>): Session
   return {
     id: message.session_id, stream: message.stream, after: 0, cwd: message.cwd, project: message.project,
     up: false, running: false, compacting: false, stopped: null, unfinished: null, mcp: [], skills: null, mode: "review", model: "", effort: null, plan: false, planned: false,
-    sandbox: null, sandboxProblem: "", usage: null, turns: [], approvals: [], todos: [], tasks: [], asides: [], names: {},
+    sandbox: null, sandboxProblem: "", usage: null, turns: [], approvals: [], questions: [], followup: null, todos: [], focus: "", retry: null, tasks: [], asides: [], names: {},
     commands: [], subagents: [], engine: 0,
   };
 }
@@ -156,7 +173,7 @@ function apply(s: Session, e: SessionEvent): void {
         engine: s.engine + 1,
         commands: s.commands.map((c) => ({ ...c, gone: true, ...(c.status === "running" && { status: "stopped by the user" }) })),
         subagents: s.subagents.map((a) => (a.status === "running" ? { ...a, status: "interrupted" } : a)),
-        up: true, compacting: false, stopped: null, unfinished: e.unfinished?.reason ?? null, mcp: e.mcp ?? [], skills: e.skills ?? null, plan: e.plan_mode, mode: e.mode, model: e.model, effort: e.effort ?? null, sandbox: e.sandbox, sandboxProblem: e.sandbox_problem ?? "",
+        up: true, running: false, compacting: false, focus: "", retry: null, stopped: null, unfinished: e.unfinished?.reason ?? null, mcp: e.mcp ?? [], skills: e.skills ?? null, plan: e.plan_mode, mode: e.mode, model: e.model, effort: e.effort ?? null, sandbox: e.sandbox, sandboxProblem: e.sandbox_problem ?? "",
       });
       break;
     case "turn_started": {
@@ -164,9 +181,12 @@ function apply(s: Session, e: SessionEvent): void {
       const attachments = e.attachments ?? [];
       s.running = true;
       s.planned = false;
+      s.followup = null;
+      s.focus = "";
+      s.retry = null;
       s.unfinished = null; // it goes on, or the user has chosen something else
       // a list that is done belongs to the work before
-      if (s.todos.every((t) => t.status === "done")) s.todos = [];
+      if (isTodoSettled(s.todos)) s.todos = [];
       if (attachments.length) s.names = { ...s.names, ...Object.fromEntries(attachments.map((a) => [a.id, a.name])) };
       s.turns.push({ key: e.seq, user: { text: e.text, attachments }, items: [], duration_ms: null, at: null });
       break;
@@ -184,13 +204,19 @@ function apply(s: Session, e: SessionEvent): void {
       turn.user = { ...turn.user, attachments: turn.user.attachments.map((a) => ({ ...a, read: read.get(a.id) ?? a.read })) };
       break;
     }
+    case "llm_retry":
+      s.retry = { attempt: e.attempt, max_attempts: e.max_attempts, reason: e.reason };
+      break;
     case "text_delta":
+      s.retry = null;
       grow(s, "text", e);
       break;
     case "reasoning_delta":
+      s.retry = null;
       grow(s, "thinking", e);
       break;
     case "tool_started":
+      s.retry = null;
       items(s).push({
         kind: "tool", key: e.seq, call_id: e.call_id, name: e.name, arguments: e.arguments,
         status: "running", result: "", duration_ms: null, attachments: [],
@@ -201,8 +227,18 @@ function apply(s: Session, e: SessionEvent): void {
       const list = items(s), at = list.findLastIndex((i) => i.kind === "tool" && i.call_id === e.call_id && i.status === "running");
       const tool = list[at];
       if (tool?.kind !== "tool") break;
-      list[at] = { ...tool, status: e.status, result: e.result, duration_ms: e.duration_ms, attachments: e.attachments ?? [] };
-      if (e.name === "todo_write" && e.status === "ok") s.todos = todos(tool.arguments);
+      list[at] = {
+        ...tool, status: e.status, result: e.result, duration_ms: e.duration_ms, attachments: e.attachments ?? [],
+        ...(e.error_kind ? { error_kind: e.error_kind } : {}),
+      };
+      if (e.name === "todo_write" && e.status === "ok") {
+        const parsed = todos(tool.arguments);
+        const focus = typeof tool.arguments.focus === "string" ? tool.arguments.focus.trim() : "";
+        s.todos = parsed;
+        s.focus = parsed.length && !isTodoSettled(parsed) ? focus : "";
+        const turn = s.turns.at(-1);
+        if (turn) turn.steps = parsed.length ? parsed : undefined;
+      }
       break;
     }
     case "approval_requested": {
@@ -217,6 +253,24 @@ function apply(s: Session, e: SessionEvent): void {
       s.approvals = s.approvals.filter((a) => a !== request);
       // otherwise the line of the call shows what has become of it
       if (!request.linked) note(s, e, { note: "subtask", decision: e.decision, name: request.name, arguments: request.arguments });
+      break;
+    }
+    case "question_requested": {
+      const { type: _type, seq: _seq, ...request } = e;
+      s.questions = [...s.questions, request];
+      break;
+    }
+    case "question_resolved": {
+      const request = s.questions.find((q) => q.request_id === e.request_id);
+      s.questions = s.questions.filter((q) => q.request_id !== e.request_id);
+      if (e.status !== "interrupted") {
+        const chosen = Object.values(e.answers ?? {}).flat().filter(Boolean).join(" / ");
+        if (chosen || request) note(s, e, { note: "question", status: e.status, summary: chosen });
+      }
+      break;
+    }
+    case "followup_suggested": {
+      s.followup = { summary: e.summary, question: e.question, actions: e.actions };
       break;
     }
     case "review_started":
@@ -247,9 +301,11 @@ function apply(s: Session, e: SessionEvent): void {
       if (e.task) s.task = e.task;
       else if (s.task) s.task = { ...s.task, status: "attention" };
       s.running = s.compacting = false;
+      s.focus = "";
+      s.retry = null;
       s.planned = s.plan && e.status === "done";
       if (e.usage) s.usage = e.usage;
-      if (s.turns.length) Object.assign(s.turns[s.turns.length - 1]!, { undo: Boolean(e.undo), duration_ms: e.duration_ms ?? null, at: e.at ? e.at * 1000 : null });
+      if (s.turns.length) Object.assign(s.turns[s.turns.length - 1]!, { status: e.status, undo: Boolean(e.undo), duration_ms: e.duration_ms ?? null, at: e.at ? e.at * 1000 : null });
       if (e.task?.verification && s.turns.length) s.turns[s.turns.length - 1]!.checked = e.task.verification;
       if (e.status === "error") note(s, e, { note: "error", text: e.error ?? "" });
       else if (e.status !== "done") note(s, e, { note: e.status });
@@ -266,8 +322,15 @@ function apply(s: Session, e: SessionEvent): void {
       const starts = s.turns.flatMap((t, i) => [...(t.user ? [[i, -1]] : []), ...t.items.flatMap((item, j) => (item.kind === "added" ? [[i, j]] : []))]);
       const [turn = 0, item = -1] = starts.at(-e.turns) ?? [];
       s.turns = s.turns.slice(0, item < 0 ? turn : turn + 1);
-      if (item >= 0) s.turns[turn] = { ...s.turns[turn]!, items: s.turns[turn]!.items.slice(0, item) };
+      if (item >= 0) {
+        const kept = s.turns[turn]!.items.slice(0, item);
+        const stepTool = kept.findLast((i): i is Tool => i.kind === "tool" && i.name === "todo_write" && i.status === "ok");
+        const stepList = stepTool ? todos(stepTool.arguments) : [];
+        s.turns[turn] = { ...s.turns[turn]!, items: kept, steps: stepList.length ? stepList : undefined };
+      }
       s.planned = false;
+      s.followup = null;
+      s.focus = "";
       s.todos = todos((s.turns.flatMap((t) => t.items).findLast((i) => i.kind === "tool" && i.name === "todo_write" && i.status === "ok") as Tool | undefined)?.arguments ?? {});
       break;
     }
@@ -332,7 +395,7 @@ function apply(s: Session, e: SessionEvent): void {
       if (e.usage) s.usage = e.usage;
       break;
     case "engine_stopped":
-      Object.assign(s, { up: false, running: false, compacting: false, tasks: [], approvals: [], asides: s.asides.map((a) => ({ ...a, running: false })), stopped: { code: e.code, stderr: e.stderr } });
+      Object.assign(s, { up: false, running: false, compacting: false, focus: "", retry: null, tasks: [], approvals: [], questions: [], asides: s.asides.map((a) => ({ ...a, running: false })), stopped: { code: e.code, stderr: e.stderr } });
       break;
     case "mcp_changed":
       s.mcp = e.servers;
@@ -369,8 +432,12 @@ function grow(s: Session, kind: "text" | "thinking", e: { seq: number; text: str
 
 const same = (a: Arguments, b: Arguments) => JSON.stringify(a) === JSON.stringify(b);
 
+const TODO_STATUSES = new Set<string>(["pending", "in_progress", "done", "skipped", "failed"]);
+
 function todos({ tasks }: Arguments): Todo[] {
-  return Array.isArray(tasks) ? tasks.filter((t): t is Todo => typeof t?.content === "string" && typeof t?.status === "string") : [];
+  return Array.isArray(tasks)
+    ? tasks.filter((t): t is Todo => typeof t?.content === "string" && typeof t?.status === "string" && TODO_STATUSES.has(t.status))
+    : [];
 }
 
 /** The list of commands, with what the engine says of those it knows now. One it no longer

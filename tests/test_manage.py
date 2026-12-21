@@ -57,6 +57,37 @@ def test_delete_takes_everything_of_one_conversation(home, repo):  # noqa: F811
         session.delete_session("one")
 
 
+def test_delete_removes_read_only_snapshot_objects(home, repo):  # noqa: F811
+    """git writes its objects read-only; on Windows that made rmtree fail with WinError 5, and the
+    conversation stayed listed and could never be deleted (nor any archived one)."""
+    import stat
+
+    fill("one", repo)
+    obj = snapshots.FOLDER / "one" / "objects" / "80" / "6e96"
+    obj.parent.mkdir(parents=True)
+    obj.write_bytes(b"blob")
+    os.chmod(obj, stat.S_IREAD)
+    os.chmod(obj.parent, stat.S_IREAD | stat.S_IEXEC)
+    session.delete_session("one")
+    assert [p for p in stores("one") if p.exists()] == []
+
+
+def test_delete_with_missing_ok_cleans_what_is_left(home, repo):  # noqa: F811
+    fill("one", repo)
+    (session.SESSIONS_DIR / "one.json").unlink()
+    session.delete_session("one", missing_ok=True)
+    assert [p for p in stores("one") if p.exists()] == []
+
+
+def test_a_project_is_one_whatever_the_case_of_its_path(home, repo):  # noqa: F811
+    if os.name != "nt":
+        pytest.skip("paths are case-sensitive here")
+    said("one", repo)
+    projects.touch(str(repo).upper())
+    assert len(projects.list_projects()) == 1
+    assert [s["id"] for s in projects.sessions_of(str(repo).lower())] == ["one"]
+
+
 def test_archived_stays_archived_and_comes_back(home, repo):  # noqa: F811
     said("one", repo)
     session.set_session_archived("one", True)
@@ -147,8 +178,10 @@ def test_rename_pin_archive_hold_after_a_restart(home, repo, script):  # noqa: F
         again.proc.stdout.close()
 
 
-def test_what_runs_is_neither_archived_nor_deleted(window, script):  # noqa: F811
-    script["slow"] = [[("bash", {"command": "sleep 30"})]]
+def test_what_runs_is_neither_archived_nor_deleted(window, script, repo):  # noqa: F811
+    outside = repo.parent / "outside.txt"
+    outside.write_text("hi")
+    script["slow"] = [[("read_file", {"file_path": str(outside)})]]
     s = window.open()
     window.send("user_message", session_id=s, text="slow")
     window.wait(s, "approval_requested")

@@ -16,6 +16,7 @@ run with --upgrade, which writes requirements.txt again.
 
 import argparse
 import hashlib
+import os
 import platform
 import shutil
 import subprocess
@@ -110,6 +111,8 @@ def main() -> None:
             shutil.rmtree(path) if path.is_dir() else path.unlink()
     for name in ("include", "share", "tcl", "libs", "Scripts"):
         shutil.rmtree(RUNTIME / name, ignore_errors=True)
+    if windows:
+        bundle_mxc()
     if build.endswith("linux-gnu"):  # the program contains it; the file is for others that embed Python
         for path in (RUNTIME / "lib").glob("libpython*"):
             path.unlink()
@@ -123,6 +126,23 @@ def main() -> None:
     print(run("-c", "import minicoder.start, minicoder.host.pipe, openpyxl, pypdf, sys; print(sys.version)").strip())
     size = sum(f.stat().st_size for f in RUNTIME.rglob("*") if f.is_file())
     print(f"{RUNTIME}: {size / 1e6:.0f} MB")
+
+
+def bundle_mxc() -> None:
+    """Copy wxc-exec.exe into runtime/mxc so installed Windows builds find it automatically."""
+    candidates = [
+        Path(env) if (env := (os.getenv("MINICODER_MXC") or "").strip()) else None,
+        HERE.parent.parent / "mxc" / "src" / "target" / "release" / "wxc-exec.exe",
+        Path(found) if (found := shutil.which("wxc-exec.exe")) else None,
+    ]
+    source = next((p.resolve() for p in candidates if p is not None and p.is_file()), None)
+    if source is None:
+        print("wxc-exec.exe not found; Windows MXC sandbox will fall back to the host unless installed separately.", flush=True)
+        return
+    dest = RUNTIME / "mxc" / "wxc-exec.exe"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, dest)
+    print(f"Bundled MXC: {source} -> {dest}", flush=True)
 
 
 if __name__ == "__main__":

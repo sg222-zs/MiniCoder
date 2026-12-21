@@ -16,8 +16,13 @@ const CYCLE: Choice[] = ["review", "auto", "plan"];
 export function Composer({ children }: { children?: ReactNode }) {
   const view = useApp((s) => s.view), session = useSession();
   const draft = useApp((s) => s.drafts[s.view]) ?? NOTHING, sending = useApp((s) => Boolean(s.outbox[s.view]));
+  const stopping = useApp((s) => Boolean(s.stopping[s.view]));
   const starting = useApp((s) => s.starting), dragging = useApp((s) => s.dragging), settings = useApp((s) => s.settings);
   const fresh = useApp((s) => s.fresh);
+  const canWorktree = useApp((s) => {
+    const path = s.fresh.project ?? s.projects?.[0]?.path ?? null;
+    return Boolean(path && s.projects?.find((p) => p.path === path)?.git);
+  });
   const field = useRef<HTMLTextAreaElement>(null), chooser = useRef<HTMLInputElement>(null);
   const isNew = view === NEW, running = Boolean(session?.running || session?.compacting), up = isNew ? !starting : Boolean(session?.up);
 
@@ -36,9 +41,11 @@ export function Composer({ children }: { children?: ReactNode }) {
     cursor.current = null;
   }, [draft.text]);
   useLayoutEffect(() => {
-    const { style } = field.current!;
-    style.height = "auto";
-    style.height = `${field.current!.scrollHeight}px`;
+    const el = field.current!;
+    el.style.height = "auto";
+    const h = el.scrollHeight;
+    el.style.height = `${h}px`;
+    el.style.overflowY = h > window.innerHeight * 0.4 ? "auto" : "hidden";
   }, [draft.text, view]);
 
   const add = async (files: File[] | Promise<File[]>) => {
@@ -118,6 +125,9 @@ export function Composer({ children }: { children?: ReactNode }) {
           <label>{t`总 Token 预算`}<input required type="number" min="1" max="100000000" value={task.max_tokens || ""}
             onChange={e => app.edit(view, { task: { ...task, max_tokens: Number(e.target.value) } })} /></label>
           <label><input type="checkbox" checked={task.unattended} onChange={e => app.edit(view, { task: { ...task, unattended: e.target.checked } })} />{t`无人值守`}</label>
+          {isNew && canWorktree && (
+            <label><input type="checkbox" checked={fresh.worktree} onChange={e => app.set({ fresh: { ...fresh, worktree: e.target.checked } })} />{t`在独立副本（Worktree）中运行`}</label>
+          )}
           <label className="acceptance">{t`验收条件`}<input maxLength={2000} value={task.acceptance} placeholder={t`可选，填写后启用独立验收`}
             onChange={e => app.edit(view, { task: { ...task, acceptance: e.target.value } })} /></label>
           <label className="acceptance">{t`检查命令`}<input maxLength={1000} value={task.check_command ?? ""} placeholder={t`可选，例如 python -m pytest -q`}
@@ -136,7 +146,7 @@ export function Composer({ children }: { children?: ReactNode }) {
         {(draft.files.length > 0 || draft.comments.length > 0 || draft.marks.length > 0) && (
           <div className="added" aria-label={t`附件`}>
             {draft.files.map((file, i) => (
-              <div key={i} title={file.name}>
+              <div key={i} className={file.preview ? "has-img" : undefined} title={file.name}>
                 {file.preview ? <img src={file.preview} alt={file.name} /> : <span>{file.name}</span>}
                 <button type="button" aria-label={t`移除 ${file.name}`} onClick={() => app.edit(view, { files: draft.files.filter((f) => f !== file) })}><Icon name="close" /></button>
               </div>
@@ -200,9 +210,9 @@ export function Composer({ children }: { children?: ReactNode }) {
           <ModeMenu mode={mode} session={session} disabled={!up} />
           <UsageRing session={session} />
           {running && empty
-            ? <button type="button" className="round" aria-label={t`停止`} title={t`停止（Esc）`} onClick={() => app.interrupt()}><Icon name="stop" /></button>
+            ? <button type="button" className="round" data-stopping={stopping || undefined} aria-label={stopping ? t`正在停止…` : t`停止`} title={stopping ? t`正在停止…` : t`停止（Esc）`} onClick={() => app.interrupt()}><Icon name="stop" /></button>
             : (
-              <button type="submit" className="round main" aria-label={t`发送`} title={!up ? t`启动中` : running && task ? t`下一轮执行` : running ? t`发送，模型做完当前这一步就会看到（Enter）` : t`发送（Enter）`} disabled={!up}>
+              <button type="submit" className="round main" data-empty={empty || undefined} aria-label={t`发送`} title={!up ? t`启动中` : running && task ? t`下一轮执行` : running ? t`发送，模型做完当前这一步就会看到（Enter）` : t`发送（Enter）`} disabled={!up}>
                 <Icon name="send" />
               </button>
             )}

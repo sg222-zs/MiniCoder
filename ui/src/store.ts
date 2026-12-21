@@ -7,7 +7,7 @@ import { headline, withComments, withMarks, type Comment, type Mark } from "./di
 import { isPicture, MAX_BYTES, MAX_FILES, shrink, type Added } from "./files.ts";
 import { ENVIRONMENT } from "./protocol.ts";
 import type {
-  Attachment, BrowserFrame, BrowserList, Change, Choice, Command, Decision, Effort, ForkFiles, ForkPlan, HostMessage, KeepCopy, Listing, Mode, Project, ProjectSettings, ProviderForm, RewindPlan, SavedSession, Sent, SessionEvent, Settings, SettingValues, TaskOptions, Worktree,
+  Attachment, BrowserFrame, BrowserList, Change, Choice, Command, Decision, Effort, FollowupAction, ForkFiles, ForkPlan, HostMessage, KeepCopy, Listing, Mode, Project, ProjectSettings, ProviderForm, RewindPlan, SavedSession, Sent, SessionEvent, Settings, SettingValues, TaskOptions, Worktree,
 } from "./protocol.ts";
 import { begin, reduce, type AddedMessage, type Session, type Turn } from "./state.ts";
 import { lines, shorten } from "./tools.ts";
@@ -51,10 +51,12 @@ export interface Prefs {
   /** names of fonts on this computer. "": ours */
   font: string;
   mono: string;
+  /** curated typography theme: sans, editorial (serif prose), modern (tight), mono */
+  fontStyle: "sans" | "editorial" | "modern" | "mono";
   contrast: "normal" | "high";
   language: Language;
   /** of the neutral colors and the accent, see style.css */
-  tint: "graphite" | "sand" | "ocean" | "pine";
+  tint: "graphite" | "sand" | "nord" | "ocean" | "pine" | "violet" | "rose" | "amber";
   /** px */
   sidebarWidth: number;
   /** share of what is beside the sidebar */
@@ -101,6 +103,8 @@ export interface State {
   drafts: Record<string, Draft>;
   /** messages on their way: sent, but not in the conversation yet. In the order they were sent */
   outbox: Record<string, Queued[]>;
+  /** conversations for which an interrupt has been sent and is waiting for the turn to stop */
+  stopping: Record<string, boolean>;
   /** files that are still being made smaller */
   preparing: number;
   dragging: boolean;
@@ -116,10 +120,14 @@ export interface State {
   blank: boolean;
   /** the card for questions beside the conversation is open */
   aside: boolean;
+  /** user preference for collapsing the live steps card above the composer */
+  stepsCollapsed: boolean;
   /** the panel takes all the room */
   large: boolean;
   /** a file that the list of changes should show first */
   focus: string | null;
+  /** target line range to scroll/highlight in the file viewer */
+  fileTarget: { path: string; line: number; endLine?: number; seq: number } | null;
   /** conversations that were shown before this one and after it, for "back" and "forward" */
   back: string[];
   forward: string[];
@@ -144,7 +152,7 @@ export interface State {
   prefs: Prefs;
 }
 
-const PREFS: Prefs = { theme: "dark", steps: "grouped", notifyDone: true, sidebar: true, overview: true, desktopPage: false, size: 15, font: "", mono: "", contrast: "normal", language: "zh", tint: "graphite", sidebarWidth: WIDTHS.sidebarWidth.usual, panelWidth: WIDTHS.panelWidth.usual };
+const PREFS: Prefs = { theme: "dark", steps: "grouped", notifyDone: true, sidebar: true, overview: true, desktopPage: false, size: 15, font: "", mono: "", fontStyle: "sans", contrast: "normal", language: "zh", tint: "graphite", sidebarWidth: WIDTHS.sidebarWidth.usual, panelWidth: WIDTHS.panelWidth.usual };
 
 function storedPrefs(): Prefs {
   try {
@@ -158,8 +166,8 @@ export class App {
   state: State = {
     connection: { state: "connecting" }, cwd: null, listing: [], projects: null, settings: null,
     view: NEW, fresh: { project: null, worktree: false, mode: null, model: null, effort: null }, starting: false,
-    sessions: {}, files: {}, scope: "all", drafts: {}, outbox: {}, preparing: 0, dragging: false, seen: {},
-    panel: null, opened: [], unfolded: {}, blank: false, aside: false, large: false, focus: null, back: [], forward: [], dialog: null, page: "models", editing: null, creating: null, project: null, branching: null, terminals: {}, rewind: null, confirm: null, notice: null, toast: null, prefs: storedPrefs(),
+    sessions: {}, files: {}, scope: "all", drafts: {}, outbox: {}, stopping: {}, preparing: 0, dragging: false, seen: {},
+    panel: null, opened: [], unfolded: {}, blank: false, aside: false, stepsCollapsed: false, large: false, focus: null, fileTarget: null, back: [], forward: [], dialog: null, page: "models", editing: null, creating: null, project: null, branching: null, terminals: {}, rewind: null, confirm: null, notice: null, toast: null, prefs: storedPrefs(),
   };
   readonly #listeners = new Set<() => void>();
   #scheduled = false;
@@ -167,6 +175,7 @@ export class App {
   #travelling = false;
   #listedBefore = false;
   #live = new Set<string>(); // conversations whose past has been replayed: what comes now is new
+  #deleting = new Set<string>(); // sessions currently in a delete flow, to avoid duplicate dialogs/requests
   #hasty: { view: string; followUp: boolean } | null = null; // Enter was pressed while files were being prepared
   #taken: { id: string; message: { text: string; attachments: Attachment[] } } | null = null; // see askRewind()
   #answer: (answer: Answer) => void = () => {};
@@ -203,6 +212,10 @@ export class App {
   set(changes: Partial<State>): void {
     this.state = { ...this.state, ...changes };
     this.#emit();
+  }
+
+  toggleSteps(): void {
+    this.set({ stepsCollapsed: !this.state.stepsCollapsed });
   }
 
   #emit(): void {
@@ -269,10 +282,12 @@ export class App {
         return this.#listed(m.sessions);
       case "reset":
         this.#live.delete(m.session_id);
+        this.#clearStopping(m.session_id);
         return this.#keep(begin(m));
       case "events":
         return this.#happened(m.session_id, m.events);
       case "closed":
+        this.#clearStopping(m.session_id);
         this.#forget(m.session_id);
         if (m.session_id === this.state.view) this.newChat();
         return;
@@ -335,15 +350,22 @@ export class App {
     this.set({ sessions });
   }
 
+  #clearStopping(id: string): void {
+    if (!this.state.stopping[id]) return;
+    const { [id]: _, ...stopping } = this.state.stopping;
+    this.set({ stopping });
+  }
+
   #happened(id: string, events: SessionEvent[]): void {
     const session = this.state.sessions[id];
     if (!session) return;
     const live = this.#live.has(id);
     this.#live.add(id);
     this.#setSoon({ sessions: { ...this.state.sessions, [id]: reduce(session, events) } });
-    let files = !live, projects = false;
+    let files = !live, projects = false, stopped = false;
     for (const e of events) {
       if (["tool_finished", "turn_finished", "undo_finished", "turn_undone", "rewound", "file_reverted", "ready"].includes(e.type)) files = true;
+      if (["turn_finished", "compact_finished", "engine_stopped", "turn_started", "ready"].includes(e.type)) stopped = true;
       if (!live) continue;
       if (e.type === "turn_started" || e.type === "message_added") {
         // logs of old versions have no ID: then it is the one that was sent first
@@ -373,6 +395,7 @@ export class App {
         else if (e.reason !== "interrupted") this.set({ notice: { text: t`没能确认 ${e.model} 能不能看图，这条消息没有发送。${e.reason}` } });
       } else if (e.type === "engine_stopped") this.#giveBack(id); // what waited has gone with it
     }
+    if (stopped) this.#clearStopping(id);
     if (files && id === this.state.view) void this.refreshFiles();
     if (projects) void this.refreshProjects();
   }
@@ -402,8 +425,11 @@ export class App {
     return this.state.projects?.flatMap((p) => [...p.sessions, ...p.archived]).find((s) => s.id === id);
   }
 
-  openFile(path: string): void {
+  openFile(path: string, line?: number, endLine?: number): void {
     this.openTab({ file: path });
+    if (line && line > 0) {
+      this.set({ fileTarget: { path, line, ...(endLine && endLine >= line ? { endLine } : {}), seq: (this.state.fileTarget?.seq ?? 0) + 1 } });
+    }
   }
 
   #withTab(tab: Tab): Tab[] {
@@ -490,7 +516,20 @@ export class App {
   }
 
   #projectOf(id: string): string | undefined {
-    return this.state.projects?.find((p) => p.sessions.some((s) => s.id === id))?.path;
+    return this.state.projects?.find((p) => p.sessions.some((s) => s.id === id) || p.archived.some((s) => s.id === id))?.path;
+  }
+
+  #purgeSession(id: string): void {
+    const { [id]: _s, ...sessions } = this.state.sessions;
+    const { [id]: _d, ...drafts } = this.state.drafts;
+    const { [id]: _f, ...files } = this.state.files;
+    const { [id]: _seen, ...seen } = this.state.seen;
+    const { [id]: _stop, ...stopping } = this.state.stopping;
+    this.set({
+      sessions, drafts, files, seen, stopping,
+      back: this.state.back.filter((x) => x !== id),
+      forward: this.state.forward.filter((x) => x !== id),
+    });
   }
 
   #leave(to: string): void {
@@ -574,7 +613,10 @@ export class App {
 
   /** For ever, after the user has said so. A copy with work in it is the user's to decide on. */
   async deleteSession(id: string): Promise<void> {
+    if (this.#deleting.has(id)) return;
     if (this.#running(id)) return this.toast(t`它还在运行，先停下来才能删除。`);
+    this.#deleting.add(id);
+    const project = this.#projectOf(id) ?? this.project();
     try {
       const { worktree } = await this.transport.request("delete_preview", { session_id: id });
       const text = t`删除《${this.title(id)}》？对话、附件和撤销记录都会删掉，不能恢复。项目里的文件不受影响。`;
@@ -588,9 +630,12 @@ export class App {
         return;
       }
       await this.transport.request("delete_session", { session_id: id, worktree: keep });
-      if (this.state.view === id) this.newChat();
+      if (this.state.view === id) this.newChat(project);
+      this.#purgeSession(id);
     } catch (error) {
       this.#fail(error);
+    } finally {
+      this.#deleting.delete(id);
     }
     void this.refreshProjects();
   }
@@ -598,11 +643,29 @@ export class App {
   async deleteArchived(path: string): Promise<void> {
     const all = this.state.projects?.find((p) => p.path === path)?.archived ?? [];
     if (!all.length || !(await this.confirm(t`删除这个项目里 ${all.length} 个已归档的对话？不能恢复。项目里的文件不受影响。`, t`全部删除`, t`取消`, true))) return;
-    let kept = 0;
+    let worktreeKept = 0, failed = 0, firstError = "";
     for (const s of all) {
-      await this.transport.request("delete_session", { session_id: s.id, worktree: "ask" }).catch(() => { kept += 1; });
+      try {
+        await this.transport.request("delete_session", { session_id: s.id, worktree: "ask" });
+        if (this.state.view === s.id) this.newChat(path);
+        this.#purgeSession(s.id);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (/has work/.test(message)) {
+          worktreeKept += 1;
+        } else {
+          failed += 1;
+          if (!firstError) firstError = explain(error);
+        }
+      }
     }
-    if (kept) this.toast(t`有 ${kept} 个没有删除：它们的独立副本里有没保存的工作，请逐个删除。`);
+    if (worktreeKept && failed) {
+      this.toast(t`有 ${worktreeKept} 个独立副本有未保存工作，另有 ${failed} 个删除失败：${firstError}`);
+    } else if (worktreeKept) {
+      this.toast(t`有 ${worktreeKept} 个没有删除：它们的独立副本里有没保存的工作，请逐个删除。`);
+    } else if (failed) {
+      this.toast(t`有 ${failed} 个没有删除：${firstError}`);
+    }
     void this.refreshProjects();
   }
 
@@ -636,6 +699,10 @@ export class App {
     } catch (error) {
       this.#fail(error);
       return void this.refreshProjects();
+    }
+    if (params.delete_sessions) {
+      const removed = this.state.projects?.find((p) => p.path === path);
+      for (const s of [...(removed?.sessions ?? []), ...(removed?.archived ?? [])]) this.#purgeSession(s.id);
     }
     if (this.state.fresh.project === path) this.set({ fresh: { ...this.state.fresh, project: null } });
     if (this.project() === path) this.newChat(null);
@@ -1013,9 +1080,37 @@ export class App {
     return this.send({ type: "approval_response", session_id, request_id, decision });
   }
 
+  answerQuestion(session_id: string, request_id: string, answers: Record<string, string[]>): boolean {
+    return this.send({ type: "question_response", session_id, request_id, action: "answer", answers });
+  }
+
+  dismissQuestion(session_id: string, request_id: string): boolean {
+    return this.send({ type: "question_response", session_id, request_id, action: "dismiss" });
+  }
+
+  holdQuestion(session_id: string, request_id: string, held: boolean): void {
+    this.transport.send({ type: "question_hold", session_id, request_id, held });
+  }
+
+  dismissFollowup(session_id: string): void {
+    const session = this.state.sessions[session_id];
+    if (!session?.followup) return;
+    this.set({ sessions: { ...this.state.sessions, [session_id]: { ...session, followup: null } } });
+  }
+
+  triggerFollowup(session_id: string, action: FollowupAction): void {
+    this.dismissFollowup(session_id);
+    if (!action.prompt.trim()) return;
+    this.edit(session_id, { text: action.prompt });
+    void this.submit();
+  }
+
   interrupt(): void {
-    const session = this.state.sessions[this.state.view];
-    if (session?.running || session?.compacting) this.send({ type: "interrupt", session_id: this.state.view });
+    const id = this.state.view, session = this.state.sessions[id];
+    if (!session?.running && !session?.compacting) return;
+    if (this.send({ type: "interrupt", session_id: id }) && !this.state.stopping[id]) {
+      this.set({ stopping: { ...this.state.stopping, [id]: true } });
+    }
   }
 
   async chooseMode(mode: Choice): Promise<void> {
@@ -1287,6 +1382,7 @@ export function explain(error: unknown): string {
     [/the browser has no window here/, "浏览器在这里没有窗口，只能在面板里用。"],
     [/is not among the changes of this conversation/, "这个文件已经不在改动里了，可能已经退回过。"],
     [/the conversation is running: stop it first/, "对话正在运行，先停下来。"],
+    [/a conversation of this project is running: stop it first/, "这个项目里有对话正在运行，先停下来。"],
     [/the engine is not running/, "这个对话的后台没有在运行，重新打开对话再试。"],
   ] as const) if (pattern.test(text)) return t(meaning);
   return fromHost(text);

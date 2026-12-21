@@ -76,6 +76,19 @@ test("a service that numbers the calls of every reply from 0", () => {
   expect(s.turns[0]!.items).toMatchObject([{ status: "ok", result: "1" }, { status: "error", result: "2" }]);
 });
 
+test("tool_finished carries optional error_kind into tool state", () => {
+  const s = happened(
+    { type: "tool_started", call_id: "c1", name: "bash", arguments: { command: "pip install x" } },
+    { type: "tool_finished", call_id: "c1", name: "bash", status: "error", result: "Errno 11001", duration_ms: 50, error_kind: "sandbox" },
+    { type: "tool_started", call_id: "c2", name: "bash", arguments: { command: "rm -rf /" } },
+    { type: "tool_finished", call_id: "c2", name: "bash", status: "denied", result: "Permission denied", duration_ms: 0, error_kind: "permission" },
+  );
+  expect(s.turns[0]!.items).toMatchObject([
+    { status: "error", error_kind: "sandbox" },
+    { status: "denied", error_kind: "permission" },
+  ]);
+});
+
 test("the approval of a sub-agent leaves a trace, since its calls are not in the log", () => {
   const request = { type: "approval_requested", request_id: "r", name: "bash", arguments: { command: "x" }, preview: "" };
   const asked = happened({ type: "tool_started", call_id: "c", name: "agent", arguments: { task: "t" } }, request);
@@ -92,7 +105,58 @@ test("a finished list makes room with the next message, an unfinished one stays"
     { type: "turn_started", turn_id: "2", text: "next" },
   ];
   expect(happened(...list("done")).todos).toEqual([]);
+  expect(happened(...list("skipped")).todos).toEqual([]);
   expect(happened(...list("pending")).todos).toHaveLength(1);
+  expect(happened(...list("failed")).todos).toHaveLength(1);
+});
+
+test("turn.steps snapshots and session.focus follow todo_write lifecycle", () => {
+  const running = happened(
+    { type: "turn_started", turn_id: "1", text: "build feature" },
+    {
+      type: "tool_started",
+      call_id: "c1",
+      name: "todo_write",
+      arguments: {
+        tasks: [
+          { content: "Verify baseline", status: "done" },
+          { content: "Implement cards", status: "in_progress" },
+          { content: "Skip legacy", status: "skipped" },
+        ],
+        focus: "Building interactive cards",
+      },
+    },
+    { type: "tool_finished", call_id: "c1", name: "todo_write", status: "ok", result: "ok", duration_ms: 1 },
+  );
+  expect(running.focus).toBe("Building interactive cards");
+  expect(running.turns[0]!.steps).toEqual([
+    { content: "Verify baseline", status: "done" },
+    { content: "Implement cards", status: "in_progress" },
+    { content: "Skip legacy", status: "skipped" },
+  ]);
+
+  const finished = reduce(running, at([
+    {
+      type: "tool_started",
+      call_id: "c2",
+      name: "todo_write",
+      arguments: {
+        tasks: [
+          { content: "Verify baseline", status: "done" },
+          { content: "Implement cards", status: "done" },
+          { content: "Skip legacy", status: "skipped" },
+        ],
+      },
+    },
+    { type: "tool_finished", call_id: "c2", name: "todo_write", status: "ok", result: "ok", duration_ms: 1 },
+    { type: "turn_finished", turn_id: "1", status: "done", duration_ms: 5000 },
+    { type: "turn_started", turn_id: "2", text: "follow up" },
+  ]));
+  expect(finished.focus).toBe("");
+  expect(finished.todos).toEqual([]);
+  expect(finished.turns[0]!.status).toBe("done");
+  expect(finished.turns[0]!.steps).toHaveLength(3);
+  expect(finished.turns[1]!.steps).toBeUndefined();
 });
 
 test("an event of a newer version is left out", () => {

@@ -3,12 +3,14 @@ import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState }
 import { apart } from "../diff.ts";
 import type { Arguments, Change, Decision, Memory } from "../protocol.ts";
 import { app, NO_FILES, useApp, type Prefs } from "../store.ts";
-import type { AddedMessage, Item, Session, Tool, Turn } from "../state.ts";
-import { act, ago, alwaysLabel, changed, describe, duration, edited, finder, segments, short, shorten, spent, summary, verb, what, type Counted, type Segment } from "../tools.ts";
+import type { AddedMessage, Item, LlmRetry, Session, Tool, Turn } from "../state.ts";
+import { act, ago, alwaysLabel, changed, describe, duration, edited, failureKind, finder, isQuietTool, segments, short, shorten, spent, summary, verb, what, type Counted, type Segment } from "../tools.ts";
 import { Files, Fold, Icon } from "./bits.tsx";
+import { Ansi } from "./Colored.tsx";
 import { Count, Diff } from "./Diff.tsx";
 import { FileLink, Finder, Kind } from "./FileName.tsx";
 import { Markdown } from "./Markdown.tsx";
+import { StepsList, TurnStepsToggle } from "./StepsCard.tsx";
 
 /** What the lines of one conversation need to know about it */
 interface About { id: string; cwd: string; names: Record<string, string> }
@@ -16,6 +18,7 @@ interface About { id: string; cwd: string; names: Record<string, string> }
 export function Log({ session }: { session: Session }) {
   const { id, cwd, names, turns, stream } = session;
   const steps = useApp((s) => s.prefs.steps), files = useApp((s) => s.files[id]) ?? NO_FILES;
+  const stopping = useApp((s) => Boolean(s.stopping[id]));
   // a new call may bring a new name, but text that streams in does not
   const calls = turns.reduce((n, t) => n + t.items.length, 0);
   const find = useMemo(() => finder([
@@ -26,7 +29,7 @@ export function Log({ session }: { session: Session }) {
   const [below, setBelow] = useState(false); // there is more further down
   const pinned = useRef(true); // follow the reply, unless the reader has scrolled up
   const count = turns.length, undoable = turns.findLastIndex((t) => t.undo);
-  const from = useApp((s) => s.projects?.flatMap((p) => p.sessions).find((x) => x.id === id)?.forked_from);
+  const from = useApp((s) => s.projects?.flatMap((p) => [...p.sessions, ...p.archived]).find((x) => x.id === id)?.forked_from);
   const forkedAfter = useMemo(() => from ? lastCopied(turns, from.messages) : -1, [turns, from?.messages]);
   const newest = useApp((s) => s.outbox[id]?.at(-1)?.id);
   useLayoutEffect(() => {
@@ -41,7 +44,10 @@ export function Log({ session }: { session: Session }) {
   useEffect(() => () => clearTimeout(settled.current), []);
   useLayoutEffect(() => {
     const follow = () => {
-      if (pinned.current) scroll.current!.scrollTop = scroll.current!.scrollHeight;
+      if (pinned.current && scroll.current) {
+        scroll.current.scrollTop = scroll.current.scrollHeight;
+        before.current = scroll.current.scrollTop;
+      }
       look(); // what is folded up may leave nothing to scroll, and then there is no such event
     };
     follow();
@@ -65,7 +71,10 @@ export function Log({ session }: { session: Session }) {
         if (!(e.target as Element).closest("summary, [aria-expanded]")) return;
         pinned.current = false;
         clearTimeout(settled.current);
-        settled.current = window.setTimeout(() => { if (scroll.current) pinned.current = left() < 60; }, 400); // the fold has moved by then
+      }}
+      onWheel={(e) => {
+        if (e.deltaY < 0) pinned.current = false;
+        else if (e.deltaY > 0 && left() < 60) pinned.current = true;
       }}
       onScroll={() => {
         // only upwards is the reader's doing: further down, the text may just have grown since we scrolled
@@ -78,13 +87,19 @@ export function Log({ session }: { session: Session }) {
     >
       <Finder value={find}>
         <div className="log" ref={content} role="log" aria-label={t`对话`}>
-          {turns.map((turn, i) => (
-            <Fragment key={turn.key}>
-              <TurnView turn={turn} running={session.running && i === count - 1} compacting={session.compacting && i === count - 1} id={id} cwd={cwd} names={names} steps={steps}
-                last={i === count - 1} undo={!session.running && !session.compacting && session.up && i === undoable} known={i === count - 1 ? files.turn : undefined} />
-              {i === forkedAfter && <ForkedHere />}
-            </Fragment>
-          ))}
+          {turns.map((turn, i) => {
+            const isLast = i === count - 1;
+            const liveFocus = session.running && isLast ? (session.focus || session.todos.find((x) => x.status === "in_progress")?.content || "") : "";
+            return (
+              <Fragment key={turn.key}>
+                <TurnView turn={turn} running={session.running && isLast} compacting={session.compacting && isLast}
+                  stopping={stopping && isLast} focus={liveFocus} retry={session.running && isLast ? session.retry : null}
+                  waiting={Boolean(session.approvals.length || session.questions.length)} id={id} cwd={cwd} names={names} steps={steps}
+                  last={isLast} undo={!session.running && !session.compacting && session.up && i === undoable} known={isLast ? files.turn : undefined} />
+                {i === forkedAfter && <ForkedHere />}
+              </Fragment>
+            );
+          })}
           <Waiting id={id} running={session.running} />
         </div>
       </Finder>
@@ -125,7 +140,7 @@ function Places({ scroll, turns }: { scroll: React.RefObject<HTMLDivElement | nu
   return (
     <nav className="places" aria-label={t`对话里的位置`}>
       {asked.map(({ i, text }) => (
-        <button key={i} type="button" aria-current={i === here || undefined} aria-label={t`到：${text.slice(0, 60)}`} title={text.slice(0, 200)}
+        <button key={i} type="button" aria-current={i === here || undefined} aria-label={t`到：${text.slice(0, 60)}`} title={text.slice(0, 200)} data-tip={text.slice(0, 40)}
           onClick={() => sections()[i]?.scrollIntoView({ behavior: "smooth", block: "start" })} />
       ))}
     </nav>
@@ -158,19 +173,23 @@ function Quote({ within }: { within: React.RefObject<HTMLDivElement | null> }) {
   );
 }
 
-const TurnView = memo(({ turn, running, compacting, steps, last, known, undo, ...about }: { turn: Turn; running: boolean; compacting: boolean; steps: Prefs["steps"]; last: boolean; known?: Change[]; undo: boolean } & About) => {
+const TurnView = memo(({ turn, running, compacting, stopping, waiting, focus, retry, steps, last, known, undo, ...about }: { turn: Turn; running: boolean; compacting: boolean; stopping: boolean; waiting: boolean; focus: string; retry: LlmRetry | null; steps: Prefs["steps"]; last: boolean; known?: Change[]; undo: boolean } & About) => {
   const { remarks, text } = useMemo(() => apart(turn.user?.text ?? ""), [turn.user?.text]);
+  const [workedOpen, setWorkedOpen] = useState(false);
+  const [stepsOpen, setStepsOpen] = useState(false);
   // when a turn is over, its answer matters. How it got there is behind one line
   const answer = turn.items.findLastIndex((i) => i.kind === "tool" || i.kind === "thinking") + 1; // a note may stand behind it
   // what the user said in between stays where it was said, so the work is not folded up then
-  const worked = steps === "grouped" && !running && turn.user && turn.items.slice(0, answer).some((i) => i.kind === "tool") && !turn.items.some((i) => i.kind === "added")
+  const hasVisibleWork = turn.items.slice(0, answer).some((i) => (i.kind === "tool" && !isQuietTool(i)) || i.kind === "thinking");
+  const worked = steps === "grouped" && !running && turn.user && hasVisibleWork && !turn.items.some((i) => i.kind === "added")
     ? worksteps(turn.items, answer) : null;
+  const turnSteps = !running && turn.steps?.length ? turn.steps : null;
   const shown = worked ? worked.rest : turn.items;
   const list = steps === "all" ? shown.map((item) => ({ type: "item", item }) as const) : segments(shown);
   const row = (s: Segment | { type: "item"; item: Item }, busy: boolean) => (s.type === "item"
     ? s.item.kind === "added" ? <AddedView key={s.item.key} turn={turn} added={s.item} running={running} {...about} /> : <ItemView key={s.item.key} item={s.item} {...about} />
     : (
-      <Fold key={s.key} className="steps" summary={<StepsLine tools={s.tools} busy={busy} {...about} />}>
+      <Fold key={s.key} className="steps" summary={<StepsLine tools={s.tools} busy={busy} focus={busy ? focus : ""} {...about} />}>
         {() => <div className="body">{s.items.map((item) => item.kind !== "added" && <ItemView key={item.key} item={item} {...about} />)}</div>}
       </Fold>
     ));
@@ -184,17 +203,98 @@ const TurnView = memo(({ turn, running, compacting, steps, last, known, undo, ..
         </div>
       )}
       {turn.user && !running && <Below turn={turn} id={about.id} />}
-      {worked && (
-        <Fold className="worked" summary={<><span className="words">{turn.duration_ms === null ? t`工作过程` : t`工作了 ${spent(turn.duration_ms)}`}</span><Icon name="chevron" /></>}>
-          {() => <div className="trace">{segments(worked.before).map((s) => row(s, false))}</div>}
-        </Fold>
+      {(worked || turnSteps) && (
+        <div className="worked-wrap">
+          <div className="worked-bar">
+            {worked && (
+              <button type="button" className="worked-toggle" aria-expanded={workedOpen} onClick={() => setWorkedOpen((v) => !v)}>
+                <span className="words">{turn.duration_ms === null ? t`工作过程` : t`工作了 ${spent(turn.duration_ms)}`}</span>
+                <Icon name="chevron" />
+              </button>
+            )}
+            {turnSteps && <TurnStepsToggle steps={turnSteps} open={stepsOpen} onToggle={() => setStepsOpen((v) => !v)} />}
+          </div>
+          {worked && workedOpen && <div className="trace">{segments(worked.before).map((s) => row(s, false))}</div>}
+          {turnSteps && stepsOpen && <div className="turn-steps-panel"><StepsList steps={turnSteps} active={false} /></div>}
+        </div>
       )}
       {list.map((s, i) => row(s, running && i === list.length - 1))}
-      {compacting ? <p className="status working">{t`正在压缩对话，可能要一两分钟…`}</p> : running && !list.length && <p className="status working">{t`正在思考…`}</p>}
+      {stopping && (running || compacting) ? <p className="status working">{t`正在停止…`}</p>
+        : compacting ? <p className="status working">{t`正在压缩对话，可能要一两分钟…`}</p>
+        : running && !waiting && !turn.items.some((i) => i.kind === "tool" && i.status === "running") && <ThinkingStatus retry={retry} items={turn.items} />}
       {!running && turn.user && <After turn={turn} id={about.id} cwd={about.cwd} last={last} known={known} undo={undo} />}
     </section>
   );
 });
+
+const THINKING_SILENT_S = 8; // seconds without new reasoning tokens before treating the stream as waiting
+const TEXT_SILENT_S = 5; // seconds without new answer tokens before showing a waiting indicator
+
+function ThinkingStatus({ retry, items }: { retry: LlmRetry | null; items: Item[] }) {
+  const last = items.at(-1);
+  const thinking = last?.kind === "thinking" ? last : null;
+  const streamingText = last?.kind === "text" ? last : null;
+  const contentLen = thinking?.text.length ?? streamingText?.text.length ?? 0;
+  const phase = `${items.length}:${retry?.attempt ?? 0}:${retry?.reason ?? ""}:${last?.kind ?? ""}`;
+  const stateRef = useRef({ phase: "", contentLen: -1, startedAt: 0, activeAt: 0 });
+  const now = Date.now();
+  if (stateRef.current.phase !== phase) {
+    stateRef.current = { phase, contentLen, startedAt: now, activeAt: now };
+  } else if (stateRef.current.contentLen !== contentLen) {
+    stateRef.current.contentLen = contentLen;
+    stateRef.current.activeAt = now;
+  }
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    const id = window.setInterval(() => setTick((n) => n + 1), 1000);
+    return () => window.clearInterval(id);
+  }, [phase]);
+
+  const elapsed = Math.max(0, Math.floor((now - stateRef.current.startedAt) / 1000));
+  const silent = Math.max(0, Math.floor((now - stateRef.current.activeAt) / 1000));
+
+  if (retry) {
+    const label = retry.reason === "timeout"
+      ? t`响应超时，正在第 ${retry.attempt}/${retry.max_attempts} 次重连…`
+      : retry.reason === "connection"
+        ? t`连接中断，正在第 ${retry.attempt}/${retry.max_attempts} 次重连…`
+        : retry.reason === "rate_limit"
+          ? t`触发限流，正在第 ${retry.attempt}/${retry.max_attempts} 次重试…`
+          : t`服务暂不可用，正在第 ${retry.attempt}/${retry.max_attempts} 次重试…`;
+    return <p className="status working thinking-live"><span>{label}</span>{elapsed >= 3 && <small className="elapsed">{t`已等待 ${elapsed} 秒`}</small>}</p>;
+  }
+
+  if (streamingText) {
+    if (silent < TEXT_SILENT_S) return null;
+    return (
+      <p className="status working thinking-live">
+        <span>{t`正在思考…`}</span>
+        <small className="elapsed">{t`已等待 ${silent} 秒`}</small>
+      </p>
+    );
+  }
+
+  if (thinking) {
+    const preview = thinking.text.trim().split(/\r?\n/).findLast((line) => line.trim())?.trim().slice(0, 72) ?? "";
+    const stalled = silent >= THINKING_SILENT_S;
+    return (
+      <p className="status working thinking-live">
+        <span>{t`正在思考…`}</span>
+        {preview && <span className="thinking-preview">{preview}</span>}
+        {stalled
+          ? <small className="elapsed">{t`已等待 ${silent} 秒`}</small>
+          : elapsed >= 3 && <small className="elapsed">{t`已思考 ${elapsed} 秒`}</small>}
+      </p>
+    );
+  }
+
+  return (
+    <p className="status working thinking-live">
+      <span>{t`正在思考…`}</span>
+      {silent >= 3 && <small className="elapsed">{t`已等待 ${silent} 秒`}</small>}
+    </p>
+  );
+}
 
 /** The turn with the last of the `messages` of the user that a branch took along */
 function lastCopied(turns: Turn[], messages: number): number {
@@ -331,11 +431,11 @@ function worksteps(items: Item[], answer: number): { before: Item[]; rest: Item[
   return { before: items.slice(0, answer).filter((i) => !loud(i)), rest: [...items.slice(answer), ...items.slice(0, answer).filter(loud)] };
 }
 
-function StepsLine({ tools, busy, cwd, names }: { tools: Tool[]; busy: boolean } & About) {
+function StepsLine({ tools, busy, focus, cwd, names }: { tools: Tool[]; busy: boolean; focus?: string } & About) {
   const now = busy ? tools.findLast((t) => t.status === "running") : undefined;
   return (
     <>
-      <span className={busy ? "words working" : "words"}>{summary(tools)}</span>
+      <span className={busy ? "words working" : "words"}>{busy && focus ? focus : summary(tools)}</span>
       {now && <span className="what">{verb(now.name)} {what(now.arguments, cwd, names)}</span>}
       {now?.review?.decision === "running" && <ReviewMark review={now.review} />}
     </>
@@ -375,6 +475,17 @@ const ItemView = memo(({ item, ...about }: { item: Exclude<Item, AddedMessage> }
           return <p className="status">{t`自动审查拦下了子任务的操作：${item.name} ${what(item.arguments, about.cwd, about.names)}。${item.reason}`}</p>;
         case "subtask":
           return <p className="status">{t`子任务的操作${t(OUTCOME[item.decision])}：${item.name} ${what(item.arguments, about.cwd, about.names)}`}</p>;
+        case "question":
+          return (
+            <p className="status">
+              <Icon name="comment" />{" "}
+              {item.status === "timed_out"
+                ? t`等待超时，已自动选择稳妥项：${item.summary}`
+                : item.status === "dismissed"
+                  ? t`已跳过提问，按稳妥默认继续：${item.summary}`
+                  : t`已回答确认：${item.summary}`}
+            </p>
+          );
         case "remembered":
           return <Remembered memory={item.memory} id={about.id} />;
       }
@@ -398,10 +509,12 @@ function Remembered({ memory, id }: { memory: Memory; id: string }) {
   );
 }
 
-const MARKS = { running: ["•", "运行中"], ok: ["✓", "完成"], error: ["✕", "失败"], denied: ["⊘", "被拒绝"], interrupted: ["–", "已中断"] } as const;
+const MARKS = { running: ["•", "运行中"], ok: ["✓", "完成"], error: ["✕", "失败"], denied: ["⊘", "权限拦截"], interrupted: ["–", "已中断"] } as const;
 
 export function ToolView({ tool, id, cwd, names }: { tool: Tool } & About) {
-  const { status, name, result } = tool, mark = MARKS[status][0], label = t(MARKS[status][1]);
+  const { status, name, result } = tool, failKind = failureKind(tool);
+  const mark = failKind === "sandbox" || failKind === "workspace_busy" ? "⊘" : MARKS[status][0];
+  const label = failKind === "sandbox" ? t`沙箱限制` : failKind === "workspace_busy" ? t`工作区占用` : t(MARKS[status][1]);
   const isEdit = name === "edit_file" && status === "ok", counts = edited(tool);
   const path = typeof tool.arguments.file_path === "string" && !names[tool.arguments.file_path.split(/[\\/]/).pop()!] ? tool.arguments.file_path : null;
   const from = Number(tool.arguments.offset) || 1, to = tool.arguments.limit ? from + Number(tool.arguments.limit) - 1 : null;
@@ -414,22 +527,29 @@ export function ToolView({ tool, id, cwd, names }: { tool: Tool } & About) {
       className="tool"
       summary={
         <>
-          <span className="mark" data-status={status} title={label}>{mark}</span>
+          <span className="mark" data-status={status} data-error-kind={failKind ?? undefined} title={label}>{mark}</span>
           <span className="name" title={name}>{verb(name)}</span>
           {path ? <span className="what named"><FileLink path={path}>{shorten(path, cwd)}</FileLink>{name === "read_file" && (from > 1 || to) && <small>#L{from}{to && `-${to}`}</small>}{counts && <Count add={counts.add} del={counts.del} />}</span>
             : <span className="what">{name === "todo_write" ? "" : what(tool.arguments, cwd, names).replace(/\s+/g, " ")}</span>}
           {tool.review && <ReviewMark review={tool.review} />}
+          {(failKind === "sandbox" || failKind === "permission" || failKind === "workspace_busy") && <span className="fail-tag" data-kind={failKind}>{label}</span>}
           {job && <button type="button" className="quiet job-link" title={t`在右侧打开这条命令的输出`}
             onClick={(e) => { e.preventDefault(); app.openTab({ job, command }); }}><Icon name="terminal" />{t`输出`}</button>}
-          <span className="time">{status === "denied" || status === "interrupted" ? label : duration(tool.duration_ms)}</span>
+          <span className="time">{status === "denied" || status === "interrupted" ? (failKind === "permission" || failKind === "workspace_busy" ? "" : label) : duration(tool.duration_ms)}</span>
         </>
       }
     >
       {() => (
         <div className="body">
           {tool.review && tool.review.decision !== "running" && <p className="review" data-decision={tool.review.decision}><Icon name="shield" />{t(REVIEWED[tool.review.decision])}{tool.review.reason && t`：${tool.review.reason}`}</p>}
-          {!isEdit && <pre>{describe(tool.arguments)}</pre>}
-          {isEdit ? <Diff text={result.slice(result.indexOf("\n") + 1)} /> : status !== "running" && <pre>{result}</pre>}
+          {name === "ask_user" || name === "suggest_next" ? (
+            status !== "running" && <pre><Ansi text={result} /></pre>
+          ) : (
+            <>
+              {!isEdit && <pre>{describe(tool.arguments)}</pre>}
+              {isEdit ? <Diff text={result.slice(result.indexOf("\n") + 1)} /> : status !== "running" && <pre><Ansi text={result} /></pre>}
+            </>
+          )}
           <Files session={id} files={tool.attachments} />
         </div>
       )}
@@ -459,6 +579,7 @@ export function Approvals({ session }: { session: Session }) {
   const { name, preview, outside, leaves_sandbox: leaves, always = name, blocked } = request, args = request.arguments;
   const file = typeof args.file_path === "string" ? what({ file_path: args.file_path }, cwd, names) : "";
   const title = name === "load_skill" ? t`这个技能是项目自带的，第一次使用或内容有变化。看过后可以用吗？`
+    : name === "delete_file" ? t`要删除 ${file}，可以吗？`
     : preview ? t`要修改 ${file}，可以吗？`
     : name === "preview_server" ? t`要在沙箱外启动这个本地服务，可以吗？`
     : leaves ? t`要在沙箱外运行这条命令，可以吗？`

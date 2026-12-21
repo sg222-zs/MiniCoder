@@ -49,7 +49,15 @@ from ..browser.manager import Browser
 from ..effort import LEVELS, supported
 from ..memory import Memory
 from ..runs import WorkspaceWriter
-from ..session import _new_session_id, delete_session, read_session, set_session_archived, set_session_pinned, set_session_title
+from ..session import (
+    _new_session_id,
+    delete_session,
+    read_session,
+    remove_tree,
+    set_session_archived,
+    set_session_pinned,
+    set_session_title,
+)
 from ..skills import SkillLoader
 from . import branches, files, mcp_config, projects, providers, settings, worktrees
 from .changes import revert, session_changes
@@ -57,7 +65,7 @@ from .engine import Engine, coalesce, effort_of, service_of, set_effort, set_ser
 
 PROTOCOL_VERSION = 3
 MAX_IDLE = 4  # processes that wait although nobody looks; each takes about 60 MB
-FORWARDED = {"check_version", "finish_task", "user_message", "withdraw_message", "send_now", "remember", "approval_response", "interrupt", "set_plan_mode", "set_mode", "set_model", "undo", "undo_turn", "stop_task", "to_background", "side_question", "rewind", "set_effort", "compact"}
+FORWARDED = {"check_version", "finish_task", "user_message", "withdraw_message", "send_now", "remember", "approval_response", "question_response", "question_hold", "interrupt", "set_plan_mode", "set_mode", "set_model", "undo", "undo_turn", "stop_task", "to_background", "side_question", "rewind", "set_effort", "compact"}
 
 
 class Host:
@@ -198,7 +206,7 @@ class Host:
             listed = {s["id"] for s in (*project["sessions"], *project["archived"])}
             # saved, and so in the list, only after the first turn
             project["sessions"][:0] = [{"id": e.session_id, "saved_at": "", "preview": (e.preview or "")[:80]}
-                                       for e in begun if e.project == project["path"] and e.session_id not in listed]
+                                       for e in begun if projects.same_path(e.project, project["path"]) and e.session_id not in listed]
         return found
 
     async def changes(self, session_id, last_turn: bool = False) -> list[dict]:
@@ -307,11 +315,7 @@ class Host:
         await self._closed(session_id)
         if record is not None and worktree != "keep" and os.path.isdir(record["path"]):
             await asyncio.to_thread(worktrees.remove, record, True)  # a branch with commits stays
-        try:
-            await asyncio.to_thread(delete_session, session_id)
-        except FileNotFoundError:
-            if engine is None or not engine.empty:
-                raise
+        await asyncio.to_thread(delete_session, session_id, missing_ok=engine is not None)
         self.ring()
 
     async def project_preview(self, path) -> dict:
@@ -323,27 +327,34 @@ class Host:
             if copy and copy["exists"]:
                 status = await asyncio.to_thread(worktrees.status, await asyncio.to_thread(worktrees.find, s["id"]))
                 unsaved += bool(status["uncommitted"] or status["commits"])
-        running = any(e.project == path and e.status in ("running", "waiting") for e in self.sessions.values())
+        running = any(projects.same_path(e.project, path) and e.status in ("running", "waiting") for e in self.sessions.values())
         return {"sessions": len(found), "running": running, "unsaved": unsaved}
 
     async def remove_project(self, path, delete_sessions: bool = False, worktree: str = "ask") -> None:
         """Off the list. The folder stays, always. delete_sessions: its conversations go too, each as with
         delete_session(worktree). Nothing is deleted if one of them runs or, with "ask", has work in its copy."""
+        if any(projects.same_path(e.project, path) and e.status in ("running", "waiting") for e in self.sessions.values()):
+            raise ValueError("a conversation of this project is running: stop it first")
+        found = await asyncio.to_thread(projects.sessions_of, path) if delete_sessions else []
+        if delete_sessions and worktree == "ask":
+            for s in found:
+                record = await asyncio.to_thread(worktrees.find, s["id"]) if s.get("worktree") else None
+                if record is not None and os.path.isdir(record["path"]):
+                    status = await asyncio.to_thread(worktrees.status, record)
+                    if status["uncommitted"] or status["commits"]:
+                        raise ValueError(f"the copy {record['path']} has work in it: keep the copies, or delete them as well")
+        closing = [e.session_id for e in self.sessions.values() if projects.same_path(e.project, path)]
+        for sid in closing:
+            self.close_session(sid)
+        if closing:
+            await asyncio.gather(*(self._closed(sid) for sid in closing))
         if delete_sessions:
-            found = await asyncio.to_thread(projects.sessions_of, path)
-            if any(e.project == path and e.status in ("running", "waiting") for e in self.sessions.values()):
-                raise ValueError("a conversation of this project is running: stop it first")
-            if worktree == "ask":
-                for s in found:
-                    record = await asyncio.to_thread(worktrees.find, s["id"]) if s.get("worktree") else None
-                    if record is not None and os.path.isdir(record["path"]):
-                        status = await asyncio.to_thread(worktrees.status, record)
-                        if status["uncommitted"] or status["commits"]:
-                            raise ValueError(f"the copy {record['path']} has work in it: keep the copies, or delete them as well")
-            for engine in [e for e in self.sessions.values() if e.project == path]:
-                self.close_session(engine.session_id)
+            saved_ids = {s["id"] for s in found}
             for s in found:
                 await self.delete_session(s["id"], "remove" if worktree == "ask" else worktree)
+            for sid in closing:
+                if sid not in saved_ids:
+                    await asyncio.to_thread(delete_session, sid, missing_ok=True)
         await asyncio.to_thread(projects.remove, path)
         self.ring()
 
@@ -698,12 +709,10 @@ class Host:
     async def delete_skill(self, name) -> dict:
         """Only one of the user's own: the built-in ones can be turned off, and a project's belong to it."""
         def delete() -> None:
-            import shutil
-
             for folder in (skills_module.USER_SKILLS_DIR, skills_module.USER_AGENTS_DIR):
                 found = next((s for s in skills_module.scan_dir(folder, "user") if s.name == name), None)
                 if found is not None and found.directory.parent.resolve() == folder.resolve():
-                    shutil.rmtree(found.directory)
+                    remove_tree(found.directory)
                     return
             raise ValueError(f"{name} is not one of your own skills")
 

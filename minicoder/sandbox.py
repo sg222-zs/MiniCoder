@@ -96,6 +96,7 @@ class InterruptibleRunner:
     def __init__(self, inner: Runner):
         self.inner = inner
         self.spawn = inner.spawn  # background tasks outlive an interrupt, so they are not tracked
+        self.name = getattr(inner, "name", "")
         self.description_note = getattr(inner, "description_note", "")
         self._running: dict[int, Callable[[], None]] = {}
         self._stopped = False
@@ -135,10 +136,14 @@ class InterruptibleRunner:
     def stopped(self) -> bool:
         return self._stopped
 
+    def stop(self) -> list[Callable[[], None]]:
+        """Refuse new foreground commands and return kill callbacks for running ones."""
+        self._stopped = True
+        return list(self._running.values())
+
     def kill_running(self) -> None:
         """Kill every foreground command and refuse new ones until resume()."""
-        self._stopped = True
-        for kill in list(self._running.values()):
+        for kill in self.stop():
             kill()
 
     def resume(self) -> None:

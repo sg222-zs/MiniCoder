@@ -213,6 +213,15 @@ class WorkspaceWriter:
         self.file = handle
         return True
 
+    def busy(self) -> bool:
+        """True if another process holds the lock; never retains the lock."""
+        if self.file is not None:
+            return False
+        if not self.acquire():
+            return True
+        self.release()
+        return False
+
     def release(self):
         if self.file is not None:
             self.file.close()

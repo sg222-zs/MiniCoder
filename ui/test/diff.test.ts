@@ -41,7 +41,18 @@ test("neighbouring calls are one line, also with thoughts between them", () => {
   const steps = found[1]!;
   if (steps.type !== "steps") throw new Error();
   expect(steps.items).toHaveLength(5);
-  expect(summary(steps.tools)).toBe("看了 2 个文件，运行 1 条命令，1 个没有成功");
+  expect(summary(steps.tools)).toBe("看了 2 个文件，运行 1 条命令，1 个执行失败");
+});
+
+test("summary separates sandbox limits, permission blocks, and execution errors", () => {
+  const items = [
+    tool(1, "bash", { command: "pip install x" }, "error"),
+    { ...(tool(2, "bash", { command: "Remove-Item a" }, "error") as object), error_kind: "sandbox" },
+    { ...(tool(3, "bash", { command: "Get-ChildItem .." }, "error") as object), result: "Access is denied" },
+    tool(4, "bash", { command: "rm -rf /" }, "denied"),
+    tool(5, "delete_file", { file_path: "tmp.txt" }, "ok"),
+  ] as Extract<Item, { kind: "tool" }>[];
+  expect(summary(items)).toBe("运行 4 条命令，改了 1 个文件，2 个沙箱限制，1 个权限拦截，1 个执行失败");
 });
 
 test("remarks are told apart from the message again", () => {

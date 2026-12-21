@@ -114,6 +114,11 @@ class EditFileTool(Tool):
                 occurrences = content.count(old_string)
 
                 if occurrences == 0:
+                    if stale(p):
+                        return (
+                            f"Error: {file_path} has changed since you last read it (possibly edited by another session or command) "
+                            f"and old_string was not found. Read the file again before editing."
+                        )
                     return f"Error: old_string not found in {file_path}. {_closest(content, old_string)}"
                 if occurrences > 1:
                     return (

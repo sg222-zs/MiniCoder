@@ -8,7 +8,7 @@ from tests.conftest import get_tool
 
 
 def test_tool_count():
-    assert len(ALL_TOOLS) == 8
+    assert len(ALL_TOOLS) == 9
 
 
 def test_all_tools_have_valid_schema():
@@ -461,6 +461,51 @@ def test_todo_write_bad_call_keeps_old_list():
     """Validation happens before the swap: a rejected call must not clobber state."""
     from minicoder.tools.todo import TodoWriteTool
     todo = TodoWriteTool()
-    todo.execute(tasks=[{"content": "keep me", "status": "pending"}])
+    todo.execute(tasks=[{"content": "keep me", "status": "pending"}], focus="Checking baseline")
     todo.execute(tasks=[{"content": "bad", "status": "nope"}])
     assert "keep me" in todo.render()
+    assert todo._focus == "Checking baseline"
+
+
+def test_todo_write_supports_skipped_failed_and_focus():
+    from minicoder.tools.todo import TodoWriteTool
+    todo = TodoWriteTool()
+    r = todo.execute(
+        tasks=[
+            {"content": "verify baseline", "status": "done"},
+            {"content": "skip legacy path", "status": "skipped"},
+            {"content": "run migration", "status": "failed"},
+            {"content": "retry step", "status": "in_progress"},
+        ],
+        focus="Retrying migration step",
+    )
+    assert "2. [skipped] skip legacy path" in r
+    assert "3. [failed] run migration" in r
+    assert todo._focus == "Retrying migration step"
+    assert not todo.settled
+
+    todo.execute(tasks=[
+        {"content": "verify baseline", "status": "done"},
+        {"content": "skip legacy path", "status": "skipped"},
+    ])
+    assert todo.settled
+    assert todo._focus == ""
+
+
+def test_todo_write_rejects_non_string_focus():
+    from minicoder.tools.todo import TodoWriteTool
+    todo = TodoWriteTool()
+    todo.execute(tasks=[{"content": "step", "status": "pending"}], focus="Initial focus")
+    r = todo.execute(tasks=[{"content": "step", "status": "done"}], focus=123)
+    assert "Error: focus must be a string" in r
+    assert todo._focus == "Initial focus"
+    assert "[pending] step" in todo.render()
+
+
+def test_todo_write_clear_resets_focus():
+    from minicoder.tools.todo import TodoWriteTool
+    todo = TodoWriteTool()
+    todo.execute(tasks=[{"content": "step", "status": "in_progress"}], focus="Working")
+    todo.execute(tasks=[])
+    assert todo.render() == ""
+    assert todo._focus == ""

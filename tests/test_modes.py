@@ -53,15 +53,16 @@ CALLS = {
     "settings": ("write_file", {"file_path": ".env", "content": ""}),
     "read elsewhere": ("read_file", {"file_path": "~/notes.txt"}),
     "new site": ("web_fetch", {"url": "https://example.com"}),
+    "suspicious site": ("web_fetch", {"url": "https://example.com/?token=secret"}),
     "mcp": ("mcp__fs__write", {}),
 }
 
 
 @pytest.mark.parametrize(("mode", "sandboxed", "free"), [
-    ("review", True, {"command"}),
-    ("review", False, set()),
-    ("auto", True, {"command", "edit", "new file"}),
-    ("auto", False, {"edit", "new file"}),
+    ("review", True, {"command", "edit", "new file"}),
+    ("review", False, {"edit", "new file"}),
+    ("auto", True, {"command", "edit", "new file", "new site"}),
+    ("auto", False, {"edit", "new file", "new site"}),
     ("full", True, set(CALLS)),
     ("full", False, set(CALLS)),
 ])
@@ -189,10 +190,10 @@ def test_process_confines_commands_or_asks(process, tmp_path):  # noqa: F811
 
 
 def test_process_can_be_told_not_to_use_a_sandbox(process):  # noqa: F811
-    _, client = process([[("bash", {"command": "true"})], "ok"], MINICODER_SANDBOX="off")
+    _, client = process([[("bash", {"command": "echo hi > made"})], '{"decision": "block", "reason": "needs check"}', "ok"], MINICODER_SANDBOX="off")
     assert client.wait("ready")["sandbox"] is None
     client.say()
-    client.wait("approval_requested")
+    assert client.wait("review_finished")["decision"] == "block"
 
 
 # -- how the engine is put together --------------------------------------------------------------------
@@ -218,7 +219,8 @@ def _main(monkeypatch, sandbox=None, **env):
 def test_commands_run_in_the_sandbox_and_nobody_asked_means_no(monkeypatch):
     agent, _ = _main(monkeypatch)
     assert agent.permission.check("bash", {"command": "pytest"}) is None
-    assert agent.permission.check("edit_file", {"file_path": "a.py"}) is not None
+    assert agent.permission.check("edit_file", {"file_path": "a.py"}) is None
+    assert agent.permission.check("write_file", {"file_path": ".env", "content": "x=1"}) is not None
     assert agent.permission.check("bash", {"command": "x", "outside_sandbox": True}) is not None
 
 
@@ -230,6 +232,7 @@ def test_full_mode_keeps_the_sandbox_for_later(monkeypatch):
 
 def test_windows_without_isolation(monkeypatch):
     monkeypatch.delenv("MINICODER_MXC", raising=False)
+    monkeypatch.setattr("minicoder.mxc.find_mxc", lambda workspace: None)
     permission = Permission()
     monkeypatch.setattr(start.sys, "platform", "win32")
     assert start_local_sandbox(permission) is None
@@ -240,7 +243,9 @@ def test_windows_without_isolation(monkeypatch):
 
 def test_no_sandbox_means_asking(monkeypatch):
     agent, _ = _main(monkeypatch, sandbox="bwrap is not installed")
-    assert agent.permission.check("bash", {"command": "ls"}) is not None
+    # Without a sandbox, read-only local commands run directly while mutating commands are reviewed/gated
+    assert agent.permission.check("bash", {"command": "ls"}) is None
+    assert agent.permission.check("bash", {"command": "echo hi > out.txt"}) is not None
     assert agent.permission.sandbox == {"sandbox_problem": "bwrap is not installed"}
 
 

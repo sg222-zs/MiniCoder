@@ -13,12 +13,72 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import re
+import socket
 import threading
 import time
 from dataclasses import dataclass, field
 from functools import cached_property
 from typing import TYPE_CHECKING
+
+_REAL_SLEEP = time.sleep
+
+
+def _httpx_module():
+    try:
+        import httpx2 as httpx
+    except ImportError:
+        import httpx
+    return httpx
+
+
+def _llm_timeout():
+    httpx = _httpx_module()
+    try:
+        read = float(os.environ.get("MINICODER_LLM_TIMEOUT", ""))
+        if read <= 0:
+            read = 45.0
+    except ValueError:
+        read = 45.0
+    return httpx.Timeout(read, connect=15.0, write=30.0, pool=15.0)
+
+
+def _http_limits():
+    httpx = _httpx_module()
+    return httpx.Limits(max_connections=20, max_keepalive_connections=10, keepalive_expiry=10.0)
+
+
+def _make_http_client(timeout):
+    httpx = _httpx_module()
+    return httpx.Client(timeout=timeout, limits=_http_limits())
+
+
+def _close_http_sockets(http_client) -> None:
+    transport = getattr(http_client, "_transport", None)
+    pool = getattr(transport, "_pool", None)
+    conns = getattr(pool, "_connections", None)
+    if not isinstance(conns, (list, tuple, set)):
+        return
+    for conn in list(conns):
+        inner = getattr(conn, "_connection", None)
+        stream = getattr(inner, "_network_stream", None) or getattr(conn, "_network_stream", None)
+        sock = getattr(stream, "_sock", None)
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                sock.close()
+
+
+def _abort_client(client) -> None:
+    http_client = getattr(client, "_client", None) or getattr(client, "_http", None)
+    if http_client is not None:
+        _close_http_sockets(http_client)
+    close = getattr(client, "close", None)
+    if close is not None:
+        with contextlib.suppress(Exception):
+            close()
 
 from . import effort, limits, vision
 from .attachments import images, to_api
@@ -230,6 +290,8 @@ class LLM:
     server_search: dict | None = None
     on_server_search = None
     on_server_search_lost = None
+    # on_retry(attempt, max_attempts, reason): transient network/server retry during chat
+    on_retry = None
 
     def __init__(
         self,
@@ -251,6 +313,100 @@ class LLM:
         self.total_completion_tokens = 0
         self.usage_by_purpose: dict[str, dict[str, int]] = {}
         self._usage_lock = threading.Lock()
+        self._cancel_event = threading.Event()
+        self._active_streams: dict[int, object] = {}
+        self._abort_lock = threading.Lock()
+        self._owned_client = None
+
+    def _cancel_state(self):
+        event = self.__dict__.get("_cancel_event")
+        if event is None:
+            event = self.__dict__["_cancel_event"] = threading.Event()
+        streams = self.__dict__.get("_active_streams")
+        if streams is None:
+            streams = self.__dict__["_active_streams"] = {}
+        lock = self.__dict__.get("_abort_lock")
+        if lock is None:
+            lock = self.__dict__["_abort_lock"] = threading.Lock()
+        return event, streams, lock
+
+    def _cancelled(self) -> bool:
+        event = self.__dict__.get("_cancel_event")
+        return bool(event is not None and event.is_set() and getattr(_purpose, "name", "chat") != "side question")
+
+    def _check_cancelled(self) -> None:
+        if self._cancelled():
+            raise KeyboardInterrupt
+
+    def _sleep(self, seconds: float) -> None:
+        if time.sleep is not _REAL_SLEEP or getattr(_purpose, "name", "chat") == "side question":
+            time.sleep(seconds)
+            self._check_cancelled()
+            return
+        event, _, _ = self._cancel_state()
+        if event.wait(seconds):
+            raise KeyboardInterrupt
+
+    def abort(self) -> None:
+        """Immediately cancel in-flight requests and close active sockets so Windows does not stall."""
+        event, streams, lock = self._cancel_state()
+        event.set()
+        with lock:
+            active = list(streams.values())
+            streams.clear()
+            owned = self.__dict__.get("_owned_client")
+            current = self.__dict__.get("client")
+            if current is not None and current is owned:
+                self.__dict__.pop("client", None)
+                self.__dict__["_owned_client"] = None
+            else:
+                owned = None
+        for stream in active:
+            with contextlib.suppress(Exception):
+                stream.close()
+        if owned is not None:
+            _abort_client(owned)
+        elif current is not None:
+            http_client = getattr(current, "_client", None) or getattr(current, "_http", None)
+            if http_client is not None:
+                _close_http_sockets(http_client)
+
+    def reset_cancel(self) -> None:
+        event = self.__dict__.get("_cancel_event")
+        if event is not None:
+            event.clear()
+
+    def _reset_client(self) -> None:
+        """Drop a cached owned HTTP client so the next retry opens a fresh TCP/TLS connection."""
+        _, _, lock = self._cancel_state()
+        with lock:
+            owned = self.__dict__.get("_owned_client")
+            current = self.__dict__.get("client")
+            if current is not None and current is owned:
+                self.__dict__.pop("client", None)
+                self.__dict__["_owned_client"] = None
+            else:
+                owned = None
+        if owned is not None:
+            _abort_client(owned)
+
+    def _notify_retry(self, attempt: int, max_attempts: int, exc: Exception) -> None:
+        callback = getattr(self, "on_retry", None)
+        if callback is None or getattr(_purpose, "name", "chat") != "chat":
+            return
+        from openai import APIConnectionError, APITimeoutError, RateLimitError
+
+        if isinstance(exc, APITimeoutError):
+            reason = "timeout"
+        elif isinstance(exc, APIConnectionError):
+            reason = "connection"
+        elif isinstance(exc, RateLimitError):
+            reason = "rate_limit"
+        else:
+            code = getattr(exc, "status_code", None)
+            reason = f"http_{code}" if code else "server"
+        with contextlib.suppress(Exception):
+            callback(attempt, max_attempts, reason)
 
     def connect(self, api_key: str, base_url: str | None = None, protocol: str = "openai", auth: str = "bearer",
                 context: int | None = None) -> None:
@@ -259,19 +415,27 @@ class LLM:
         self.model_window = context or None
         self.protocol = protocol
         self._connection = api_key, base_url, auth
-        self.__dict__.pop("client", None)
+        old = self.__dict__.pop("client", None)
+        if old is not None and old is self.__dict__.get("_owned_client"):
+            self.__dict__["_owned_client"] = None
+            _abort_client(old)
         # the same name may mean another model
         self._sees, self._told, self._accepted, self._limits = {}, frozenset(), frozenset(), {}
 
     @cached_property
     def client(self):
         api_key, base_url, auth = self._connection
+        timeout = _llm_timeout()
         if self.protocol == "anthropic":
             from .anthropic_api import AnthropicClient
-            return AnthropicClient(api_key, base_url or "https://api.anthropic.com/v1", auth)
-        from openai import OpenAI
-        headers = {"x-api-key": api_key} if auth == "x-api-key" else None
-        return OpenAI(api_key=api_key, base_url=base_url, default_headers=headers)
+            made = AnthropicClient(api_key, base_url or "https://api.anthropic.com/v1", auth, timeout=timeout, limits=_http_limits())
+        else:
+            from openai import OpenAI
+            headers = {"x-api-key": api_key} if auth == "x-api-key" else None
+            made = OpenAI(api_key=api_key, base_url=base_url, default_headers=headers, max_retries=0,
+                          timeout=timeout, http_client=_make_http_client(timeout))
+        self.__dict__["_owned_client"] = made
+        return made
 
     @staticmethod
     def _is_transient_error(exc: Exception) -> bool:
@@ -571,9 +735,11 @@ class LLM:
             if wanted := max_tokens or params.get("max_tokens"):
                 params["max_tokens"] = self.output_cap(wanted, model, estimate_request(params)[0])
 
+            self._check_cancelled()
             try:
                 stream = self._open_stream(params, self._with_thoughts(messages, model))
             except Exception as e:
+                self._check_cancelled()
                 # Fallback is only for a request that never started streaming.
                 # A 400 or an exhausted mid-stream retry must not be hidden by
                 # replaying already visible output through another model.
@@ -585,11 +751,14 @@ class LLM:
             if model_index and getattr(self, "on_fallback", None):
                 self.on_fallback(model)
             for attempt in range(3):
+                self._check_cancelled()
                 try:
                     return self._drain(stream, on_token, on_reasoning, model=model, asked=estimate_request(params)[0])
                 except (RateLimitError, APITimeoutError, APIConnectionError) as e:
+                    self._check_cancelled()
                     last_err = e
                 except APIError as e:
+                    self._check_cancelled()
                     # retry 5xx mid-stream drops but not 4xx
                     status_code = getattr(e, "status_code", None)
                     if not status_code or status_code < 500:
@@ -598,7 +767,10 @@ class LLM:
                 # Nothing has been executed yet, so re-issuing this same model's
                 # request is safe. Create-time retries stay in _call_with_retry.
                 if attempt < 2:
-                    time.sleep(2**attempt)
+                    if isinstance(last_err, (APITimeoutError, APIConnectionError)):
+                        self._reset_client()
+                    self._notify_retry(attempt + 1, 2, last_err)
+                    self._sleep(2**attempt)
                     stream = self._create_stream(params)
             raise last_err
         raise last_err
@@ -615,83 +787,102 @@ class LLM:
         looped, checked, thought = False, 0, 0
         searches: dict[str, dict] = {}
 
-        for chunk in stream:
-            # usage info comes in the final chunk; getattr-style reads stay safe
-            # across OpenAI SDK objects and litellm's provider-varying shapes
-            usage = getattr(chunk, "usage", None)
-            if usage:
-                # some providers send usage with null fields; coerce to 0 so the
-                # running totals below don't blow up on int + None
-                prompt_tok = getattr(usage, "prompt_tokens", 0) or 0
-                completion_tok = getattr(usage, "completion_tokens", 0) or 0
-                cached = _cached_tokens(usage)
+        _, streams, lock = self._cancel_state()
+        stream_key = id(stream)
+        with lock:
+            if self._cancelled():
+                with contextlib.suppress(Exception):
+                    stream.close()
+                raise KeyboardInterrupt
+            streams[stream_key] = stream
+        try:
+            for chunk in stream:
+                self._check_cancelled()
+                # usage info comes in the final chunk; getattr-style reads stay safe
+                # across OpenAI SDK objects and litellm's provider-varying shapes
+                usage = getattr(chunk, "usage", None)
+                if usage:
+                    # some providers send usage with null fields; coerce to 0 so the
+                    # running totals below don't blow up on int + None
+                    prompt_tok = getattr(usage, "prompt_tokens", 0) or 0
+                    completion_tok = getattr(usage, "completion_tokens", 0) or 0
+                    cached = _cached_tokens(usage)
 
-            if not getattr(chunk, "choices", None):
-                continue
-            delta = chunk.choices[0].delta
-            finish = getattr(chunk.choices[0], "finish_reason", None) or finish
+                if not getattr(chunk, "choices", None):
+                    continue
+                delta = chunk.choices[0].delta
+                finish = getattr(chunk.choices[0], "finish_reason", None) or finish
 
-            # thinking models stream their chain-of-thought separately; show
-            # it when someone is listening, but never mix it into the reply.
-            # reasoning_content is the DeepSeek/Kimi dialect, reasoning is
-            # what aggregators like OpenRouter normalize it to
-            reasoning_content = getattr(delta, "reasoning_content", None)
-            if reasoning_content is not None:
-                if reasoning_parts is None:
-                    reasoning_parts = []
-                reasoning_parts.append(reasoning_content)
-                thought += len(reasoning_content)
-            reasoning = reasoning_content or getattr(delta, "reasoning", None)
-            if reasoning and on_reasoning:
-                on_reasoning(reasoning)
+                # thinking models stream their chain-of-thought separately; show
+                # it when someone is listening, but never mix it into the reply.
+                # reasoning_content is the DeepSeek/Kimi dialect, reasoning is
+                # what aggregators like OpenRouter normalize it to
+                reasoning_content = getattr(delta, "reasoning_content", None)
+                if reasoning_content is not None:
+                    if reasoning_parts is None:
+                        reasoning_parts = []
+                    reasoning_parts.append(reasoning_content)
+                    thought += len(reasoning_content)
+                reasoning = reasoning_content or getattr(delta, "reasoning", None)
+                if reasoning and on_reasoning:
+                    on_reasoning(reasoning)
 
-            # searches that the service has made: DeepSeek's server_tool_calls, or what anthropic_api.py found
-            found_searches = [deepseek_search(call) for step in getattr(delta, "server_tool_calls", None) or ()
-                              for call in _plain(step).get("calls") or ()]
-            if search := getattr(delta, "server_search", None):
-                found_searches.append(search)
-            for search in found_searches:
-                if search and search["id"] not in searches:
-                    searches[search["id"]] = search
-                    if self.on_server_search is not None:
-                        self.on_server_search(search)
+                # searches that the service has made: DeepSeek's server_tool_calls, or what anthropic_api.py found
+                found_searches = [deepseek_search(call) for step in getattr(delta, "server_tool_calls", None) or ()
+                                  for call in _plain(step).get("calls") or ()]
+                if search := getattr(delta, "server_search", None):
+                    found_searches.append(search)
+                for search in found_searches:
+                    if search and search["id"] not in searches:
+                        searches[search["id"]] = search
+                        if self.on_server_search is not None:
+                            self.on_server_search(search)
 
-            if block := getattr(delta, "thinking_block", None):  # see anthropic_api.py
-                blocks.append({"at": said, "block": block})
-            found = getattr(delta, "reasoning_details", None)
-            for part in found if isinstance(found, list) else ():
-                _join(details, part)
+                if block := getattr(delta, "thinking_block", None):  # see anthropic_api.py
+                    blocks.append({"at": said, "block": block})
+                found = getattr(delta, "reasoning_details", None)
+                for part in found if isinstance(found, list) else ():
+                    _join(details, part)
 
-            # accumulate text
-            if getattr(delta, "content", None):
-                content_parts.append(delta.content)
-                said += len(delta.content)
-                if on_token:
-                    on_token(delta.content)
+                # accumulate text
+                if getattr(delta, "content", None):
+                    content_parts.append(delta.content)
+                    said += len(delta.content)
+                    if on_token:
+                        on_token(delta.content)
 
-            # a reply that repeats itself would go on until max_tokens, minutes and many tokens later
-            grown = said + thought
-            if grown >= checked + LOOP_CHECK_EVERY:
-                checked = grown
-                if looping("".join(reasoning_parts or ())) or looping("".join(content_parts)):
-                    looped, finish = True, "length"
-                    break
+                # a reply that repeats itself would go on until max_tokens, minutes and many tokens later
+                grown = said + thought
+                if grown >= checked + LOOP_CHECK_EVERY:
+                    checked = grown
+                    if looping("".join(reasoning_parts or ())) or looping("".join(content_parts)):
+                        looped, finish = True, "length"
+                        break
 
-            # accumulate tool calls across chunks
-            if getattr(delta, "tool_calls", None):
-                for tc_delta in delta.tool_calls:
-                    idx = tc_delta.index
-                    if idx not in tc_map:
-                        tc_map[idx] = {"id": "", "name": "", "args": ""}
-                    if tc_delta.id:
-                        tc_map[idx]["id"] = tc_delta.id
-                    if isinstance(extra := getattr(tc_delta, "extra_content", None), dict):
-                        signatures[idx] = extra
-                    if tc_delta.function:
-                        if tc_delta.function.name:
-                            tc_map[idx]["name"] = tc_delta.function.name
-                        if tc_delta.function.arguments:
-                            tc_map[idx]["args"] += tc_delta.function.arguments
+                # accumulate tool calls across chunks
+                if getattr(delta, "tool_calls", None):
+                    for tc_delta in delta.tool_calls:
+                        idx = tc_delta.index
+                        if idx not in tc_map:
+                            tc_map[idx] = {"id": "", "name": "", "args": ""}
+                        if tc_delta.id:
+                            tc_map[idx]["id"] = tc_delta.id
+                        if isinstance(extra := getattr(tc_delta, "extra_content", None), dict):
+                            signatures[idx] = extra
+                        if tc_delta.function:
+                            if tc_delta.function.name:
+                                tc_map[idx]["name"] = tc_delta.function.name
+                            if tc_delta.function.arguments:
+                                tc_map[idx]["args"] += tc_delta.function.arguments
+        except BaseException:
+            with contextlib.suppress(Exception):
+                stream.close()
+            if self._cancelled():
+                raise KeyboardInterrupt from None
+            raise
+        finally:
+            with lock:
+                streams.pop(stream_key, None)
 
         # parse accumulated tool calls
         parsed: list[ToolCall] = []
@@ -746,20 +937,30 @@ class LLM:
         from openai import APIConnectionError, APIError, APITimeoutError, RateLimitError
 
         for attempt in range(max_retries):
+            self._check_cancelled()
             try:
                 return self.client.chat.completions.create(**params)
-            except (RateLimitError, APITimeoutError, APIConnectionError):
+            except (RateLimitError, APITimeoutError, APIConnectionError) as e:
+                self._check_cancelled()
                 if attempt == max_retries - 1:
                     raise
+                if isinstance(e, (APITimeoutError, APIConnectionError)):
+                    self._reset_client()
+                self._notify_retry(attempt + 1, max_retries - 1, e)
                 wait = 2 ** attempt
-                time.sleep(wait)
+                self._sleep(wait)
             except APIError as e:
+                self._check_cancelled()
                 # retry 5xx server errors but not 4xx; base APIError has no status_code so read it defensively
                 status_code = getattr(e, "status_code", None)
                 if status_code and status_code >= 500 and attempt < max_retries - 1:
-                    time.sleep(2 ** attempt)
+                    self._notify_retry(attempt + 1, max_retries - 1, e)
+                    self._sleep(2 ** attempt)
                 else:
                     raise
+            except Exception:
+                self._check_cancelled()
+                raise
 
 
 class LiteLLM(LLM):
@@ -815,10 +1016,12 @@ class LiteLLM(LLM):
             params["api_base"] = self.base_url
 
         for attempt in range(max_retries):
+            self._check_cancelled()
             try:
                 return litellm.completion(**params)
             except Exception as e:
+                self._check_cancelled()
                 if self._is_transient_error(e) and attempt < max_retries - 1:
-                    time.sleep(2 ** attempt)
+                    self._sleep(2 ** attempt)
                 else:
                     raise

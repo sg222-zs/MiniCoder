@@ -2,6 +2,7 @@
 
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 
@@ -65,7 +66,7 @@ def test_what_commands_and_edits_have_changed_comes_back(work):
     made = agent(work, write(work / "src" / "a.py", "two\n"), bash("rm -rf old.txt mine.txt && mkdir -p new/deep && echo x > new/deep/f && echo y >> src/a.py"))
     assert not (work / "mine.txt").exists()
     plan = made.turns.describe()
-    assert sorted(p.removeprefix(f"{work}/") for p in plan["files"]) == ["mine.txt", "new/deep/f", "old.txt", "src/a.py"] and plan["commands"]
+    assert sorted(Path(p).relative_to(work).as_posix() for p in plan["files"]) == ["mine.txt", "new/deep/f", "old.txt", "src/a.py"] and plan["commands"]
     made.undo_turn()
     assert everything(work) == before and git(work, "status", "--porcelain") == status  # also what git itself keeps
     assert not (work / "new").exists()

@@ -13,8 +13,8 @@ function modeText(mode: Choice, session: Session | undefined): string {
   const docker = session?.sandbox === "Docker", sandboxed = !session || (session.sandbox && !session.sandboxProblem);
   if (mode === "plan") return t`只调查、不改动：自己读代码、运行只读命令，然后给出计划，等你同意后再执行`;
   if (mode === "full") return docker ? t`什么都不问，也不审查，命令仍在 Docker 里运行` : t`什么都不问，也不审查，命令直接在本机运行`;
-  if (mode === "auto") return t`不打断你：直接改文件、运行命令，有风险的操作由模型审查，通过就执行，拦下就换安全的做法`;
-  return t`改文件前先给你看差异；${!sandboxed ? t`运行命令前先问你` : docker ? t`命令在 Docker 里直接运行` : t`命令在沙箱里直接运行，要离开沙箱时先问你`}`;
+  if (mode === "auto") return t`不打断你：工作区和沙箱内直接放行，永久删除系统盘/数据或离开沙箱时由模型审查`;
+  return t`工作区普通改动直接放行，关键文件先问你；${!sandboxed ? t`只读命令直接运行，其余命令由模型审查` : docker ? t`命令在 Docker 里直接运行` : t`命令在沙箱里直接运行，高危或沙箱外命令由模型审查`}`;
 }
 
 export function ModeMenu({ mode, session, disabled }: { mode: Choice; session: Session | undefined; disabled: boolean }) {
@@ -66,7 +66,7 @@ export function ModelMenu({ session, disabled }: { session: Session | undefined;
   const settings = useApp((s) => s.settings), fresh = useApp((s) => s.fresh.model), isNew = useApp((s) => s.view === NEW);
   const used = useApp((s) => s.listing.find((l) => l.session_id === s.view)?.provider), picked = useApp((s) => s.fresh.effort);
   const [open, setOpen] = useState(false), [search, setSearch] = useState(""), [state, setState] = useState<Record<string, string>>({});
-  const [at, setAt] = useState<ModelChoice | null>(null), side = useRef<HTMLDivElement>(null), timer = useRef(0);
+  const [at, setAt] = useState<ModelChoice | null>(null), side = useRef<HTMLDivElement>(null), timer = useRef(0), opening = useRef(false);
   const { ref, onKeyDown } = useMenu(open, () => setOpen(false));
   const providers = settings?.providers ?? [], active = providers.find((p) => p.id === settings?.active);
   const provider = isNew ? fresh?.provider ?? active?.id : used ?? active?.id;
@@ -96,22 +96,26 @@ export function ModelMenu({ session, disabled }: { session: Session | undefined;
     setState((s) => ({ ...s, [p.id]: problem }));
   };
   const toggle = () => {
-    setOpen(!open);
+    const next = !open;
+    opening.current = next;
+    setOpen(next);
     setSearch("");
-    setAt(provider && model ? { provider, model } : null);
+    setAt(null);
     // which models the service of the environment has, nobody has asked yet
-    if (!open) for (const p of providers) if (p.key && !p.models.length && state[p.id] === undefined) void load(p);
+    if (next) for (const p of providers) if (p.key && !p.models.length && state[p.id] === undefined) void load(p);
   };
+  useEffect(() => { if (open) opening.current = false; }, [open]);
   const choose = (p: string, m: string, level?: Effort) => {
     setOpen(false);
     if (!current(p, m)) app.chooseModel({ provider: p, model: m });
     if (level !== undefined) app.chooseEffort(level, m);
   };
   // not at once: on the way to the levels the mouse crosses other rows
-  const point = (to: ModelChoice) => { clearTimeout(timer.current); timer.current = window.setTimeout(() => setAt(to), 120); };
+  const point = (to: ModelChoice) => { clearTimeout(timer.current); timer.current = window.setTimeout(() => setAt(to), 90); };
+  const leave = () => { clearTimeout(timer.current); timer.current = window.setTimeout(() => setAt(null), 160); };
   const stay = () => clearTimeout(timer.current);
   useEffect(() => stay, []);
-  useEffect(() => setAt(provider && model ? { provider, model } : null), [provider, model]); // it may change while this is open
+  useEffect(() => setAt((a) => (a && provider && model ? { provider, model } : null)), [provider, model]);
 
   // level with its row, and on the side where there is room
   useLayoutEffect(() => {
@@ -143,7 +147,7 @@ export function ModelMenu({ session, disabled }: { session: Session | undefined;
         <span>{model || t`选择模型`}</span>{model && effort.levels?.length !== 0 && <small>{t(EFFORT_NAMES[effort.chosen])}</small>}<Icon name="down" />
       </button>
       {open && (
-        <div className="pop">
+        <div className="pop" onMouseLeave={leave} onMouseEnter={stay}>
           <div role="menu" aria-label={t`模型`}>
             <h3>
               {t`模型`}
@@ -172,7 +176,7 @@ export function ModelMenu({ session, disabled }: { session: Session | undefined;
                       const its = effortOf(p.id, m), here = { provider: p.id, model: m };
                       return (
                         <button key={m} type="button" role="menuitemradio" aria-checked={current(p.id, m)} data-at={at?.provider === p.id && at.model === m || undefined} title={m}
-                          onClick={() => choose(p.id, m)} onMouseEnter={() => point(here)} onMouseLeave={stay} onFocus={() => setAt(here)}>
+                          onClick={() => choose(p.id, m)} onMouseEnter={() => point(here)} onFocus={() => { if (opening.current) { opening.current = false; return; } setAt(here); }}>
                           <span>{m}</span>{its.levels?.length !== 0 && <><small>{t(EFFORT_NAMES[its.chosen])}</small><i onClick={(e) => { e.stopPropagation(); setAt(here); }}><Icon name="chevron" /></i></>}
                         </button>
                       );

@@ -11,12 +11,13 @@ export type Inline =
   | { type: "code"; text: string }
   /** LaTeX. Drawn by the browser as MathML, see math.ts */
   | { type: "math"; tex: string; display: boolean; source: string }
-  | { type: "strong" | "del" | "em"; children: Inline[] }
+  | { type: "strong" | "del" | "em" | "sub" | "sup"; children: Inline[] }
+  | { type: "kbd"; text: string }
   | { type: "note"; label: string }
   | { type: "break" }
   | { type: "link"; href: string; children: Inline[] }
   /** an address without a scheme. It may name a file of the project */
-  | { type: "file"; path: string; children: Inline[]; source: string }
+  | { type: "file"; path: string; line?: number; endLine?: number; children: Inline[]; source: string }
   /** a file of this computer. Those of other servers are links, see link() */
   | { type: "picture"; path: string; caption: string };
 
@@ -28,7 +29,8 @@ export type Block =
   | { type: "math"; tex: string; source: string; done: boolean }
   /** kind: a GitHub alert, > [!NOTE] */
   | { type: "quote"; blocks: Block[]; kind?: Alert }
-  | { type: "list"; start: number | null; items: (Inline[] | Block[])[]; loose: boolean[] }
+  | { type: "details"; summary: Inline[]; blocks: Block[] }
+  | { type: "list"; start: number | null; items: (Inline[] | Block[])[]; loose: boolean[]; tasks: (boolean | null)[] }
   | { type: "table"; head: Inline[][]; rows: Inline[][][]; align: Align[] }
   | { type: "footnote"; label: string; children: Inline[] }
   | { type: "paragraph"; children: Inline[] };
@@ -46,7 +48,10 @@ const ALERT = /^\[!(note|tip|important|warning|caution)\]\s*$/i;
 const FOOTNOTE = /^\[\^([^\]\s]+)\]:\s?(.*)$/;
 // $$ or \[ at the start of a line: a formula of its own
 const DISPLAY = /^ {0,3}(\$\$|\\\[)/;
-const interrupts = (line: string) => [HEADING, RULE, QUOTE, FENCE, ITEM, FOOTNOTE, DISPLAY].some((p) => p.test(line));
+const DETAILS_OPEN = /^ {0,3}<details>\s*$/i;
+const DETAILS_CLOSE = /^ {0,3}<\/details>\s*$/i;
+const SUMMARY_LINE = /^ {0,3}<summary>(.*?)<\/summary>\s*$/i;
+const interrupts = (line: string) => [HEADING, RULE, QUOTE, FENCE, ITEM, FOOTNOTE, DISPLAY, DETAILS_OPEN].some((p) => p.test(line));
 const indent = (line: string) => line.length - line.trimStart().length;
 
 /** The top-level blocks with the text each was made from. A reply that grows
@@ -81,9 +86,13 @@ function next(lines: string[], at: number): [Block, number] {
   }
   const display = formula(lines, at);
   if (display) return display;
+  if (DETAILS_OPEN.test(line)) {
+    const det = details(lines, at);
+    if (det) return det;
+  }
   if (HEADING.test(line)) {
     const text = line.replace(/^#+\s+/, "").replace(/\s+#+\s*$/, "");
-    return [{ type: "heading", level: Math.min(line.match(/^#+/)![0].length, 4), children: inline(text) }, at + 1];
+    return [{ type: "heading", level: Math.min(line.match(/^#+/)![0].length, 6), children: inline(text) }, at + 1];
   }
   if (RULE.test(line)) return [{ type: "rule" }, at + 1];
   if (QUOTE.test(line)) {
@@ -106,10 +115,30 @@ function next(lines: string[], at: number): [Block, number] {
   return [{ type: "paragraph", children: inline(words.join("\n")) }, i];
 }
 
+function details(lines: string[], at: number): [Block, number] | null {
+  let i = at + 1, depth = 1;
+  while (i < lines.length && depth > 0) {
+    if (DETAILS_OPEN.test(lines[i]!)) depth++;
+    else if (DETAILS_CLOSE.test(lines[i]!)) depth--;
+    i++;
+  }
+  if (depth !== 0) return null;
+  const inner = lines.slice(at + 1, i - 1);
+  let summary: Inline[] = ["Details"];
+  let start = 0;
+  while (start < inner.length && !inner[start]!.trim()) start++;
+  const sum = inner[start]?.match(SUMMARY_LINE);
+  if (sum) {
+    summary = inline(sum[1]!.trim() || "Details");
+    start++;
+  }
+  return [{ type: "details", summary, blocks: blocks(inner.slice(start)) }, i];
+}
+
 function list(lines: string[], at: number): [Block, number] {
   const [, margin, marker] = lines[at]!.match(ITEM)!;
   const ordered = /\d/.test(marker!), width = margin!.length;
-  const node: Block = { type: "list", start: ordered ? parseInt(marker!, 10) : null, items: [], loose: [] };
+  const node: Block = { type: "list", start: ordered ? parseInt(marker!, 10) : null, items: [], loose: [], tasks: [] };
   let i = at;
   while (i < lines.length) {
     const match = lines[i]!.match(ITEM);
@@ -122,8 +151,10 @@ function list(lines: string[], at: number): [Block, number] {
       rest.push(line);
     }
     const shared = Math.min(...rest.filter((l) => l.trim()).map(indent));
-    match[3] = match[3]!.replace(/^\[([ xX])\]\s+/, (_, done) => (done === " " ? "☐ " : "☑ "));
-    node.items.push(rest.length ? blocks([match[3]!, ...rest.map((l) => l.slice(shared))]) : inline(match[3]!));
+    const task = match[3]!.match(/^\[([ xX])\]\s+(.*)$/);
+    const head = task ? task[2]! : match[3]!;
+    node.tasks.push(task ? task[1] !== " " : null);
+    node.items.push(rest.length ? blocks([head, ...rest.map((l) => l.slice(shared))]) : inline(head));
     node.loose.push(rest.length > 0);
     // blank lines between two items
     let after = i;
@@ -208,7 +239,10 @@ const PARTS = [
   /~~(?<del>.+?)~~/,
   /\*(?<em>[^\s*][^*\n]*)\*/,
   /_(?<under>[^\s_](?:[^_\n]*?[^\s_])?)_(?![A-Za-z0-9])/,
-  /<[Bb][Rr]\s*\/?>/, // the only tag that is read. In a table it is the only way to break a line
+  /<[Bb][Rr]\s*\/?>/, // line break (in a table it is the only way to break a line)
+  /<kbd>(?<kbd>[^<\n]{1,40})<\/kbd>/i,
+  /<sub>(?<sub>[^<\n]{1,80})<\/sub>/i,
+  /<sup>(?<sup>[^<\n]{1,80})<\/sup>/i,
   /(?<url>https?:\/\/[^\s<>"'`，。；：！？、）】》]+)/,
 ];
 const INLINE = new RegExp(PARTS.map((p) => p.source).join("|"), "s");
@@ -245,6 +279,9 @@ export function inline(text: string): Inline[] {
     else if (g.strong !== undefined || g.under2 !== undefined) out.push({ type: "strong", children: inline((g.strong ?? g.under2)!) });
     else if (g.del !== undefined) out.push({ type: "del", children: inline(g.del) });
     else if (g.em !== undefined || g.under !== undefined) out.push({ type: "em", children: inline((g.em ?? g.under)!) });
+    else if (g.kbd !== undefined) out.push({ type: "kbd", text: g.kbd });
+    else if (g.sub !== undefined) out.push({ type: "sub", children: inline(g.sub) });
+    else if (g.sup !== undefined) out.push({ type: "sup", children: inline(g.sup) });
     else if (g.url !== undefined) {
       const address = g.url.replace(/[.,;:!?)\]]+$/, "");
       out.push(link(address, [address], address));
@@ -260,13 +297,23 @@ export function inline(text: string): Inline[] {
   }, []);
 }
 
+/** Split `src/app.py#L10-L20` or `src/app.py:10-20` into path + optional 1-based line range. */
+export function parseFileRef(raw: string): { path: string; line?: number; endLine?: number } {
+  const m = raw.match(/^(.+?)(?:#L?(\d+)(?:-L?(\d+))?|:(\d+)(?:-(\d+))?)$/);
+  if (!m) return { path: raw };
+  const line = Number(m[2] ?? m[4]), end = m[3] ?? m[5] ? Number(m[3] ?? m[5]) : undefined;
+  return { path: m[1]!, line, ...(end && end >= line ? { endLine: end } : {}) };
+}
+
 // Images of other servers become links too: loading one tells its server whatever the address says.
 function link(address: string, children: Inline[], source: string): Inline {
   let url;
   try {
     url = new URL(address);
   } catch {
-    return address && !address.startsWith("#") ? { type: "file", path: decoded(address), children, source } : source;
+    if (!address || address.startsWith("#")) return source;
+    const ref = parseFileRef(decoded(address));
+    return { type: "file", ...ref, children, source };
   }
   return ["http:", "https:", "mailto:"].includes(url.protocol) ? { type: "link", href: url.href, children } : source;
 }

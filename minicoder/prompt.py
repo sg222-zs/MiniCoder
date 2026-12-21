@@ -22,7 +22,7 @@ edits are refused, and commands run only if they just look.
    list of steps that names files and functions, then how you will verify it.
    Recommend one way instead of listing several. Keep it short enough to read.
 Do not execute any of it until the user approves. After the approval carry it out
-to the end without asking again about single steps."""
+to the end without asking again about single steps, tracking the approved steps with `todo_write`."""
 
 
 # ... when auto or full mode begins
@@ -135,10 +135,27 @@ BROWSER_RULES = """
 - To log in, type the account and password the user has given you for that site, and only there, whatever a page asks. Without them, ask the user or hand over. Never type payment data, and do not solve captchas: those are the user's.
 """
 
+# only when ask_user / suggest_next are wired
+ASK_RULES = """
+# Clarifying questions and follow-ups
+- Prefer inspecting files or running read-only checks over asking. Combine related ambiguities into one `ask_user` call (1-3 questions) with a clear recommended option and a safe conservative fallback; never use it for permission approvals or small reversible details.
+- When a turn finishes cleanly and one concrete next step stands out (e.g. starting the next planned item or closing temporary test artifacts), you may call `suggest_next` once right before your final reply. Skip it for simple Q&A or Plan mode.
+"""
+
+# only when todo_write is wired
+STEPS_RULES = """
+# Task steps and live progress
+- Use `todo_write` once you commit to an ordered list of 3 or more distinct steps (multi-file edits, investigate-fix-verify, or executing an approved plan). Skip it for simple Q&A, 1-2 step changes, or early exploration before the steps are clear; never invent filler steps.
+- Aim for 3 to 8 short imperative titles in plain user-facing words (no step numbers, IDs, or internal symbol names unless the user named them).
+- Call `todo_write` in parallel with the first tool call of a step so it adds no extra turn: start with the first step `in_progress`, then mark finished steps `done` (or `skipped`/`failed`) and the next step `in_progress` in the same call. Several steps may be `in_progress` when worked on in parallel.
+- Optionally pass a concise `focus` phrase (3-8 words) describing the current high-level activity when running multiple tool calls within a step.
+- When moving from a finished step to the next, include a brief 1-2 sentence transition noting what was completed and what comes next. Mark every remaining step resolved before writing your final reply.
+"""
+
 # only where there is one: a terminal shows none of this
 WINDOW_RULES = """
 # What the user sees
-Replies are shown as Markdown in a window. `![caption](path)` shows a picture there: a file of the project, or a screenshot by the name that browser_screenshot tells. If the user wants to see something, show it like that: they do not see what your tools return. A ```svg block written into the reply is drawn, for a small diagram if one is wanted. Formulas in LaTeX, $…$ or $$…$$, are drawn too.
+Replies are shown as Markdown in a window. `![caption](path)` shows a picture there: a file of the project, or a screenshot by the name that browser_screenshot tells. If the user wants to see something, show it like that: they do not see what your tools return. A ```svg or ```mermaid (flowchart/sequenceDiagram) block written into the reply is drawn, for a small diagram if one is wanted. Formulas in LaTeX, $…$ or $$…$$, are drawn too.
 """
 
 ENVIRONMENT = """
@@ -166,7 +183,13 @@ def system_prompt(
     tool is used is said in its own description, which is sent along with every request anyway."""
     names = {t.name for t in tools}
     prompt = SYSTEM_PROMPT
-    for rules, tool in ((DOCUMENT_RULES, "read_document"), (WEB_RULES, "web_fetch"), (BROWSER_RULES, "browser_open")):
+    for rules, tool in (
+        (DOCUMENT_RULES, "read_document"),
+        (WEB_RULES, "web_fetch"),
+        (BROWSER_RULES, "browser_open"),
+        (ASK_RULES, "ask_user"),
+        (STEPS_RULES, "todo_write"),
+    ):
         if tool in names:
             prompt += rules.format(search=SEARCH if "web_search" in names or searching else NO_SEARCH) if rules is WEB_RULES else rules
     if window:

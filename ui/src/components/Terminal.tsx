@@ -10,6 +10,7 @@ import type { Task } from "../protocol.ts";
 import type { Command, Session, Tool } from "../state.ts";
 import { forgetStyles, withStyles } from "../xtermStyles.ts";
 import { Icon } from "./bits.tsx";
+import { Ansi } from "./Colored.tsx";
 
 /** A colour of the page as xterm takes it: it does not know oklch() and light-dark() */
 function colour(variable: string, fallback: string): string {
@@ -147,6 +148,7 @@ export function JobView({ session, job, command }: { session: Session; job: stri
   const task = session.commands.find((x) => x.key === `${session.engine}:${job}`); // also once it has ended
   const running = isServer ? Boolean(server?.running) : task?.status === "running";
   const [text, setText] = useState<string | null>(null), [problem, setProblem] = useState(""), [copied, setCopied] = useState(false);
+  const [copiedOut, setCopiedOut] = useState(false), [wrap, setWrap] = useState(true), [filter, setFilter] = useState("");
   const box = useRef<HTMLPreElement>(null), pinned = useRef(true);
   useEffect(() => {
     let alive = true;
@@ -156,16 +158,20 @@ export function JobView({ session, job, command }: { session: Session; job: stri
     const timer = running ? setInterval(load, 1000) : undefined; // once more when it has ended, for the last of it
     return () => { alive = false; clearInterval(timer); };
   }, [session.id, job, running]);
-  useLayoutEffect(() => { if (pinned.current && box.current) box.current.scrollTop = box.current.scrollHeight; }, [text]);
+  useLayoutEffect(() => { if (pinned.current && box.current) box.current.scrollTop = box.current.scrollHeight; }, [text, filter]);
   const seconds = useSeconds(task), foreground = Boolean(task?.foreground);
   const state = isServer ? (running ? t`运行中` : t`已经退出`) : task ? (running ? spentFor(seconds) : t(STATUS[task.status] ?? task.status)) : t`已结束`;
   const stop = () => (isServer ? void app.transport.request("server_stop", { session_id: session.id }).catch(console.warn) : app.send({ type: "stop_task", session_id: session.id, id: job }));
+  const shown = text && filter.trim() ? text.split("\n").filter((l) => l.toLowerCase().includes(filter.trim().toLowerCase())).join("\n") : text;
   return (
     <div className="content job-output">
       <div className="bar">
         <Icon name={isServer ? "globe" : "terminal"} /><span>{isServer ? t`服务的日志` : foreground ? t`命令的输出` : t`后台命令的输出`}</span>
         <span className="space" />
         <small data-running={running || undefined}>{state}</small>
+        <button type="button" className="quiet" aria-pressed={wrap} onClick={() => setWrap(!wrap)}>{t`换行`}</button>
+        {text && <button type="button" className="quiet" aria-label={t`复制输出`} title={copiedOut ? t`已复制` : t`复制全部输出`}
+          onClick={() => void navigator.clipboard.writeText(text).then(() => { setCopiedOut(true); setTimeout(() => setCopiedOut(false), 1500); })}><Icon name={copiedOut ? "check" : "copy"} /></button>}
         {running && foreground && <button type="button" className="quiet" title={t`不再等它：对话接着往下走，它结束时结果会告诉模型`}
           onClick={() => app.send({ type: "to_background", session_id: session.id, id: job })}><Icon name="down" />{t`转到后台`}</button>}
         {running && <button type="button" className="quiet" onClick={stop}><Icon name="stop" />{t`停止`}</button>}
@@ -175,8 +181,15 @@ export function JobView({ session, job, command }: { session: Session; job: stri
         <button type="button" className="quiet" aria-label={t`复制命令`} title={copied ? t`已复制` : t`复制命令`}
           onClick={() => void navigator.clipboard.writeText(command).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500); })}><Icon name={copied ? "check" : "copy"} /></button>
       </div>
-      <pre ref={box} className="output" onScroll={(e) => { const p = e.currentTarget; pinned.current = p.scrollHeight - p.scrollTop - p.clientHeight < 30; }}>
-        {problem ? t`读不到输出：${problem}` : text === null ? t`正在读取…` : text || (running ? t`还没有输出。` : t`没有输出。`)}
+      {text !== null && text.length > 0 && (
+        <div className="job-filter">
+          <Icon name="search" />
+          <input value={filter} placeholder={t`过滤输出行…`} aria-label={t`过滤输出`} onChange={(e) => setFilter(e.target.value)} />
+          {filter && <button type="button" className="quiet" aria-label={t`清除过滤`} onClick={() => setFilter("")}><Icon name="close" /></button>}
+        </div>
+      )}
+      <pre ref={box} className={wrap ? "output wrap" : "output"} onScroll={(e) => { const p = e.currentTarget; pinned.current = p.scrollHeight - p.scrollTop - p.clientHeight < 30; }}>
+        {problem ? t`读不到输出：${problem}` : shown === null ? t`正在读取…` : shown ? <Ansi text={shown} /> : filter.trim() ? t`没有匹配的行。` : (running ? t`还没有输出。` : t`没有输出。`)}
       </pre>
     </div>
   );

@@ -69,16 +69,7 @@ export function Sidebar({ search, onSearch, hidden }: { search: string | null; o
           const list = full[p.path] || wanted ? p.sessions : p.sessions.slice(0, FEW);
           return (
             <section key={p.path} className={p.exists ? "" : "missing"}>
-              <div className="project">
-                <button type="button" className="name" aria-expanded={unfolded} title={p.path} onClick={() => setFolded({ ...folded, [p.path]: unfolded })}>
-                  <Icon name={unfolded ? "folderopen" : "folder"} /><span>{p.name}{!p.exists && t`（不存在）`}</span>
-                </button>
-                <More label={t`${p.name} 的更多操作`} items={projectActions(p)} />
-                {p.exists && (
-                  <button type="button" className="quiet" aria-label={t`在 ${p.name} 里新建对话`} title={t`在 ${p.name} 里新建对话`}
-                    onClick={() => app.newChat(p.path)}><Icon name="plus" /></button>
-                )}
-              </div>
+              <ProjectRow project={p} unfolded={unfolded} onToggle={() => setFolded({ ...folded, [p.path]: unfolded })} />
               {unfolded && (
                 <>
                   {list.map((s) => <Saved key={s.id} session={s} listing={open.get(s.id)} project={p} />)}
@@ -114,6 +105,22 @@ export function Sidebar({ search, onSearch, hidden }: { search: string | null; o
 
 type Action = { label: string; icon: IconName; run: () => void; bad?: boolean; disabled?: boolean } | "line" | { note: string };
 
+function ProjectRow({ project: p, unfolded, onToggle }: { project: Project; unfolded: boolean; onToggle: () => void }) {
+  const [at, setAt] = useState<{ x: number; y: number } | null>(null);
+  return (
+    <div className="project" onContextMenu={(e) => { e.preventDefault(); setAt({ x: e.clientX, y: e.clientY }); }}>
+      <button type="button" className="name" aria-expanded={unfolded} title={p.path} onClick={onToggle}>
+        <Icon name={unfolded ? "folderopen" : "folder"} /><span>{p.name}{!p.exists && t`（不存在）`}</span>
+      </button>
+      <More label={t`${p.name} 的更多操作`} items={projectActions(p)} at={at} onClose={() => setAt(null)} />
+      {p.exists && (
+        <button type="button" className="quiet" aria-label={t`在 ${p.name} 里新建对话`} title={t`在 ${p.name} 里新建对话`}
+          onClick={() => app.newChat(p.path)}><Icon name="plus" /></button>
+      )}
+    </div>
+  );
+}
+
 function projectActions(p: Project): Action[] {
   return [
     ...(p.exists ? [{ label: t`项目设置`, icon: "settings" as const, run: () => void app.openProject(p.path) }] : []),
@@ -124,7 +131,13 @@ function projectActions(p: Project): Action[] {
 function sessionActions(s: SavedSession, listing: Listing | undefined): Action[] {
   const running = listing?.status === "running" || listing?.status === "waiting";
   const remove: Action[] = ["line", { label: t`删除…`, icon: "close", bad: true, disabled: running, run: () => void app.deleteSession(s.id) }];
-  if (s.archived_at) return [{ label: t`取消归档`, icon: "undo", run: () => void app.archiveSession(s.id, false) }, ...remove];
+  if (s.archived_at) {
+    return [
+      { label: t`取消归档`, icon: "undo", run: () => void app.archiveSession(s.id, false) },
+      ...remove,
+      ...(running ? [{ note: t`正在运行，先停下来才能归档或删除` }] : []),
+    ];
+  }
   return [
     { label: t`重命名`, icon: "pencil", run: () => void app.renameSession(s.id) },
     { label: s.pinned ? t`取消置顶` : t`置顶`, icon: "pin", run: () => app.pinSession(s.id, !s.pinned) },
@@ -142,7 +155,12 @@ function More({ label, items, at, onClose }: { label: string; items: Action[]; a
   return (
     <>
       <button type="button" className="quiet more-actions" aria-label={label} title={label} aria-haspopup="menu" aria-expanded={Boolean(shownAt)}
-        onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); setPlace(place ? null : { x: r.left, y: r.bottom + 4 }); }}>
+        onMouseDown={(e) => { if (shownAt) e.stopPropagation(); }}
+        onClick={(e) => {
+          if (shownAt) return close();
+          const r = e.currentTarget.getBoundingClientRect();
+          setPlace({ x: r.left, y: r.bottom + 4 });
+        }}>
         <Icon name="more" />
       </button>
       {shownAt && <Actions label={label} items={items} at={shownAt} onClose={close} />}

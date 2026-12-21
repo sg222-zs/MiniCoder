@@ -46,7 +46,18 @@ const SHELL: Language = {
   comment: String.raw`(?:^|[ \t;])#.*`, string: String.raw`"(?:\\[^]|[^"\\])*(?:"|\\?${END})|'[^']*'`,
   words: words("case cd do done echo elif else esac exit export fi for function if in local read return set source then unset until while"),
 };
+const POWERSHELL: Language = {
+  comment: String.raw`#.*|<#[^]*?(?:#>|${END})`, string: String.raw`"(?:` + "`." + String.raw`|[^"\n])*"|'[^'\n]*'`, anyCase: true,
+  words: words("begin break catch class continue data do dynamicparam else elseif end enum exit filter finally for foreach from function if in param process return switch throw trap try until using while"),
+};
+const BATCH: Language = {
+  comment: String.raw`^(?:\s*(?:rem\b|::)).*`, string: DOUBLE, anyCase: true,
+  words: words("call cd cls copy del dir echo else endlocal errorlevel exist for goto if in md mkdir move not off on pause popd pushd rd rem rmdir set setlocal shift start title type"),
+};
 const DATA: Language = { comment: String.raw`(?:^|[ \t])#.*`, string: `${DOUBLE}|${SINGLE}`, words: words("true false null yes no on off") };
+const JSON_LANG: Language = { comment: SLASHES, string: `${DOUBLE}|${SINGLE}`, words: words("true false null") };
+const MARKDOWN_LANG: Language = { comment: String.raw`^#{1,6}\s.*`, string: BACK, words: String.raw`\*\*[^*\n]+\*\*|__[^_\n]+__` };
+const DIFF_LANG: Language = { comment: String.raw`^(?:diff\s|index\s|---|\+\+\+|@@.*@@).*`, string: String.raw`^\+.*`, words: String.raw`^-.*` };
 const SQL: Language = {
   comment: String.raw`--.*|\/\*[^]*?(?:\*\/|${END})`, string: SINGLE, anyCase: true,
   words: words(`add all alter and as asc begin between by case commit count create default delete desc distinct drop else end exists foreign from group having in
@@ -62,11 +73,12 @@ const RUBY: Language = {
 
 const LANGUAGES: Record<string, Language> = {
   js: JS, mjs: JS, cjs: JS, jsx: JS, ts: JS, tsx: JS, javascript: JS, typescript: JS, vue: HTML, svelte: HTML,
-  json: { ...DATA, comment: SLASHES }, jsonc: { ...DATA, comment: SLASHES }, py: PYTHON, pyi: PYTHON, python: PYTHON,
+  json: JSON_LANG, jsonc: JSON_LANG, py: PYTHON, pyi: PYTHON, python: PYTHON,
   c: C, h: C, cc: C, cpp: C, hpp: C, "c++": C, cs: C, java: C, kt: C, kotlin: C, swift: C, go: { ...C, string: `${DOUBLE}|${CHAR}|${BACK}` }, php: C, dart: C,
   rs: RUST, rust: RUST, sh: SHELL, bash: SHELL, zsh: SHELL, shell: SHELL, console: SHELL, dockerfile: SHELL, makefile: SHELL,
+  ps1: POWERSHELL, psm1: POWERSHELL, psd1: POWERSHELL, pwsh: POWERSHELL, powershell: POWERSHELL, bat: BATCH, cmd: BATCH, batch: BATCH,
   yml: DATA, yaml: DATA, toml: DATA, ini: DATA, cfg: DATA, conf: DATA, sql: SQL, css: CSS, scss: CSS, less: CSS,
-  html: HTML, htm: HTML, xml: HTML, svg: HTML, rb: RUBY, ruby: RUBY,
+  html: HTML, htm: HTML, xml: HTML, svg: HTML, rb: RUBY, ruby: RUBY, md: MARKDOWN_LANG, markdown: MARKDOWN_LANG, diff: DIFF_LANG, patch: DIFF_LANG,
 };
 
 const compiled = new Map<Language, RegExp>();

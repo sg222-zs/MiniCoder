@@ -98,7 +98,7 @@ def test_low_budget_stops_before_tool_and_next_turn_is_normal(process, tmp_path)
 
 
 def test_deadline_cancels_approval_and_does_not_interrupt_later_turn(process):  # noqa: F811
-    _, c = process([[("bash", {"command": "echo hello"})], "next"], MINICODER_SANDBOX="off")
+    _, c = process([[("write_file", {"file_path": ".env", "content": "A=1"})], "next"], MINICODER_SANDBOX="off")
     c.send("user_message", text="go", task={"timeout_s": 2})
     c.wait("approval_requested")
     ended = c.wait("turn_finished", timeout=6)
@@ -203,6 +203,7 @@ def test_writer_exclusion_and_release(window, script, repo):  # noqa: F811
     window.send("user_message", session_id=b, text="second", task={"unattended": True})
     blocked = window.wait(b, "tool_finished")
     assert blocked["status"] == "denied" and "Workspace busy" in blocked["result"]
+    assert blocked["error_kind"] == "workspace_busy"
     assert (repo / "new.txt").read_text() == "first"
     window.send("interrupt", session_id=a)
     window.wait(a, "session_saved")
@@ -262,11 +263,9 @@ def test_deadline_stops_background_children(process, tmp_path):  # noqa: F811
 
 def test_manual_resume_keeps_same_limits_and_receipts(process, tmp_path):  # noqa: F811
     _, c = process([[("write_file", {"file_path": "a", "content": "one"})],
-                    [("bash", {"command": "echo paused"})], "receipt checked"], MINICODER_SANDBOX="off",
+                    [("write_file", {"file_path": ".env", "content": "PAUSED=1"})], "receipt checked"], MINICODER_SANDBOX="off",
                    MINICODER_AUTOSAVE="1")
     c.send("user_message", text="run", task={"max_tokens": 23000})
-    req = c.wait("approval_requested")
-    c.send("approval_response", request_id=req["request_id"], decision="once")
     c.wait("approval_requested")
     c.send("interrupt")
     task = c.wait("turn_finished")["task"]
@@ -329,3 +328,71 @@ def test_budget_notes_ask_to_finish_before_the_money_is_gone():
     agent.run = None
     agent._tell_news()
     assert told(agent.messages, "budget") != BUDGET_LAST
+
+
+def test_interactive_sessions_run_in_parallel_without_workspace_lock(window, script, repo):  # noqa: F811
+    script["first"] = [[("write_file", {"file_path": "a.txt", "content": "from-a"})], [("bash", {"command": "sleep 20"})]]
+    script["second"] = [[("write_file", {"file_path": "b.txt", "content": "from-b"})]]
+    a, b = window.open(), window.open()
+    for sid in (a, b):
+        window.send("set_mode", session_id=sid, mode="auto")
+    window.send("user_message", session_id=a, text="first")
+    assert window.wait(a, "tool_finished")["status"] == "ok"
+    window.wait(a, "tool_started", 1)
+    # Interactive session B writes a different file in the same directory while A is busy.
+    window.send("user_message", session_id=b, text="second")
+    res = window.wait(b, "tool_finished")
+    assert res["status"] == "ok"
+    assert (repo / "a.txt").read_text() == "from-a"
+    assert (repo / "b.txt").read_text() == "from-b"
+    window.send("interrupt", session_id=a)
+    window.wait(a, "session_saved")
+    window.wait(b, "session_saved")
+
+
+def test_non_workspace_tools_never_contend_for_writer_lock(tmp_path):
+    from types import SimpleNamespace
+
+    from minicoder import Agent
+    from minicoder.demo import ScriptedLLM
+    from minicoder.permissions import Permission
+    from minicoder.runs import WorkspaceWriter
+
+    agent = Agent(ScriptedLLM([]), tools=[], permission=Permission(allow_all=True, workspace=tmp_path))
+    holder = WorkspaceWriter(tmp_path, directory=tmp_path / "locks")
+    assert holder.acquire()
+    try:
+        agent.writer = WorkspaceWriter(tmp_path, directory=tmp_path / "locks")
+        # Browser, web, MCP, read-only git/bash, and research subagents do not touch workspace files.
+        for name, args in [
+            ("browser_open", {"url": "https://example.com"}),
+            ("browser_act", {"action": "click", "ref": "e1"}),
+            ("web_fetch", {"url": "https://example.com"}),
+            ("mcp_custom_tool", {"x": 1}),
+            ("git", {"args": ["status"]}),
+            ("bash", {"command": "ls"}),
+            ("agent", {"mode": "research", "task": "look around"}),
+        ]:
+            tc = SimpleNamespace(id="1", name=name, arguments=args)
+            assert not agent._writes_workspace(tc), f"{name} should not contend for workspace lock"
+            assert agent._refusal(tc) is None
+
+        # Actual workspace writers still defer to a held managed-task lock.
+        write_tc = SimpleNamespace(id="2", name="write_file", arguments={"file_path": str(tmp_path / "x.txt"), "content": "hi"})
+        assert agent._writes_workspace(write_tc)
+        refusal = agent._refusal(write_tc)
+        assert refusal is not None and "Workspace busy" in refusal
+    finally:
+        holder.release()
+
+
+def test_edit_file_reports_concurrent_modification(tmp_path):
+    from minicoder.tools.edit import EditFileTool, saw
+
+    target = tmp_path / "shared.txt"
+    target.write_text("alpha\nbeta\n", encoding="utf-8")
+    saw(target)
+    # Another session modifies the file on disk.
+    target.write_text("alpha\ngamma\n", encoding="utf-8")
+    out = EditFileTool().execute(str(target), "beta", "delta")
+    assert "has changed since you last read it" in out

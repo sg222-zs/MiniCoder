@@ -99,7 +99,7 @@ class AgentTool(Tool):
         parent = self._parent_agent
         tools = []
         for original in parent.tools:
-            if original.name in ("agent", "tool_search", "history_search") or original.name.startswith(("browser_", "preview_")):
+            if original.name in ("agent", "tool_search", "history_search", "ask_user", "suggest_next") or original.name.startswith(("browser_", "preview_")):
                 continue  # no recursive agents, there is one page, which the main agent uses, and a search of its own
             if mode == "research" and original.name not in Permission.CHANGES_NOTHING:
                 continue
@@ -109,7 +109,7 @@ class AgentTool(Tool):
                 original = BashTool(original.runner, original.outside, original.confined, original.manager)
             tool = copy.copy(original)
             if isinstance(tool, TodoWriteTool):
-                tool._tasks = []
+                tool.clear()
             tools.append(tool)
         worker = Agent(
             llm=parent.llm,

@@ -7,7 +7,8 @@ import { Dialog, Icon, type IconName } from "./bits.tsx";
 import { McpServers, Skills } from "./Extensions.tsx";
 import { Providers } from "./Providers.tsx";
 
-const SWITCHES: [Exclude<keyof SettingValues, "mode" | "max_context" | "efforts" | "disabled_skills">, string, string][] = [
+const SWITCHES: [Exclude<keyof SettingValues, "mode" | "max_context" | "efforts" | "disabled_skills" | "ask_mode" | "ask_timeout">, string, string][] = [
+  ["suggest_next", "完成后显示后续建议", "任务完成且有明确下一步时，在输入框上方显示快捷操作卡片（Ctrl+Enter 一键继续）"],
   ["web", "联网", "在后台读取公开网页，访问新网站时遵循权限设置"],
   ["browser", "浏览器", "用电脑上的 Chrome 或 Edge 打开和操作网页，适合检查你正在做的网站。登录状态和你平时的浏览器分开，外部网站先问你"],
   ["browser_check", "改完自动检查网页", "改了代码以后重新加载打开着的本机网页，有新的报错就让它接着修"],
@@ -23,7 +24,14 @@ const PAGES: [SettingsPage, string, IconName][] = [
   ["rules", "规则", "book"], ["look", "界面", "look"],
 ];
 
-const TINTS: [Prefs["tint"], string][] = [["graphite", "石墨"], ["sand", "暖沙"], ["ocean", "海蓝"], ["pine", "松绿"]];
+const TINTS: [Prefs["tint"], string][] = [
+  ["graphite", "石墨"], ["sand", "暖沙"], ["nord", "极夜"], ["ocean", "海蓝"],
+  ["pine", "松绿"], ["violet", "暮紫"], ["rose", "绯樱"], ["amber", "琥珀"],
+];
+const FONT_STYLES: [Prefs["fontStyle"], string][] = [
+  ["sans", "标准无衬线"], ["editorial", "人文衬线"], ["modern", "现代紧凑"], ["mono", "极客等宽"],
+];
+const MONO_PRESETS = ["JetBrains Mono", "Cascadia Mono", "Consolas", "SF Mono"];
 
 export function Settings() {
   const settings = useApp((s) => s.settings), prefs = useApp((s) => s.prefs), page = useApp((s) => s.page);
@@ -60,6 +68,14 @@ export function Settings() {
         {page === "behaviour" && (
           <>
             <header><div><h2>{t`行为`}</h2></div></header>
+            <Field label={t`需求模糊时提问`} hint={from("ask_mode") ?? t`自动：计划模式积极确认，请求批准与自动模式克制确认（低风险超时自动选稳妥项），完全放行不打断。也可以只在计划模式提问，或完全关闭`}>
+              <Choice label={t`需求模糊时提问`} value={values.ask_mode ?? "auto"} disabled={Boolean(fixed.ask_mode)}
+                options={[["auto", t`自动`], ["plan", t`仅计划模式`], ["off", t`关闭`]]} onChoose={(ask_mode) => save({ ask_mode })} />
+            </Field>
+            <Field label={t`运行中提问超时`} hint={from("ask_timeout") ?? t`运行中遇到低风险提问时，超过时间未操作会自动选稳妥默认项继续；悬停或操作卡片时暂停计时。计划模式和关键决策永不自动跳过`}>
+              <Choice label={t`运行中提问超时`} value={String(values.ask_timeout ?? 60)} disabled={Boolean(fixed.ask_timeout)}
+                options={[["0", t`不自动选择`], ["30", t`30 秒`], ["60", t`60 秒`], ["180", t`3 分钟`]]} onChoose={(s) => save({ ask_timeout: Number(s) })} />
+            </Field>
             <Field label={t`上下文长度`} hint={from("max_context") ?? t`一次对话最多带多少内容。用到八成时自动压缩：先清掉旧的工具结果，不够再把更早的对话写成摘要。模型的上限更小时，按模型的来。越长，没有命中缓存时越贵`}>
               <Choice label={t`上下文长度`} value={String(values.max_context)} disabled={Boolean(fixed.max_context)} onChoose={(tokens) => save({ max_context: Number(tokens) })}
                 options={[...new Set([128_000, 256_000, 512_000, 1_000_000, values.max_context])].sort((a, b) => a - b).map((n) => [String(n), n < 1_000_000 ? `${Math.round(n / 1000)}K` : `${n / 1_000_000}M`])} />
@@ -119,10 +135,18 @@ export function Settings() {
             <Field label={t`对比度`}>
               <Choice label={t`对比度`} value={prefs.contrast} options={[["normal", t`标准`], ["high", t`高`]]} onChoose={(contrast) => app.setPrefs({ contrast })} />
             </Field>
+            <Field label={t`排版风格`}>
+              <Choice label={t`排版风格`} value={prefs.fontStyle} options={FONT_STYLES.map(([v, label]) => [v, t(label)])} onChoose={(fontStyle) => app.setPrefs({ fontStyle })} />
+            </Field>
             <Field label={t`字体`} hint={t`填电脑上装好的字体名，马上生效。不填或者没有这个字体时，用默认的`}>
               <div className="row">
                 <input value={prefs.font} aria-label={t`界面字体`} placeholder={t`界面：默认`} spellCheck={false} onChange={(e) => app.setPrefs({ font: e.target.value })} />
                 <input value={prefs.mono} aria-label={t`代码字体`} placeholder={t`代码：默认`} spellCheck={false} onChange={(e) => app.setPrefs({ mono: e.target.value })} />
+              </div>
+              <div className="font-chips">
+                {MONO_PRESETS.map((name) => (
+                  <button key={name} type="button" className="font-chip" aria-pressed={prefs.mono === name} onClick={() => app.setPrefs({ mono: prefs.mono === name ? "" : name })}>{name}</button>
+                ))}
               </div>
             </Field>
             <Field label={t`工具调用`}>

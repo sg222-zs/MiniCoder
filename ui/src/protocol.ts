@@ -6,6 +6,38 @@
 export type Mode = "review" | "auto" | "full";
 /** Plan mode is a state on top of a mode, but the user chooses among all four */
 export type Choice = Mode | "plan";
+export type AskMode = "auto" | "plan" | "off";
+export type QuestionResolutionStatus = "answered" | "timed_out" | "dismissed" | "interrupted";
+
+export interface QuestionOption {
+  label: string;
+  description: string;
+  recommended: boolean;
+  safe: boolean;
+}
+export interface AskQuestionItem {
+  id: string;
+  header: string;
+  question: string;
+  multi_select: boolean;
+  impact: "low" | "high";
+  options: QuestionOption[];
+}
+export interface QuestionRequest {
+  request_id: string;
+  questions: AskQuestionItem[];
+  timeout_s: number;
+}
+export interface FollowupAction {
+  label: string;
+  prompt: string;
+  primary: boolean;
+}
+export interface FollowupSuggestion {
+  summary: string;
+  question: string;
+  actions: FollowupAction[];
+}
 /** How long the model thinks before it answers */
 export type Effort = "low" | "medium" | "high" | "xhigh";
 /** What a model has. They are not the same for all, see minicoder/effort.py */
@@ -16,6 +48,7 @@ export type Review = "allow" | "block" | "error";
 export type Status = "starting" | "running" | "waiting" | "idle" | "stopped";
 export type Decision = "once" | "always" | "deny";
 export type ToolStatus = "ok" | "error" | "denied" | "interrupted";
+export type ToolErrorKind = "sandbox" | "permission" | "workspace_busy" | "execution";
 export type Arguments = Record<string, unknown>;
 
 export interface Attachment {
@@ -90,14 +123,19 @@ interface Events {
   /** something was kept in the memory: after a turn, or on /remember. file: to delete it, see forget_memory */
   memory_saved: Memory;
   images_hidden: { model: string; reason: string };
+  llm_retry: { attempt: number; max_attempts: number; reason: string };
   text_delta: { text: string };
   reasoning_delta: { text: string };
   tool_started: { call_id: string; name: string; arguments: Arguments };
   tool_finished: {
     call_id: string; name: string; status: ToolStatus; result: string; duration_ms: number | null; attachments?: Attachment[];
+    error_kind?: ToolErrorKind;
   };
   approval_requested: ApprovalRequest;
   approval_resolved: { request_id: string; decision: Decision | "interrupted" };
+  question_requested: QuestionRequest;
+  question_resolved: { request_id: string; status: QuestionResolutionStatus; answers: Record<string, string[]> };
+  followup_suggested: FollowupSuggestion;
   /** auto mode: a model judges the call instead of the user */
   review_started: { name: string; arguments: Arguments };
   review_finished: { name: string; arguments: Arguments; decision: Review; reason: string };
@@ -311,6 +349,10 @@ export interface SettingValues {
   efforts: Record<string, Effort>;
   /** skills the user has turned off (U6e) */
   disabled_skills: string[];
+  /** clarifying question policy & timeout */
+  ask_mode?: AskMode;
+  ask_timeout?: number;
+  suggest_next?: boolean;
 }
 
 /** What is allowed, asked about or forbidden for good */
@@ -511,6 +553,8 @@ export type Command = { session_id: string } & (
   | { type: "send_now" }
   | { type: "side_question"; text: string }
   | { type: "approval_response"; request_id: string; decision: Decision }
+  | { type: "question_response"; request_id: string; action: "answer" | "dismiss"; answers?: Record<string, string[]> }
+  | { type: "question_hold"; request_id: string; held: boolean }
   | { type: "interrupt" }
   | { type: "compact" }
   | { type: "stop_task"; id: string }

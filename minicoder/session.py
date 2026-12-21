@@ -4,11 +4,14 @@ Claude Code maintains session state via QueryEngine (1295 lines).
 MiniCoder distills this to: JSON dump of messages + model config.
 """
 
+import contextlib
 import json
 import logging
 import os
 import re
 import shutil
+import stat
+import sys
 import time
 import uuid
 from collections.abc import Callable, Iterator
@@ -283,21 +286,88 @@ def set_session_archived(session_id: str, archived: bool) -> SavedSession:
     return read_session(saved.session_id)
 
 
-def delete_session(session_id: str) -> None:
+def _make_writable(path: str | Path) -> None:
+    with contextlib.suppress(OSError):
+        mode = os.stat(path).st_mode
+        if stat.S_ISDIR(mode):
+            os.chmod(path, mode | stat.S_IRWXU)
+        else:
+            os.chmod(path, mode | stat.S_IWRITE | stat.S_IREAD)
+
+
+def remove_tree(path: str | Path, *, ignore_errors: bool = False) -> None:
+    """Remove a directory tree, clearing Windows read-only bits (e.g. git snapshot objects)
+    and retrying brief sharing locks from exiting processes."""
+    target = Path(path)
+
+    def _retry(func, p, exc):
+        if isinstance(exc, FileNotFoundError):
+            return
+        if isinstance(exc, PermissionError):
+            _make_writable(p)
+            parent = os.path.dirname(p)
+            if parent:
+                _make_writable(parent)
+            func(p)
+            return
+        raise exc
+
+    def _run() -> None:
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(target, onexc=_retry)
+        else:
+            shutil.rmtree(target, onerror=lambda func, p, exc_info: _retry(func, p, exc_info[1]))
+
+    delays = (0.05, 0.15, 0.35) if os.name == "nt" else ()
+    for attempt in range(len(delays) + 1):
+        try:
+            _run()
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError:
+            if attempt < len(delays):
+                time.sleep(delays[attempt])
+                continue
+            if ignore_errors:
+                return
+            raise
+        except OSError:
+            if ignore_errors:
+                return
+            raise
+
+
+def _remove_path(path: Path) -> None:
+    if path.is_dir() and not path.is_symlink():
+        remove_tree(path)
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except PermissionError:
+        _make_writable(path)
+        path.unlink(missing_ok=True)
+
+
+def delete_session(session_id: str, *, missing_ok: bool = False) -> None:
     """The conversation and all that it keeps elsewhere, see STORES. Not the files of its project, nor its
     memories, which belong to the project. The session file goes last: if anything fails, it is still
     listed, and can be deleted again. Raises FileNotFoundError, OSError."""
     from . import checkpoints, snapshots  # they need nothing of this module, but are not imported by it otherwise
 
     path = _session_path(session_id)
-    if not path.is_file():
+    if not missing_ok and not path.is_file():
         raise FileNotFoundError(f"no session {session_id}")
-    for found in dict.fromkeys(p for paths in (*STORES, checkpoints.session_paths, snapshots.session_paths) for p in paths(path.stem)):
-        if found.is_dir() and not found.is_symlink():
-            shutil.rmtree(found)
-        else:
-            found.unlink(missing_ok=True)
-    path.unlink()
+    for found in dict.fromkeys(p for paths in (snapshots.session_paths, *STORES, checkpoints.session_paths) for p in paths(path.stem)):
+        _remove_path(found)
+    if missing_ok:
+        _remove_path(path)
+    else:
+        try:
+            path.unlink()
+        except PermissionError:
+            _make_writable(path)
+            path.unlink()
 
 
 def set_session_title(session_id: str, title: str) -> SavedSession:

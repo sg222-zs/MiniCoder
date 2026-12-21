@@ -104,6 +104,7 @@ class Engine:
         self._up = self._in_turn = self._compacting = False
         self._sent = 0  # messages that the child has not begun with
         self._approvals: set[str] = set()
+        self._questions: set[str] = set()
         self._turn_start = 0  # index in log
         self._written = 0  # index in log: the events of the turn before it are in the record on disk
         self.before_turn: tuple | None = None  # the position() in the files when the last turn began
@@ -116,7 +117,7 @@ class Engine:
     def status(self) -> str:
         if not self.running:
             return "stopped" if self._proc is not None else "starting"
-        if self._approvals:
+        if self._approvals or self._questions:
             return "waiting"  # for the user
         return "running" if self._in_turn or self._compacting or self._sent else "idle" if self._up else "starting"
 
@@ -312,6 +313,10 @@ class Engine:
             self._approvals.add(event["request_id"])
         elif kind == "approval_resolved":
             self._approvals.discard(event["request_id"])
+        elif kind == "question_requested":
+            self._questions.add(event["request_id"])
+        elif kind == "question_resolved":
+            self._questions.discard(event["request_id"])
         elif kind in ("tool_started", "tool_finished") and self._in_turn:
             self._write_turn()
         elif kind == "turn_finished":
@@ -386,7 +391,7 @@ def coalesce(events: list[dict]) -> list[dict]:
 def closing_events(log: list[dict]) -> list[dict]:
     """What a child that crashed could not say any more, so that no page
     waits for an approval or a turn that nobody will finish."""
-    turn, calls, approvals = None, {}, {}
+    turn, calls, approvals, questions = None, {}, {}, {}
     for e in log:
         kind = e["type"]
         if kind == "turn_started":
@@ -401,10 +406,15 @@ def closing_events(log: list[dict]) -> list[dict]:
             approvals[e["request_id"]] = e
         elif kind == "approval_resolved":
             approvals.pop(e["request_id"], None)
+        elif kind == "question_requested":
+            questions[e["request_id"]] = e
+        elif kind == "question_resolved":
+            questions.pop(e["request_id"], None)
     if turn is None:
         return []
     return [
         *({"type": "approval_resolved", "request_id": i, "decision": "interrupted"} for i in approvals),
+        *({"type": "question_resolved", "request_id": i, "status": "interrupted", "answers": {}} for i in questions),
         *({"type": "tool_finished", "call_id": i, "name": e["name"], "status": "interrupted",
            "result": "[the engine stopped]", "duration_ms": 0} for i, e in calls.items()),
         {"type": "turn_finished", "turn_id": turn, "status": "error", "error": "the engine stopped unexpectedly"},

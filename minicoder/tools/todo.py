@@ -15,16 +15,18 @@ from typing import ClassVar
 
 from .base import Tool
 
-_VALID_STATUS = ("pending", "in_progress", "done")
+_VALID_STATUS = ("pending", "in_progress", "done", "skipped", "failed")
+_SETTLED_STATUS = ("done", "skipped")
 
 
 class TodoWriteTool(Tool):
     name = "todo_write"
     description = (
-        "Manage the session task checklist. Pass the complete list every time; it fully "
-        "replaces the old one. Use it to plan multi-step work: write the list up front, "
-        "keep one task in_progress while you work on it, and mark it done the moment it "
-        "finishes."
+        "Manage the session task checklist. Pass the complete ordered list every time; it fully "
+        "replaces the old one. Use it for multi-step work (3+ distinct steps): write the list up "
+        "front alongside the first tool call, mark active step(s) in_progress (several may run "
+        "in parallel), and mark each step done, skipped, or failed as soon as it finishes. "
+        "Optionally pass a concise `focus` phrase (3-8 words) describing the current activity."
     )
     parameters: ClassVar[dict] = {
         "type": "object",
@@ -37,16 +39,20 @@ class TodoWriteTool(Tool):
                     "properties": {
                         "content": {
                             "type": "string",
-                            "description": "What needs to be done, one line",
+                            "description": "Short imperative title in plain user-facing words (one line)",
                         },
                         "status": {
                             "type": "string",
                             "enum": list(_VALID_STATUS),
-                            "description": "pending, in_progress, or done",
+                            "description": "pending, in_progress, done, skipped, or failed",
                         },
                     },
                     "required": ["content", "status"],
                 },
+            },
+            "focus": {
+                "type": "string",
+                "description": "Optional concise status phrase (3-8 words) for the live collapsed activity line.",
             },
         },
         "required": ["tasks"],
@@ -54,10 +60,22 @@ class TodoWriteTool(Tool):
 
     def __init__(self):
         self._tasks: list[dict] = []
+        self._focus: str = ""
 
-    def execute(self, tasks: list) -> str:
+    @property
+    def settled(self) -> bool:
+        """True when there are no remaining unfinished tasks."""
+        return all(t["status"] in _SETTLED_STATUS for t in self._tasks)
+
+    def clear(self) -> None:
+        self._tasks = []
+        self._focus = ""
+
+    def execute(self, tasks: list, focus: str | None = None) -> str:
         if not isinstance(tasks, list):
             return "Error: tasks must be a list of {content, status} objects"
+        if focus is not None and not isinstance(focus, str):
+            return "Error: focus must be a string"
         checked = []
         for i, t in enumerate(tasks, 1):
             content = t.get("content") if isinstance(t, dict) else None
@@ -65,10 +83,12 @@ class TodoWriteTool(Tool):
                 return f"Error: task {i} needs a non-empty 'content' string"
             status = t.get("status")
             if status not in _VALID_STATUS:
-                return f"Error: task {i} has invalid status {status!r} (use pending, in_progress, or done)"
+                valid = ", ".join(_VALID_STATUS)
+                return f"Error: task {i} has invalid status {status!r} (use {valid})"
             checked.append({"content": content.strip(), "status": status})
         # validate everything before replacing, so a bad call leaves the old list intact
         self._tasks = checked
+        self._focus = "" if not checked else (focus.strip() if isinstance(focus, str) else "")
         if not checked:
             return "Task list cleared."
         return "Task list updated:\n" + self.render()

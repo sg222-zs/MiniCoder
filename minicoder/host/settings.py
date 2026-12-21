@@ -25,14 +25,24 @@ FILE = Path.home() / ".minicoder" / "settings.json"
 RULES = permissions.DEFAULT_STORE
 # not `full`: that asks for nothing, so it is chosen for one conversation at a time
 MODES = ("review", "auto")
+ASK_MODES = ("auto", "plan", "off")
+ASK_TIMEOUTS = (0, 30, 60, 180)
 SWITCHES = {
     "web": "MINICODER_WEB", "memory": "MINICODER_MEMORY", "skills": "MINICODER_SKILLS",
     "background": "MINICODER_BACKGROUND", "code_search": "MINICODER_CODE_SEARCH",
     "browser": "MINICODER_BROWSER", "browser_check": "MINICODER_BROWSER_CHECK", "browser_window": "MINICODER_BROWSER_WINDOW",
+    "suggest_next": "MINICODER_SUGGEST_NEXT",
 }
-VARIABLES = {"search": "MINICODER_SEARCH", "mode": "MINICODER_MODE", "max_context": "MINICODER_MAX_CONTEXT", "disabled_skills": "MINICODER_DISABLED_SKILLS", **SWITCHES}
-DEFAULTS = {"search": "auto", "mode": "review", "max_context": 512_000, **dict.fromkeys(SWITCHES, False), "skills": True, "browser_check": True, "efforts": {},
-            "disabled_skills": []}
+VARIABLES = {
+    "search": "MINICODER_SEARCH", "mode": "MINICODER_MODE", "max_context": "MINICODER_MAX_CONTEXT",
+    "disabled_skills": "MINICODER_DISABLED_SKILLS", "ask_mode": "MINICODER_ASK_MODE",
+    "ask_timeout": "MINICODER_ASK_TIMEOUT", **SWITCHES,
+}
+DEFAULTS = {
+    "search": "auto", "mode": "review", "max_context": 512_000, "ask_mode": "auto", "ask_timeout": 60,
+    **dict.fromkeys(SWITCHES, False), "skills": True, "browser_check": True, "suggest_next": True, "efforts": {},
+    "disabled_skills": [],
+}
 CONTEXT = (16_000, 2_000_000)  # tokens. With less there is no room for the tools and a few files
 
 
@@ -88,6 +98,8 @@ def _checked(name: str, value):
         return sorted({n.strip() for n in value})
     if name == "max_context" and not CONTEXT[0] <= value <= CONTEXT[1]:
         raise ValueError(f"max_context must be between {CONTEXT[0]} and {CONTEXT[1]}")
+    if name == "ask_timeout" and value not in ASK_TIMEOUTS:
+        raise ValueError(f"ask_timeout must be one of: {', '.join(map(str, ASK_TIMEOUTS))}")
     if not isinstance(value, str):
         return value
     value = value.strip()
@@ -95,6 +107,8 @@ def _checked(name: str, value):
         raise ValueError("unknown search service")
     if name == "mode" and value not in MODES:
         raise ValueError(f"mode must be one of: {', '.join(MODES)}")
+    if name == "ask_mode" and value not in ASK_MODES:
+        raise ValueError(f"ask_mode must be one of: {', '.join(ASK_MODES)}")
     return value
 
 
@@ -106,6 +120,10 @@ def environment(service: dict | None = None) -> dict[str, str]:
     if values["browser"] or "MINICODER_BROWSER" in os.environ:
         found["MINICODER_WEB"] = "1" if values["web"] else "0"
     found["MINICODER_SEARCH"] = values["search"]  # also "off": the engine's own default is auto
+    if values["ask_mode"] != DEFAULTS["ask_mode"]:
+        found["MINICODER_ASK_MODE"] = values["ask_mode"]
+    if values["ask_timeout"] != DEFAULTS["ask_timeout"]:
+        found["MINICODER_ASK_TIMEOUT"] = str(values["ask_timeout"])
     if values["max_context"] != DEFAULTS["max_context"]:
         found["MINICODER_MAX_CONTEXT"] = str(values["max_context"])
     if values["disabled_skills"]:
@@ -136,6 +154,8 @@ def describe() -> dict:
                 values[name] = raw != "0" if DEFAULTS[name] else raw.lower() in ("1", "true", "yes", "on")
             elif name == "max_context":
                 values[name] = int(raw) if raw.isdecimal() else DEFAULTS[name]
+            elif name == "ask_timeout":
+                values[name] = int(raw) if raw.isdecimal() and int(raw) in ASK_TIMEOUTS else DEFAULTS[name]
             elif name == "disabled_skills":
                 values[name] = [n.strip() for n in raw.split(",") if n.strip()]
             else:

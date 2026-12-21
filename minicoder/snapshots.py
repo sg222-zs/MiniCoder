@@ -269,13 +269,13 @@ class Turns:
         """Of the files that are different: what git calls their content, in both trees."""
         listed = git(self.cwd, "diff-tree", "-r", "-z", "--raw", "--no-abbrev", "--no-renames", "--relative", one, other, objects=self.objects).split(b"\0")
         # ":100644 100644 <content> <content> M", then the name. The modes belong to it
-        return {os.path.join(self.cwd, os.fsdecode(name)): (f"{m[0][1:]} {m[2]}", f"{m[1]} {m[3]}")
+        return {os.path.normpath(os.path.join(self.cwd, os.fsdecode(name))): (f"{m[0][1:]} {m[2]}", f"{m[1]} {m[3]}")
                 for about, name in zip(listed[::2], listed[1::2]) if (m := about.decode().split())}
 
     def _count(self, one: str, other: str) -> dict[str, dict]:
         listed = git(self.cwd, "diff-tree", "-r", "-z", "--numstat", "--no-renames", "--relative", one, other, objects=self.objects).split(b"\0")
         rows = [line.split(b"\t", 2) for line in listed if line]
-        return {os.path.join(self.cwd, os.fsdecode(name)): {"add": None if add == b"-" else int(add), "del": None if gone == b"-" else int(gone)}
+        return {os.path.normpath(os.path.join(self.cwd, os.fsdecode(name))): {"add": None if add == b"-" else int(add), "del": None if gone == b"-" else int(gone)}
                 for add, gone, name in rows}
 
     def _plan(self, turn: dict) -> tuple[list[str], list[str]]:
@@ -290,10 +290,11 @@ class Turns:
 
     def _different(self, one: str, other: str) -> set[str]:
         listed = git(self.cwd, "diff-tree", "-r", "-z", "--name-only", "--no-renames", "--relative", one, other, objects=self.objects)
-        return {os.path.join(self.cwd, os.fsdecode(n)) for n in listed.split(b"\0") if n}
+        return {os.path.normpath(os.path.join(self.cwd, os.fsdecode(n))) for n in listed.split(b"\0") if n}
 
     def _restore(self, tree: str, files: list[str]) -> None:
-        names = {os.fsencode(os.path.relpath(f, self.cwd)): f for f in files}
+        # git ls-tree and checkout-index always use POSIX "/" separators, even on Windows
+        names = {os.fsencode(os.path.relpath(f, self.cwd).replace(os.sep, "/")): f for f in files}
         listed = git(self.cwd, "ls-tree", "-r", "-z", "--name-only", tree, objects=self.objects)
         there = set(listed.split(b"\0"))
         for name, file in names.items():
@@ -367,7 +368,9 @@ def session_paths(session_id: str) -> list[Path]:
 
 def forget_old() -> None:
     """Those of conversations that nobody has gone on with for two weeks."""
+    from .session import remove_tree
+
     with contextlib.suppress(OSError):
         for folder in FOLDER.iterdir():
             if time.time() - folder.stat().st_mtime > KEEP:
-                shutil.rmtree(folder, ignore_errors=True)
+                remove_tree(folder, ignore_errors=True)

@@ -73,6 +73,19 @@ def _positive_int(name: str, default: int) -> int:
     return value
 
 
+def _non_negative_int(name: str, default: int) -> int:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a non-negative integer") from exc
+    if value < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
+    return value
+
+
 def _flag(name: str) -> bool:
     return (os.getenv(name) or "").strip().lower() in ("1", "true", "yes", "on")
 
@@ -134,6 +147,10 @@ class Config:
     uploads: bool = False
     # N: how often the user is asked, see permissions.py
     mode: str = "review"  # review | auto | full
+    # Interactive clarifying questions & post-turn follow-up card
+    ask_mode: str = "auto"  # auto | plan | off
+    ask_timeout: int = 60  # seconds before auto-selecting safe default (0 = never)
+    suggest_next: bool = True
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -187,4 +204,7 @@ class Config:
             docs=_flag("MINICODER_DOCS"),
             uploads=_flag("MINICODER_UPLOADS"),
             mode=_choice("MINICODER_MODE", "review", MODES),
+            ask_mode=_choice("MINICODER_ASK_MODE", "auto", ("auto", "plan", "off")),
+            ask_timeout=_non_negative_int("MINICODER_ASK_TIMEOUT", 60),
+            suggest_next=(os.getenv("MINICODER_SUGGEST_NEXT") or "1").strip() != "0",
         )

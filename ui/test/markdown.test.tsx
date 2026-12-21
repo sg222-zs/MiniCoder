@@ -76,7 +76,7 @@ test("strange input ends", () => {
 test("a relative address is a file of the project, not a part of our page", () => {
   const md = draw("see [the cart](src/cart.py#L10) and [top](#top)");
   expect(md.querySelector("a")).toBeNull();
-  expect(md.querySelector<HTMLElement>("[role=button]")!.title).toBe("打开 src/cart.py");
+  expect(md.querySelector<HTMLElement>("[role=button]")!.title).toBe("打开 src/cart.py#L10");
   expect(md.textContent).toContain("[top](#top)");
 });
 
@@ -193,15 +193,94 @@ test("tables: alignment, and | in code or escaped", () => {
   expect(md.querySelectorAll("td br")).toHaveLength(2);
 });
 
-test("footnotes, alerts, and the HTML that stays text", () => {
-  const md = draw("见注[^1]。\n\n[^1]: 出处在 **这里**\n[^note]: 第二条\n\n> [!WARNING]\n> 先备份\n\n> [!nope]\n> 普通引用\n\n<kbd>Ctrl</kbd> <details>x</details>");
+test("footnotes, alerts, safe kbd/details, and unsafe HTML that stays text", () => {
+  const md = draw([
+    "见注[^1]。",
+    "",
+    "[^1]: 出处在 **这里**",
+    "[^note]: 第二条",
+    "",
+    "> [!WARNING]",
+    "> 先备份",
+    "",
+    "> [!nope]",
+    "> 普通引用",
+    "",
+    "按 <kbd>Ctrl</kbd>+<kbd>Enter</kbd>，H<sub>2</sub>O 与 x<sup>2</sup>。",
+    "",
+    "<details>",
+    "<summary>更多说明</summary>",
+    "折叠里的 **内容**",
+    "</details>",
+    "",
+    "<marquee>x</marquee> <span onclick=alert(1)>y</span>",
+  ].join("\n"));
   expect(md.querySelector("p sup.note-ref")!.textContent).toBe("1");
   expect([...md.querySelectorAll("p.footnote")].map((p) => p.textContent)).toEqual(["1 出处在 这里", "note 第二条"]);
   expect(md.querySelector(".alert.warning .alert-title")!.textContent).toBe("警告");
-  expect(md.querySelector(".alert.warning")!.textContent).toBe("警告先备份");
   expect(md.querySelectorAll(".alert")).toHaveLength(1);
-  expect(md.querySelector("kbd, details")).toBeNull();
-  expect(md.textContent).toContain("<kbd>Ctrl</kbd> <details>x</details>");
+  expect([...md.querySelectorAll("kbd")].map((k) => k.textContent)).toEqual(["Ctrl", "Enter"]);
+  expect(md.querySelector("sub")!.textContent).toBe("2");
+  expect(md.querySelector("details.md-details summary")!.textContent).toBe("更多说明");
+  expect(md.querySelector("marquee")).toBeNull();
+  expect(md.textContent).toContain("<marquee>x</marquee>");
+});
+
+test("diff blocks, mermaid flowcharts, task checkboxes, and ANSI output", () => {
+  const md = draw([
+    "- [x] 已完成",
+    "- [ ] 未完成",
+    "",
+    "```diff",
+    "-old line",
+    "+new line",
+    "```",
+    "",
+    "```mermaid",
+    "flowchart LR",
+    "  A[Start] --> B{Check}",
+    "  B -->|Yes| C(Done)",
+    "```",
+  ].join("\n"));
+  expect(md.querySelectorAll("li.task")).toHaveLength(2);
+  expect(md.querySelectorAll("li.task.done")).toHaveLength(1);
+  expect(md.querySelector(".diff .line.add")).not.toBeNull();
+  expect(md.querySelector(".diff .line.del")).not.toBeNull();
+  expect(md.querySelector(".drawing img")?.getAttribute("src")).toMatch(/^data:image\/svg\+xml/);
+});
+
+test("mermaid diagrams toggle cleanly between preview and source and adapt to dark/light themes", async () => {
+  const source = [
+    "```mermaid",
+    "flowchart TD",
+    '  A["开始"] --> B{"判断"}',
+    '  B -->|是| C["结束"]',
+    "```",
+  ].join("\n");
+  document.documentElement.dataset.theme = "dark";
+  const { container } = render(<Markdown text={source} />);
+  const initialSrc = decodeURIComponent(container.querySelector(".drawing img")!.getAttribute("src")!);
+  expect(initialSrc).not.toContain('fill="#ffffff"');
+  expect(initialSrc).toContain('fill="#222631"');
+  expect(initialSrc).toContain('fill="#e8edf5"');
+
+  // switch to source code view, then back to preview
+  fireEvent.click(container.querySelector(".drawing .bar button")!);
+  expect(container.querySelector(".drawing")).toBeNull();
+  expect(container.querySelector(".code pre")!.textContent).toContain("flowchart TD");
+  const backButton = [...container.querySelectorAll(".code .bar button")].find((b) => b.textContent === "预览");
+  expect(backButton).toBeTruthy();
+  fireEvent.click(backButton!);
+  expect(container.querySelector(".drawing img")).not.toBeNull();
+
+  // switch theme to light and confirm SVG palette updates
+  document.documentElement.dataset.theme = "light";
+  await waitFor(() => {
+    const lightSrc = decodeURIComponent(container.querySelector(".drawing img")!.getAttribute("src")!);
+    expect(lightSrc).toContain('fill="#f4f7fb"');
+    expect(lightSrc).toContain('fill="#161c26"');
+  });
+  delete document.documentElement.dataset.theme;
 });
 
 test("new strange input ends, and soon", () => {

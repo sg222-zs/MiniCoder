@@ -224,6 +224,7 @@ class Tab:
         self._viewers: dict[object, Callable[[dict], None]] = {}
         self._size = SIZE
         self._next_at = 0.0
+        self._in_look_until = 0.0
         self._count, self._restless, self._looking = 0, False, False  # see _last_look()
         self._framed, self._shown, self._looked, self._pointed = "", "", "", 0  # the last picture: from Chrome, for the viewers, by looking
         self._unseen: deque[int] = deque()  # pictures that nobody has said to have seen. Chrome sends up to two ahead
@@ -417,12 +418,20 @@ class Tab:
             return
         self._unseen.append(p["sessionId"])
         size = p["metadata"]
-        fresh = p["data"] != self._framed or self._pointer[2] != self._pointed
+        pointer_moved = self._pointer[2] != self._pointed
+        if time.monotonic() < self._in_look_until and not pointer_moved:
+            self._framed = p["data"]
+            self.seen()
+            return
+        fresh = p["data"] != self._framed or pointer_moved
         self._framed, self._pointed = p["data"], self._pointer[2]
         if fresh:
             self._count += 1
             self._restless = True
-            self._show(p["data"], size["deviceWidth"], size["deviceHeight"])
+            # On Windows HiDPI (--headless=new with deviceScaleFactor > 1), Chrome's
+            # screencast metadata reports physical pixels (width * scale) rather than CSS px.
+            width, height = self._size if self._size[0] and self._size[1] else (size["deviceWidth"], size["deviceHeight"])
+            self._show(p["data"], width, height)
         if not fresh or not self._viewers:
             self.seen()  # taking a picture in _last_look() makes Chrome send the same one again
 
@@ -748,10 +757,14 @@ class Tab:
             self._look_soon()
             return
         with contextlib.suppress(BrowserError):
-            data = self._chrome.call("Page.captureScreenshot", self.session, timeout=5, format="jpeg", quality=70)["data"]
+            self._in_look_until = time.monotonic() + 5.0
+            try:
+                data = self._chrome.call("Page.captureScreenshot", self.session, timeout=5, format="jpeg", quality=70)["data"]
+            finally:
+                self._in_look_until = time.monotonic() + 0.12
             if not self._viewers:
                 return
-            if data == self._looked:
+            if data == self._looked and data == self._shown:
                 self._restless = False
                 return
             self._looked = data

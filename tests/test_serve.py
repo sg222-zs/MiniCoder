@@ -618,3 +618,72 @@ def test_process_sigint_stops_only_the_running_turn(process):
     assert client.wait("turn_finished", timeout=5)["status"] == "interrupted"
     client.say("two")
     assert client.wait("turn_finished")["status"] == "done"
+
+
+@pytest.mark.parametrize("mode", ["before_headers", "mid_stream"])
+def test_interrupt_aborts_hung_http_llm_request_promptly(mode):
+    """Works on Windows too: interrupting a blocked socket unblocks in < 1.5s and the next turn succeeds."""
+    from minicoder.llm import LLM
+
+    entered = threading.Event()
+    release = threading.Event()
+    call_count = 0
+
+    class _HangingAPI(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            nonlocal call_count
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            call_count += 1
+            if call_count == 1:
+                if mode == "mid_stream":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    chunk = {"id": "x", "object": "chat.completion.chunk", "created": 0, "model": "m",
+                             "choices": [{"index": 0, "delta": {"content": "part"}}]}
+                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                    self.wfile.flush()
+                entered.set()
+                release.wait(10)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            body = {"id": "x", "object": "chat.completion.chunk", "created": 0, "model": "m",
+                    "choices": [{"index": 0, "delta": {"content": "recovered"}}]}
+            self.wfile.write(f"data: {json.dumps(body)}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+        def log_message(self, *args):
+            pass
+
+    api = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HangingAPI)
+    threading.Thread(target=api.serve_forever, daemon=True).start()
+    elapsed = []
+    try:
+        llm = LLM(model="m", api_key="test", base_url=f"http://127.0.0.1:{api.server_port}/v1")
+
+        def client(c):
+            c.say("one")
+            if mode == "mid_stream":
+                c.wait("text_delta", timeout=5)
+            assert entered.wait(5)
+            time.sleep(0.05)
+            t0 = time.monotonic()
+            c.send("interrupt")
+            fin = c.wait("turn_finished", timeout=3)
+            elapsed.append(time.monotonic() - t0)
+            assert fin["status"] == "interrupted"
+            c.say("two")
+            fin2 = c.wait("turn_finished", timeout=5)
+            assert fin2["status"] == "done"
+
+        agent, events = serve(None, client, llm=llm)
+        assert elapsed and elapsed[0] < 1.5
+        assert statuses(events) == ["interrupted", "done"]
+        assert agent.messages[-1]["content"] == "recovered"
+    finally:
+        release.set()
+        api.shutdown()
+        api.server_close()

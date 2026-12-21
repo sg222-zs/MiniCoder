@@ -98,7 +98,7 @@ const METHODS: &[&str] = &[
     "attach_draft",
     "picture",
 ];
-const COMMANDS: [&str; 21] = [
+const COMMANDS: [&str; 23] = [
     "check_version",
     "finish_task",
     "user_message",
@@ -107,6 +107,8 @@ const COMMANDS: [&str; 21] = [
     "withdraw_message",
     "send_now",
     "approval_response",
+    "question_response",
+    "question_hold",
     "interrupt",
     "set_plan_mode",
     "set_mode",

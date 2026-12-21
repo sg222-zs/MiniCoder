@@ -752,6 +752,8 @@ test("how long the model thinks has four levels, whatever the model calls them",
   const levels = () => screen.getAllByRole("radio").map((b) => `${b.textContent}${b.getAttribute("aria-checked") === "true" ? "*" : ""}`);
   await say({ type: "connected", protocol: 3, cwd: "/w", last: null });
   fireEvent.click(screen.getByRole("button", { name: "模型：m" }));
+  expect(screen.queryByRole("radiogroup", { name: "m 的思考程度" })).toBeNull();
+  fireEvent.focus(screen.getByRole("menuitemradio", { name: "m超高" }));
   expect(levels()).toEqual(["低", "中", "高", "超高*"]); // what it was the last time
   fireEvent.click(screen.getByRole("radio", { name: "低" }));
   write("start");
@@ -762,6 +764,7 @@ test("how long the model thinks has four levels, whatever the model calls them",
   expect(host.commands().map((c) => [c.type, c.effort])).toEqual([["set_effort", "low"], ["user_message", undefined]]);
   await happen({ type: "effort_changed", effort: { chosen: "low", used: "low", levels: ["low", "high", "max"] } });
   fireEvent.click(screen.getByRole("button", { name: "模型：m" }));
+  fireEvent.focus(screen.getByRole("menuitemradio", { name: "m低" }));
   expect(levels()).toContain("低*");
   await happen({ type: "model_changed", model: "other", effort: { chosen: "xhigh", used: "high", levels: ["low", "medium", "high"] } });
   expect(levels()).toEqual(["低", "中", "高", "超高*"]);
