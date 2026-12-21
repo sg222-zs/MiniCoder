@@ -1,5 +1,5 @@
-//! The host process, `minicoder-host`, and the pipe to it: JSON lines, as
-//! minicoder/host/sessions.py describes them. They pass through as they are. Only
+//! The host process, `pocket-harness-host`, and the pipe to it: JSON lines, as
+//! pocket_harness/host/sessions.py describes them. They pass through as they are. Only
 //! two things are looked at: what the page asks for, because some methods are
 //! not for it, and the answers to what this program has asked for itself.
 //!
@@ -349,8 +349,8 @@ fn lines(stream: impl std::io::Read) -> impl Iterator<Item = String> {
 
 // -- how it is started -----------------------------------------------------------------------
 
-/// The installed program brings a Python of its own, with minicoder in it. Without
-/// one, in a checkout, `minicoder-host` is looked for in PATH, and then in a `.venv`
+/// The installed program brings a Python of its own, with pocket_harness in it. Without
+/// one, in a checkout, `pocket-harness-host` is looked for in PATH, and then in a `.venv`
 /// next to the checkout or above it: a program built there opens from an icon too,
 /// where nobody has activated anything.
 fn program(app: &AppHandle) -> Command {
@@ -361,16 +361,16 @@ fn program(app: &AppHandle) -> Command {
     if let Some(python) = python.filter(|p| p.is_file()) {
         let mut command = Command::new(python);
         // -I: not the packages that PYTHONPATH or the user's home directory offer
-        command.args(["-I", "-c", "from minicoder.host.pipe import main; main()"]);
+        command.args(["-I", "-c", "from pocket_harness.host.pipe import main; main()"]);
         return command;
     }
     let exe = std::env::current_exe().ok();
     Command::new(host_in_checkout(exe.as_deref(), std::env::var_os("PATH")).unwrap_or_else(|| HOST.into()))
 }
 
-const HOST: &str = if cfg!(windows) { "minicoder-host.exe" } else { "minicoder-host" };
+const HOST: &str = if cfg!(windows) { "pocket-harness-host.exe" } else { "pocket-harness-host" };
 
-/// `minicoder-host` from PATH, else from the `.venv` of a folder that holds the program.
+/// `pocket-harness-host` from PATH, else from the `.venv` of a folder that holds the program.
 fn host_in_checkout(exe: Option<&Path>, path: Option<OsString>) -> Option<PathBuf> {
     let in_path = path.iter().flat_map(std::env::split_paths).map(|dir| dir.join(HOST)).find(|p| p.is_file());
     in_path.or_else(|| {
@@ -521,7 +521,7 @@ mod tests {
                 ("PATH", "/tmp/.mount_x/usr/bin:/usr/bin:/bin"),
                 ("GTK_PATH", "/tmp/.mount_x/usr/lib/gtk-3.0"),
                 ("HOME", "/home/me"),
-                ("APPIMAGE", "/home/me/MiniCoder.AppImage"),
+                ("APPIMAGE", "/home/me/Pocket_Harness.AppImage"),
                 ("XDG_DATA_DIRS", "/tmp/.mount_x/usr/share:/usr/share"),
                 ("EMPTY", ""),
             ])
@@ -537,13 +537,13 @@ mod tests {
 
     #[test]
     fn a_program_built_in_a_checkout_finds_the_host_in_its_venv() {
-        let root = std::env::temp_dir().join(format!("minicoder-host-test-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("pocket-harness-host-test-{}", std::process::id()));
         let bin = root.join(".venv").join(if cfg!(windows) { "Scripts" } else { "bin" });
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(bin.join(HOST), "").unwrap();
-        let exe = root.join("repo/desktop/target/release/minicoder-desktop");
+        let exe = root.join("repo/desktop/target/release/pocket-harness-desktop");
         assert_eq!(host_in_checkout(Some(&exe), Some("".into())), Some(bin.join(HOST)));
-        assert_eq!(host_in_checkout(Some(Path::new("/nowhere/minicoder-desktop")), Some("".into())), None);
+        assert_eq!(host_in_checkout(Some(Path::new("/nowhere/pocket-harness-desktop")), Some("".into())), None);
         // PATH comes first
         let other = root.join("other");
         std::fs::create_dir_all(&other).unwrap();

@@ -1298,7 +1298,7 @@ export class App {
 
   async removeProvider(id: string, name: string): Promise<void> {
     const question = id === ENVIRONMENT ? t`从列表移除环境变量里的供应商？环境变量本身不会改动，以后可以在这个页面恢复。`
-      : t`删除供应商“${name}”？它的地址和 API Key 会从 MiniCoder 里删掉。`;
+      : t`删除供应商“${name}”？它的地址和 API Key 会从 Pocket Harness 里删掉。`;
     if (!(await this.confirm(question, id === ENVIRONMENT ? t`移除` : t`删除`))) return;
     this.#saved(await (this.shell ? this.shell.removeProvider(id) : this.transport.request("remove_provider", { provider_id: id })));
   }

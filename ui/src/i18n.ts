@@ -13,7 +13,6 @@ let language: Language = "zh";
 export function setLanguage(to: Language): void {
   language = to;
 }
-export const isEnglish = () => language === "en";
 
 /** Also for a text that stands in a table: t(label) */
 export function t(text: TemplateStringsArray | string, ...values: unknown[]): string {

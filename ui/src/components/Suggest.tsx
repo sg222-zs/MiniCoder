@@ -13,7 +13,7 @@ const ACTIONS: Action[] = [
   { name: "新对话", text: "在同一个项目里重新开始", icon: "plus", run: () => app.newChat() },
   { name: "计划", text: "先调查并给出计划，不改动", icon: "plan", run: mode("plan") },
   { name: "自动", text: "不打断，有风险的操作由模型审查", icon: "shieldcheck", run: mode("auto") },
-  { name: "请求批准", text: "改动之前先问", icon: "hand", run: mode("review") },
+  { name: "请求批准", text: "离开沙箱先问", icon: "hand", run: mode("review") },
   { name: "查看改动", text: "打开右侧的改动面板", icon: "changes", run: () => app.review("all"), only: "conversation" },
   { name: "浏览器", text: "打开右侧的浏览器", icon: "globe", run: () => app.browse(), only: "conversation" },
   { name: "旁支提问", text: "带着这个对话的内容问一句，不进入对话", icon: "comment", run: () => app.set({ aside: true }), only: "conversation" },

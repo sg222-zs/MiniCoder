@@ -4,10 +4,10 @@
 //! close ours, so the system does it when this program ends, also when it is
 //! killed or crashes: no engine, command, preview server or browser of ours is
 //! left behind, also none whose parent has ended already. On Linux the
-//! Host sees its stdin end and stops what it started, see minicoder/host/pipe.py.
+//! Host sees its stdin end and stops what it started, see pocket_harness/host/pipe.py.
 //!
 //! Only the Host goes in: links, folders and a terminal that the user opens from
-//! here are theirs, and stay when MiniCoder ends. No limits on CPU or memory:
+//! here are theirs, and stay when Pocket Harness ends. No limits on CPU or memory:
 //! builds and tests need them. Plain system calls, no crate for it.
 
 use std::process::Child;

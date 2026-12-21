@@ -1,4 +1,4 @@
-// The sub-agents of a conversation (minicoder/subagents.py): a list beside it, and one with its steps in the panel.
+// The sub-agents of a conversation (pocket_harness/subagents.py): a list beside it, and one with its steps in the panel.
 import { t } from "../i18n.ts";
 import { useState } from "react";
 import { app } from "../store.ts";

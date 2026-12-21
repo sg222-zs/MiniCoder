@@ -13,7 +13,7 @@ export const LONGEST = 5000;
 
 // A font with the tables that MathML needs to stretch brackets and place limits. Linux mostly has
 // none, and Windows looks the same with ours. Loaded with the first formula, see style.css
-if (typeof FontFace !== "undefined") document.fonts.add(new FontFace("MiniCoder Math", `url(${font}) format("woff2")`));
+if (typeof FontFace !== "undefined") document.fonts.add(new FontFace("Pocket Harness Math", `url(${font}) format("woff2")`));
 
 /** Throws on a formula that is wrong. */
 export function draw(tex: string, into: HTMLElement, display: boolean): void {

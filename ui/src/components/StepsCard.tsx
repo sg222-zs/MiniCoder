@@ -1,29 +1,20 @@
 // Live task step checklist above the composer and inline per-turn steps disclosure.
 import { useEffect, useRef } from "react";
 import { t } from "../i18n.ts";
-import { isTodoSettled, type Session, type Todo, type TodoStatus } from "../state.ts";
+import { isTodoSettled, progress, resolved, type Session, type Todo, type TodoStatus } from "../state.ts";
 import { app, useApp } from "../store.ts";
 import { Icon } from "./bits.tsx";
 
-const isResolved = (status: TodoStatus) => status === "done" || status === "skipped";
-
 function StepIcon({ status, active }: { status: TodoStatus; active: boolean }) {
-  switch (status) {
-    case "done":
-      return <span className="step-icon" data-status="done" aria-hidden="true"><Icon name="done" /></span>;
-    case "in_progress":
-      return (
-        <span className={`step-icon step-dots${active ? " spinning" : ""}`} data-status="in_progress" aria-hidden="true">
-          <i /><i /><i /><i />
-        </span>
-      );
-    case "failed":
-      return <span className="step-icon" data-status="failed" aria-hidden="true"><Icon name="failed" /></span>;
-    case "skipped":
-      return <span className="step-icon" data-status="skipped" aria-hidden="true"><Icon name="skipped" /></span>;
-    default:
-      return <span className="step-icon step-ring" data-status="pending" aria-hidden="true" />;
+  if (status === "pending") return <span className="step-icon step-ring" data-status="pending" aria-hidden="true" />;
+  if (status === "in_progress") {
+    return (
+      <span className={`step-icon step-dots${active ? " spinning" : ""}`} data-status="in_progress" aria-hidden="true">
+        <i /><i /><i /><i />
+      </span>
+    );
   }
+  return <span className="step-icon" data-status={status} aria-hidden="true"><Icon name={status} /></span>;
 }
 
 /** Progress ring icon used beside the per-turn "5/5 steps" badge. */
@@ -85,7 +76,6 @@ export function StepsCard({ session }: { session: Session }) {
 
   const yielding = approvals.length > 0 || questions.length > 0;
   const collapsed = yielding || userCollapsed;
-  const done = todos.filter((x) => isResolved(x.status)).length;
   const currentStep = todos.find((x) => x.status === "in_progress") ?? todos.find((x) => x.status === "pending") ?? todos[0]!;
   const currentLabel = (running && focus) || currentStep.content;
   const pillStatus: TodoStatus = running
@@ -104,7 +94,7 @@ export function StepsCard({ session }: { session: Session }) {
         >
           <StepIcon status={pillStatus} active={running} />
           <span className="steps-current">{currentLabel}</span>
-          <small className="steps-count">{done}/{todos.length}</small>
+          <small className="steps-count">{progress(todos)}</small>
           <Icon name="down" />
         </button>
       </div>
@@ -116,7 +106,7 @@ export function StepsCard({ session }: { session: Session }) {
       <div className="steps-head">
         <span className="steps-title">{running && focus ? focus : t`步骤`}</span>
         <span className="steps-meta">
-          <small className="steps-count">{done}/{todos.length}</small>
+          <small className="steps-count">{progress(todos)}</small>
           <button
             type="button"
             className="quiet steps-toggle"
@@ -136,8 +126,7 @@ export function StepsCard({ session }: { session: Session }) {
 
 /** Inline toggle badge placed beside "Worked for X >" on finished turns. */
 export function TurnStepsToggle({ steps, open, onToggle }: { steps: Todo[]; open: boolean; onToggle: () => void }) {
-  const done = steps.filter((x) => isResolved(x.status)).length;
-  const total = steps.length;
+  const done = resolved(steps), total = steps.length;
   return (
     <button
       type="button"

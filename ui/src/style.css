@@ -253,22 +253,18 @@ main { position: relative; display: flex; flex: 1; flex-direction: column; min-w
 .shown-picture img { display: block; max-width: min(100%, 520px); max-height: 440px; border: 1px solid var(--line); border-radius: 12px; cursor: zoom-in; }
 .shown-picture img.full { max-width: 100%; max-height: none; cursor: zoom-out; }
 .shown-picture small { display: block; margin-top: 4px; }
-.drawing { position: relative; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); box-shadow: var(--highlight); overflow: hidden; }
-.drawing .bar { display: flex; align-items: center; justify-content: space-between; padding: 4px 6px 4px 14px; border-bottom: 1px solid var(--line); color: var(--dim); font-size: .75rem; }
-.drawing .bar-actions { display: inline-flex; align-items: center; gap: 2px; }
-.drawing .bar button { padding: 3px 8px; font-size: .75rem; }
-.drawing .bar .icon { width: 13px; }
+.drawing, .code { position: relative; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); box-shadow: var(--highlight); overflow: hidden; }
+.drawing .bar, .code .bar { display: flex; align-items: center; justify-content: space-between; padding: 4px 6px 4px 14px; border-bottom: 1px solid var(--line); color: var(--dim); font-size: .75rem; }
+.drawing .bar-actions, .code .bar-actions { display: inline-flex; align-items: center; gap: 2px; }
+.drawing .bar button, .code .bar button { padding: 3px 8px; font-size: .75rem; }
+.drawing .bar .icon, .code .bar .icon { width: 13px; }
 .drawing .canvas { padding: 14px; overflow-x: auto; background: transparent; }
 .drawing.svg .canvas { background: light-dark(#ffffff, #e6e9ef); }
 .drawing img { display: block; max-width: 100%; max-height: 520px; margin: auto; }
 .seen { max-width: 100%; }
 .md hr { border: 0; border-top: 1px solid var(--line); }
 .md :not(pre) > code { padding: 1.5px 6px; border-radius: 5px; background: var(--chip-bg); color: var(--chip-fg); font-size: .8125rem; }
-.code { position: relative; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); box-shadow: var(--highlight); overflow: hidden; }
 .code pre { padding: 6px 14px 12px; overflow-x: auto; white-space: pre; overflow-wrap: normal; }
-.code .bar { display: flex; align-items: center; justify-content: space-between; padding: 4px 6px 4px 14px; border-bottom: 1px solid var(--line); color: var(--dim); font-size: .75rem; }
-.code .bar button { padding: 3px 8px; font-size: .75rem; }
-.code .bar .icon { width: 13px; }
 /* Claude-style crisp borderless editorial table */
 .table { overflow-x: auto; border: 0; border-radius: 0; }
 .md table { width: 100%; border-collapse: collapse; font-size: .875rem; }
@@ -287,7 +283,7 @@ main { position: relative; display: flex; flex: 1; flex-direction: column; min-w
 .md .alert.warning .alert-title, .md .alert.caution .alert-title { color: var(--warn); }
 /* formulas, see Formula in Markdown.tsx. Always our font: on Linux, fontconfig answers a
    name like "Cambria Math" with some other font, which has no tables for MathML */
-.md math { font-family: "MiniCoder Math", math; font-size: 1.1em; }
+.md math { font-family: "Pocket Harness Math", math; font-size: 1.1em; }
 .md .math { position: relative; }
 .md .math.display { display: block; overflow-x: auto; overflow-y: hidden; padding: 2px 0 10px; } /* room for the scroll bar of a wide one */
 .md > .math.display { margin-bottom: 0; }
@@ -499,11 +495,10 @@ button.line:hover { box-shadow: inset 3px 0 var(--accent); }
 .menu.models input { width: 100%; margin: 0 0 4px; }
 .menu.add [role=menu] { width: 270px; }
 .menu .list { max-height: min(380px, 50vh); overflow-y: auto; }
-.menu h3 { display: flex; gap: 8px; margin: 0; padding: 8px 10px 4px; font-size: .75rem; font-weight: 500; color: var(--dim); }
+.menu h3 { display: flex; gap: 8px; margin: 0; padding: 8px 10px 4px; font-size: .75rem; font-weight: 500; color: var(--dim); align-items: center; }
 .menu h3 small { padding: 0 6px; border-radius: 6px; background: var(--raise); font-size: .6875rem; }
 .menu h3 button { width: auto !important; margin: -4px 0 -4px auto; padding: 4px 6px !important; }
 .menu h3 button > .icon { margin: 0 !important; width: 14px; height: 14px; }
-.menu h3 { align-items: center; }
 .menu .manage { position: relative; margin-top: 13px; }
 .menu .manage::before { content: ""; position: absolute; inset: -7px -6px auto; border-top: 1px solid var(--line); }
 
@@ -571,8 +566,7 @@ button.line:hover { box-shadow: inset 3px 0 var(--accent); }
 .outer.with .box { margin: 0 -1px -1px; }
 .hint { display: flex; align-items: center; gap: 10px; font-size: .8125rem; color: var(--dim); }
 .scope { display: inline-flex; padding: 2px; border-radius: 8px; background: var(--raise); }
-.scope button { padding: 2px 10px; border: 0; border-radius: 6px; background: none; color: var(--dim); }
-.scope button { transition: background .18s, color .18s; }
+.scope button { padding: 2px 10px; border: 0; border-radius: 6px; background: none; color: var(--dim); transition: background .18s, color .18s; }
 .scope button[aria-checked=true] { background: light-dark(#fff, oklch(.4 var(--tone) var(--hue))); color: var(--text); box-shadow: 0 1px 2px rgb(0 0 0 / .12); }
 
 /* -- compact floating overview card (Antigravity-style short card) -- */
@@ -813,10 +807,9 @@ select {
 .page header p { margin: 4px 0 0; font-size: .8125rem; color: var(--dim); }
 .field { display: grid; grid-template-columns: 116px 1fr; gap: 12px; padding: 12px 0; border-bottom: 1px solid var(--line); font-size: .8125rem; line-height: 30px; }
 .tints { display: flex; flex-wrap: wrap; gap: 7px; }
-.tints button { gap: 7px; padding: 4px 11px 4px 6px; border-radius: 99px; border-color: var(--line); background: var(--panel); color: var(--dim); font-size: .78rem; }
+.tints button { gap: 7px; padding: 4px 11px 4px 6px; border-radius: 99px; border-color: var(--line); background: var(--panel); color: var(--dim); font-size: .78rem; --swatch: light-dark(var(--swatch-light), var(--swatch-dark)); }
 .tints button:hover { border-color: var(--line-strong); color: var(--text); }
 .tints button[aria-checked=true] { border-color: var(--swatch); background: color-mix(in oklab, var(--swatch) 12%, var(--panel)); color: var(--text); font-weight: 500; }
-.tints button { --swatch: light-dark(var(--swatch-light), var(--swatch-dark)); }
 .tints i { width: 16px; height: 16px; border: 3px solid light-dark(oklch(.94 calc(var(--tone) * 1.4) var(--hue)), oklch(.22 calc(var(--tone) * 1.4) var(--hue))); border-radius: 50%; background: var(--swatch); }
 .font-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .font-chip { padding: 2px 9px; border-radius: 7px; border: 1px solid var(--line); background: none; color: var(--dim); font: .75rem/1.7 var(--mono); }
@@ -1070,7 +1063,6 @@ dialog[open]::backdrop { animation: appear .2s ease-out; }
 .md td.num { font-variant-numeric: tabular-nums; }
 .md .note-ref { cursor: pointer; }
 .md .note-ref:hover { text-decoration: underline; }
-.code .bar-actions { display: inline-flex; align-items: center; gap: 2px; }
 .code .lines-count { margin-left: 8px; color: var(--dim); font-size: .7rem; }
 .code .bar button.on { color: var(--accent); background: var(--raise); }
 .code pre.wrap { white-space: pre-wrap; overflow-wrap: anywhere; }

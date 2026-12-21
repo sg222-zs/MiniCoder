@@ -2,9 +2,9 @@
 
 Agent 最核心的代码其实非常短。Pocket Harness 把**“控制流状态机”**和**“具体业务策略”**拆成了三个文件：
 
-- `minicoder/kernel.py`（不足 100 行）：纯粹的回合状态机，只负责控制流转。
-- `minicoder/agent.py`：把上下文、权限、工具、目标验收等业务挂到状态机的 5 个钩子上。
-- `minicoder/execution.py`：一次回复里多个工具调用的审批、分段并发与有序提交。
+- `pocket_harness/kernel.py`（不足 100 行）：纯粹的回合状态机，只负责控制流转。
+- `pocket_harness/agent.py`：把上下文、权限、工具、目标验收等业务挂到状态机的 5 个钩子上。
+- `pocket_harness/execution.py`：一次回复里多个工具调用的审批、分段并发与有序提交。
 
 ---
 
@@ -68,18 +68,46 @@ Agent 最核心的代码其实非常短。Pocket Harness 把**“控制流状态
 
 ---
 
-## 4. 关键源码导读
+## 4. 什么时候派子 agent（`tools/agent.py`、`prompt.py` 的 `DELEGATE_PROMPT`）
 
-1. `minicoder/kernel.py`：通读全部 93 行，建立主循环的肌肉记忆。
-2. `minicoder/execution.py`：重点看 `run_calls()`、`_can_join()` 和 `execute_batch()`。
-3. `minicoder/agent.py`：搜索 `def _refusal`、`def _notice_failures`、`def _goes_in_circles`。
+子 agent 有自己的上下文，只把最后的报告交回来。它省的是**主对话的上下文**，不一定省总 Token：每个子 agent 都要从头了解情况。三家主流 harness 的取舍不同：
+
+| | 策略 |
+|---|---|
+| Claude Code | 主动用：要读很多文件但只需要结论，或有几块独立的大工作。几次调用能完成的自己做 |
+| Codex | 默认只在用户明确要求时用；最高推理档才主动 |
+| Pi | 核心里没有，只有一个示例扩展 |
+
+我们和 Codex 一样分两档：平时只在用户开口时派；思考强度选最高档（`xhigh`）时，模型才按 Claude Code 的标准自己决定，连同它的克制条款。这是实测后的取舍：主动派人时总 Token 约为 4 倍，主对话只小了约 15%。工具本身也配合这个用法：
+
+- “什么时候派”放在对话里的一条 `<harness-note>`，不放在系统提示词里。实测同样的规则写在系统提示词里，模型一次也没派过，因为它习惯直接开始读；放到请求旁边才会先想一想。Codex 和 Claude Code 也是在对话里说这件事；
+- 主 agent 要写清目标、已知信息和要报告什么，因为子 agent 看不到主对话；
+- 子 agent 被告知只有最后一条消息会送回，要结论在前，给路径和行号而不是贴文件；
+- 只读的子 agent（`mode: research`）不弹窗，因为它的每次调用本来就单独过权限；会改文件的仍然先问；
+- 轮数用完时让它把已经查到的先报上来，并标明没有完成，否则查到的东西全丢，还要再花一遍钱。
 
 ---
 
-## 5. 动手试一试
+## 5. 关键源码导读
 
-在 `tests/` 里运行并发与循环相关的单元测试，观察 `ScriptedLLM` 是如何在不花钱的情况下精确测试工具批次调度与死循环拦截的：
+1. `pocket_harness/kernel.py`：通读全部 93 行，建立主循环的肌肉记忆。
+2. `pocket_harness/execution.py`：重点看 `run_calls()`、`_can_join()` 和 `execute_batch()`。
+3. `pocket_harness/agent.py`：搜索 `def _refusal`、`def _notice_failures`、`def _goes_in_circles`。
 
-```bash
-python -m pytest tests/test_permissions.py -k test_parallel_calls_each_get_their_own_decision -q
+---
+
+## 6. 动手试一试
+
+`ScriptedLLM` 按脚本回答，不花钱就能观察主循环。下面让“模型”反复发同一个调用，看引擎怎么发现它在打圈：
+
+```python
+from pocket_harness.agent import Agent
+from pocket_harness.demo import ScriptedLLM
+from pocket_harness.llm import LLMResponse, ToolCall
+from pocket_harness.tools.glob_tool import GlobTool
+
+same = [LLMResponse(tool_calls=[ToolCall(str(i), "glob", {"pattern": "*.nothing"})]) for i in range(30)]
+agent = Agent(ScriptedLLM(same), tools=[GlobTool()])
+print(agent.chat("找一下"))
+print(agent.ended, "，一共调用了", sum(m["role"] == "tool" for m in agent.messages), "次")
 ```

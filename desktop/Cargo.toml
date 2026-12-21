@@ -1,7 +1,7 @@
 [package]
-name = "minicoder-desktop"
+name = "pocket-harness-desktop"
 version = "0.34.0"
-description = "MiniCoder in a window of its own"
+description = "Pocket Harness in a window of its own"
 authors = ["sg222-zs"]
 edition = "2021"
 rust-version = "1.92"

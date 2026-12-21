@@ -1,5 +1,8 @@
 name: CI
 
+# The tests and evaluations are not part of this repository, they run before something is published.
+# Here: does it compile, build and install on each system and Python?
+
 on:
   push:
     branches: [main]
@@ -11,7 +14,7 @@ on:
       - "*.md"
 
 jobs:
-  test:
+  engine:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -29,23 +32,13 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install -U pip
-          python -m pip install -e ".[dev]"
-
-      # Ubuntu 24.04 lets only programs with an AppArmor profile create user namespaces
-      - name: Enable bubblewrap
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update && sudo apt-get install -y bubblewrap
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-
-      - name: Run tests
-        run: python -m pytest tests/ -v
-        env:
-          # the sandbox tests must run here, not be skipped (Windows has no sandbox)
-          MINICODER_REQUIRE_SANDBOX: ${{ runner.os != 'Windows' && '1' || '' }}
+          python -m pip install -e ".[docs]"
 
       - name: Compile
-        run: python -m compileall -q minicoder tests
+        run: python -m compileall -q pocket_harness
+
+      - name: Run the offline demo
+        run: python -m pocket_harness.demo
 
   ui:
     runs-on: ubuntu-latest
@@ -56,11 +49,10 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: ui/package-lock.json
-      - name: Types, tests, build
+      - name: Types and build
         working-directory: ui
         run: |
           npm ci
-          npm test
           npm run build
 
   package:
@@ -81,8 +73,8 @@ jobs:
 
       - name: Verify installed wheel
         run: |
-          python -m pip install dist/*.whl pytest
-          python -I tests/check_installed_wheel.py dist/*.whl
+          python -m pip install dist/*.whl
+          cd / && python -I -c "import pocket_harness.start, pocket_harness.host.pipe"
 
   lint:
     runs-on: ubuntu-latest
@@ -97,4 +89,4 @@ jobs:
         run: python -m pip install -U pip ruff
 
       - name: Ruff check
-        run: ruff check minicoder tests desktop
+        run: ruff check pocket_harness desktop

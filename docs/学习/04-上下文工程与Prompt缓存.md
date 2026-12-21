@@ -17,10 +17,22 @@ Pocket Harness 用三个小而精的模块解决了这两件事：`notes.py`、`
 正确做法：[固定 System Prompt] [历史对话...] [<harness-note>状态变化</harness-note>]
 ```
 
-`minicoder/notes.py` 解决了随之而来的两个工程问题：
+`pocket_harness/notes.py` 解决了随之而来的前两个工程问题，第三个在 `llm.py`：
 
-1. **去重不靠额外状态**：每次请求前，`_tell_news()` 直接在消息列表里查找最后一条同类 `<harness-note>`，只有状态确实变化时才追加一条。这样在重启恢复、压缩或分叉会话后，状态依然自洽。
+1. **去重不靠额外状态**：每次请求前，`_tell_news()` 直接在消息列表里查找最后一条同类 `<harness-note>`，只有状态确实变化时才追加一条。这样在重启恢复、压缩或分叉会话后，状态依然自洽。日期、工作目录这类环境信息也走这条路：放在 `system prompt` 里的话，隔天继续一个旧对话，整段历史的缓存都会作废。
 2. **防 Prompt 注入冒充**：`system prompt` 声明 `<harness-note>` 只来自程序；所有外部工具返回的内容（网页、文件内容等）如果包含 `<harness-note>`，都会被 `quote()` 转义为 `<quoted-harness-note>`，网页无法假装成系统通知。
+3. **模型写过的内容原样送回**：工具参数保留模型输出的原文（`ToolCall.raw`）。重新 `json.dumps` 一遍会把一个汉字变成 6 个字符的 `\uXXXX`。实测 DeepSeek 会自己解析 JSON，不受影响；但直接使用原文的服务会按这些字符计费，也对不上自己的缓存，本地的 Token 估算同样会偏大。
+
+### 工具结果只说新信息
+
+历史里的每个 Token 会随后面的每次请求再发一遍，所以结果越短越好，但不能丢信息：
+
+| 工具 | 给模型的 | 给用户看的 |
+|---|---|---|
+| `edit_file` | 改在第几行（两边的文本模型刚写过） | 完整 diff（`ToolResult.shown`） |
+| `read_file` | 同样的内容已经在对话里，就只说“没变” | 完整内容 |
+| `grep` / `glob` | 相对路径；超长的行只留命中附近 400 字符；不进 `node_modules` 等目录 | 相同 |
+| `bash` | 进度条只留最后一帧，去掉颜色码 | 保留颜色 |
 
 ---
 
@@ -40,7 +52,7 @@ Pocket Harness 用三个小而精的模块解决了这两件事：`notes.py`、`
 
 ### 中英文混合 Token 估算
 
-直接用“字符数 / 4”估算中文对话会严重低估（中文约 1.5 字符 = 1 token），导致压缩触发太晚直接爆窗口。`context.py` 的 `_approx_tokens()` 按 CJK、符号密集代码、普通英文分别加权并配合 `lru_cache` 缓存结果。
+直接用“字符数 / 4”估算中文对话会严重低估（中文约 1.5 字符 = 1 token），导致压缩触发太晚直接爆窗口。`context.py` 的 `_approx_tokens()` 按 CJK、符号密集代码、普通英文分别加权。每条消息只数一次（`ContextManager._count()`）：消息只会被替换、不会被原地修改，所以数过的结果一直有效，对话再长，每次请求也只需要数新增的几条。
 
 ---
 
@@ -53,16 +65,28 @@ Pocket Harness 用三个小而精的模块解决了这两件事：`notes.py`、`
 
 ## 4. 关键源码导读
 
-1. `minicoder/notes.py`：不到 60 行，看懂增量状态通知与防标签注入。
-2. `minicoder/context.py`：重点看 `estimate_tokens()`、清理策略和前缀摘要逻辑。
-3. `minicoder/agent.py`：搜索 `def _tell_news`，看哪些动态信息通过 `note()` 注入。
+1. `pocket_harness/notes.py`：不到 60 行，看懂增量状态通知与防标签注入。
+2. `pocket_harness/context.py`：重点看 `estimate_tokens()`、清理策略和前缀摘要逻辑。
+3. `pocket_harness/agent.py`：搜索 `def _tell_news`，看哪些动态信息通过 `note()` 注入。
 
 ---
 
 ## 5. 动手试一试
 
-运行缓存前缀不变性测试，验证在切换模式、更新清单、召回记忆后，请求历史的前缀是否严格保持只增不改：
+切换到计划模式，看已经发出的内容是否原样保留、新状态是否只加在末尾：
 
-```bash
-python -m pytest tests/test_notes.py -q
+```python
+from pocket_harness.agent import Agent
+from pocket_harness.demo import ScriptedLLM
+from pocket_harness.llm import LLMResponse
+
+agent = Agent(ScriptedLLM([LLMResponse(content="好")] * 2), tools=[])
+agent.chat("你好")
+before = agent._full_messages()
+agent.plan_mode = True
+agent.chat("先写个计划")
+after = agent._full_messages()
+print("前缀没有变：", after[:len(before)] == before)
+for message in after[len(before):]:
+    print(message["role"], "|", message["content"][:60].replace("\n", " "))
 ```

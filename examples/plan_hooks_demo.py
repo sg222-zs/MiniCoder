@@ -15,10 +15,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from minicoder.agent import Agent
-from minicoder.demo import ScriptedLLM
-from minicoder.hooks import Hooks
-from minicoder.llm import LLMResponse, ToolCall
+from pocket_harness.agent import Agent
+from pocket_harness.demo import ScriptedLLM
+from pocket_harness.hooks import Hooks
+from pocket_harness.llm import LLMResponse, ToolCall
 
 
 def _brief(arguments: dict) -> str:
@@ -105,12 +105,12 @@ def _script(workdir: Path) -> list[LLMResponse]:
 
 
 def run() -> int:
-    workdir = Path(tempfile.mkdtemp(prefix="minicoder-demo-"))
+    workdir = Path(tempfile.mkdtemp(prefix="pocket-harness-demo-"))
     (workdir / "fib.py").write_text(FIB_PY, encoding="utf-8")
     agent = Agent(llm=ScriptedLLM(_script(workdir)), hooks=DemoHooks())
     agent.plan_mode = True
 
-    print(f"minicoder demo · plan mode + hooks (offline)\n\n{TASK}\n")
+    print(f"Pocket Harness demo · plan mode + hooks (offline)\n\n{TASK}\n")
     print("plan mode ON — mutating tools are refused until the plan is approved")
 
     plan = agent.chat(

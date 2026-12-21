@@ -3,7 +3,7 @@ import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, 
 import { parse, parseFileRef, type Alert, type Block, type Inline } from "../markdown.ts";
 import { renderMermaid } from "../mermaid.ts";
 import { app, type Prefs } from "../store.ts";
-import { Icon, usePicture } from "./bits.tsx";
+import { Icon, useCopied, usePicture } from "./bits.tsx";
 import { Colored } from "./Colored.tsx";
 import { Diff } from "./Diff.tsx";
 import { FileLink, useFinder } from "./FileName.tsx";
@@ -115,13 +115,8 @@ function BlockView({ block }: { block: Block }): ReactNode {
 const NUMERIC = /^[\s$¥€£+-]*\d[\d,._]*(?:\s*%|\s*[kKmMgGtT][bB]?)?$/;
 
 function TableView({ head, rows, align }: Omit<Extract<Block, { type: "table" }>, "type">) {
-  const [copied, setCopied] = useState(false);
-  const copyTsv = async () => {
-    const tsv = [head, ...rows].map((row) => row.map((c) => plain(c).replace(/\t/g, " ").replace(/\n/g, " ")).join("\t")).join("\n");
-    await navigator.clipboard.writeText(tsv);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
-  };
+  const [copied, copy] = useCopied();
+  const copyTsv = () => copy([head, ...rows].map((row) => row.map((c) => plain(c).replace(/[\t\n]/g, " ")).join("\t")).join("\n"));
   return (
     <div className="table">
       <button type="button" className="quiet table-copy" aria-label={t`复制表格`} title={copied ? t`已复制` : t`复制为表格（可粘贴到 Excel）`} onClick={copyTsv}>
@@ -184,7 +179,7 @@ function NoteRef({ label }: { label: string }) {
  * A click copies its LaTeX, and so does a selection, see copyFormulas. */
 function Formula({ tex, source, display = false }: { tex: string; source: string; display?: boolean }) {
   const drawing = useRef<HTMLSpanElement>(null);
-  const [state, setState] = useState<"waiting" | "drawn" | "wrong">("waiting"), [copied, setCopied] = useState(false);
+  const [state, setState] = useState<"waiting" | "drawn" | "wrong">("waiting"), [copied, copy] = useCopied();
   useEffect(() => {
     let current = true;
     import("../math.ts").then(({ draw }) => {
@@ -199,12 +194,11 @@ function Formula({ tex, source, display = false }: { tex: string; source: string
     }, () => current && setState("wrong"));
     return () => { current = false; };
   }, [tex, display]);
-  const copy = () => {
-    if (state !== "drawn" || window.getSelection()?.toString()) return; // the user selects
-    void navigator.clipboard.writeText(source).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500); });
+  const onClick = () => {
+    if (state === "drawn" && !window.getSelection()?.toString()) void copy(source); // otherwise the user selects
   };
   return (
-    <span className={`math ${state}${display ? " display" : ""}${copied ? " copied" : ""}`} onClick={copy}
+    <span className={`math ${state}${display ? " display" : ""}${copied ? " copied" : ""}`} onClick={onClick}
       title={state === "drawn" ? (copied ? t`已复制` : t`点一下复制 LaTeX`) : state === "wrong" ? t`这个公式排不出来，显示原文` : undefined}>
       <span className="typeset" ref={drawing} />
       <span className="tex">{source}</span>
@@ -279,18 +273,30 @@ function useDiagramTheme() {
   }, [key]);
 }
 
+/** The box around code and drawings: a bar with the name and what can be done, copying last. text: what is copied */
+function Frame({ className, name, actions, text, children }: { className: string; name: ReactNode; actions: ReactNode; text: string; children: ReactNode }) {
+  const [copied, copy] = useCopied();
+  return (
+    <div className={className}>
+      <div className="bar">
+        <span>{name}</span>
+        <span className="bar-actions">
+          {actions}
+          <button type="button" className="quiet" aria-label={t`复制代码`} onClick={() => copy(text)}><Icon name={copied ? "check" : "copy"} />{copied ? t`已复制` : t`复制`}</button>
+        </span>
+      </div>
+      {children}
+    </div>
+  );
+}
+
 /** A drawing by the model. As the source of an <img> it runs no scripts and loads nothing. */
 function Drawing({ text, source, language = "svg" }: { text: string; source?: string; language?: string }) {
-  const [code, setCode] = useState(false), [broken, setBroken] = useState(false), [copied, setCopied] = useState(false);
+  const [code, setCode] = useState(false), [broken, setBroken] = useState(false);
   useEffect(() => { setBroken(false); }, [text]);
   // without this name a browser does not take it for a picture, and models leave it out
   const svg = /<svg[^>]*\sxmlns=/.test(text) ? text : text.replace("<svg", '<svg xmlns="http://www.w3.org/2000/svg"');
   const raw = source ?? text;
-  const copy = async () => {
-    await navigator.clipboard.writeText(raw);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
-  };
   if (broken) return <Code text={raw} language={language} />;
   if (code) {
     return (
@@ -302,20 +308,12 @@ function Drawing({ text, source, language = "svg" }: { text: string; source?: st
     );
   }
   return (
-    <div className={`drawing ${language === "mermaid" ? "mermaid" : "svg"}`}>
-      <div className="bar">
-        <span>{language}</span>
-        <span className="bar-actions">
-          <button type="button" className="quiet" onClick={() => setCode(true)}>{t`看代码`}</button>
-          <button type="button" className="quiet" aria-label={t`复制代码`} onClick={copy}>
-            <Icon name={copied ? "check" : "copy"} />{copied ? t`已复制` : t`复制`}
-          </button>
-        </span>
-      </div>
+    <Frame className={`drawing ${language === "mermaid" ? "mermaid" : "svg"}`} name={language} text={raw}
+      actions={<button type="button" className="quiet" onClick={() => setCode(true)}>{t`看代码`}</button>}>
       <div className="canvas">
         <img src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`} alt={t`示意图`} onClick={(e) => e.currentTarget.classList.toggle("full")} title={t`点一下放大或还原`} onError={() => setBroken(true)} />
       </div>
-    </div>
+    </Frame>
   );
 }
 
@@ -327,50 +325,31 @@ function MermaidDiagram({ text }: { text: string }) {
 }
 
 function DiffCode({ text, language }: { text: string; language: string }) {
-  const [raw, setRaw] = useState(false), [copied, setCopied] = useState(false);
+  const [raw, setRaw] = useState(false);
   const normalized = /^@@ -\d+/m.test(text) ? text : `@@ -1 +1 @@\n${text}`;
-  const copy = async () => {
-    await navigator.clipboard.writeText(text);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
-  };
   return (
-    <div className="code">
-      <div className="bar">
-        <span>{language || "diff"}</span>
-        <span className="bar-actions">
-          <button type="button" className="quiet" onClick={() => setRaw(!raw)}>{raw ? t`差异视图` : t`源码`}</button>
-          <button type="button" className="quiet" aria-label={t`复制代码`} onClick={copy}><Icon name={copied ? "check" : "copy"} />{copied ? t`已复制` : t`复制`}</button>
-        </span>
-      </div>
+    <Frame className="code" name={language || "diff"} text={text}
+      actions={<button type="button" className="quiet" onClick={() => setRaw(!raw)}>{raw ? t`差异视图` : t`源码`}</button>}>
       {raw ? <pre><code><Colored text={text} name="diff" /></code></pre> : <Diff text={normalized} />}
-    </div>
+    </Frame>
   );
 }
 
 const COLLAPSE_LINES = 30;
 
 function Code({ text, language, extra }: { text: string; language: string; extra?: ReactNode }) {
-  const [copied, setCopied] = useState(false), [wrap, setWrap] = useState(false), [collapsed, setCollapsed] = useState(false);
+  const [wrap, setWrap] = useState(false), [collapsed, setCollapsed] = useState(false);
   const count = useMemo(() => (text ? text.split("\n").length : 0), [text]);
   const long = count > COLLAPSE_LINES;
-  const copy = async () => {
-    await navigator.clipboard.writeText(text);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
-  };
   return (
-    <div className={`code${collapsed ? " collapsed" : ""}`}>
-      <div className="bar">
-        <span>{language || t`文本`}{long && <small className="lines-count">{t`${count} 行`}</small>}</span>
-        <span className="bar-actions">
-          {extra}
-          {long && <button type="button" className="quiet" onClick={() => setCollapsed(!collapsed)}>{collapsed ? t`展开` : t`收起`}</button>}
-          <button type="button" className={`quiet${wrap ? " on" : ""}`} onClick={() => setWrap(!wrap)}>{t`换行`}</button>
-          <button type="button" className="quiet" aria-label={t`复制代码`} onClick={copy}><Icon name={copied ? "check" : "copy"} />{copied ? t`已复制` : t`复制`}</button>
-        </span>
-      </div>
+    <Frame className={`code${collapsed ? " collapsed" : ""}`} text={text}
+      name={<>{language || t`文本`}{long && <small className="lines-count">{t`${count} 行`}</small>}</>}
+      actions={<>
+        {extra}
+        {long && <button type="button" className="quiet" onClick={() => setCollapsed(!collapsed)}>{collapsed ? t`展开` : t`收起`}</button>}
+        <button type="button" className={`quiet${wrap ? " on" : ""}`} onClick={() => setWrap(!wrap)}>{t`换行`}</button>
+      </>}>
       <pre className={wrap ? "wrap" : undefined}><code><Colored text={text} name={language} /></code></pre>
-    </div>
+    </Frame>
   );
 }

@@ -87,7 +87,7 @@ export function Composer({ children }: { children?: ReactNode }) {
           <p><Icon name="plan" /><strong>{t`计划写好了，要执行吗？`}</strong></p>
           <div className="row">
             <button type="button" className="main" title={t`中途不再问你，有风险的操作由模型审查`} onClick={() => app.runPlan("auto")}>{t`同意，自动执行`}</button>
-            <button type="button" title={t`每处改动先给你看差异`} onClick={() => app.runPlan("review")}>{t`同意，逐个确认改动`}</button>
+            <button type="button" title={t`项目里的改动直接进行，离开沙箱先问你`} onClick={() => app.runPlan("review")}>{t`同意，离开沙箱先问我`}</button>
             <button type="button" className="quiet" onClick={() => field.current!.focus()}>{t`继续完善计划`}</button>
           </div>
         </div>

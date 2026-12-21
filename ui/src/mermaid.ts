@@ -35,46 +35,22 @@ export interface MermaidOptions {
   highContrast?: boolean;
 }
 
-interface Palette {
-  nodeFill: string;
-  diamondFill: string;
-  nodeStroke: string;
-  nodeText: string;
-  edge: string;
-  edgeLabelBg: string;
-  edgeLabelStroke: string;
-  edgeLabelText: string;
-  lifeline: string;
-  msgText: string;
-}
+// [usual, with high contrast]
+const DARK = {
+  nodeFill: ["#222631", "#1d2230"], diamondFill: ["#272336", "#251f38"], nodeStroke: ["#8ab4f8", "#b4d0ff"], nodeText: ["#e8edf5", "#ffffff"],
+  edge: ["#7e8ca3", "#9fb0c8"], edgeLabelBg: ["#1c1f29", "#161922"], edgeLabelStroke: ["#343b4d", "#536078"], edgeLabelText: ["#c6d0e0", "#f0f4fa"],
+  lifeline: ["#3a4254", "#556078"], msgText: ["#d8e0ec", "#ffffff"],
+};
+const LIGHT: typeof DARK = {
+  nodeFill: ["#f4f7fb", "#eef3fb"], diamondFill: ["#f6f4fe", "#efeefe"], nodeStroke: ["#2563eb", "#0b46bd"], nodeText: ["#161c26", "#000000"],
+  edge: ["#64748b", "#475569"], edgeLabelBg: ["#ffffff", "#ffffff"], edgeLabelStroke: ["#d8e1ec", "#94a3b8"], edgeLabelText: ["#475569", "#1e293b"],
+  lifeline: ["#cbd5e1", "#94a3b8"], msgText: ["#334155", "#0f172a"],
+};
+type Palette = Record<keyof typeof DARK, string>;
 
 function palette({ dark = false, accent, highContrast = false }: MermaidOptions): Palette {
-  if (dark) {
-    return {
-      nodeFill: highContrast ? "#1d2230" : "#222631",
-      diamondFill: highContrast ? "#251f38" : "#272336",
-      nodeStroke: accent || (highContrast ? "#b4d0ff" : "#8ab4f8"),
-      nodeText: highContrast ? "#ffffff" : "#e8edf5",
-      edge: highContrast ? "#9fb0c8" : "#7e8ca3",
-      edgeLabelBg: highContrast ? "#161922" : "#1c1f29",
-      edgeLabelStroke: highContrast ? "#536078" : "#343b4d",
-      edgeLabelText: highContrast ? "#f0f4fa" : "#c6d0e0",
-      lifeline: highContrast ? "#556078" : "#3a4254",
-      msgText: highContrast ? "#ffffff" : "#d8e0ec",
-    };
-  }
-  return {
-    nodeFill: highContrast ? "#eef3fb" : "#f4f7fb",
-    diamondFill: highContrast ? "#efeefe" : "#f6f4fe",
-    nodeStroke: accent || (highContrast ? "#0b46bd" : "#2563eb"),
-    nodeText: highContrast ? "#000000" : "#161c26",
-    edge: highContrast ? "#475569" : "#64748b",
-    edgeLabelBg: "#ffffff",
-    edgeLabelStroke: highContrast ? "#94a3b8" : "#d8e1ec",
-    edgeLabelText: highContrast ? "#1e293b" : "#475569",
-    lifeline: highContrast ? "#94a3b8" : "#cbd5e1",
-    msgText: highContrast ? "#0f172a" : "#334155",
-  };
+  const colors = Object.fromEntries(Object.entries(dark ? DARK : LIGHT).map(([name, pair]) => [name, pair[highContrast ? 1 : 0]])) as Palette;
+  return accent ? { ...colors, nodeStroke: accent } : colors;
 }
 
 export function renderMermaid(source: string, options: MermaidOptions = {}): string | null {

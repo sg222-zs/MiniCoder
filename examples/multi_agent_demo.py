@@ -11,9 +11,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from minicoder.agent import Agent
-from minicoder.llm import LLMResponse
-from minicoder.tools.agent import AgentTool
+from pocket_harness.agent import Agent
+from pocket_harness.llm import LLMResponse
+from pocket_harness.tools.agent import AgentTool
 
 
 class RoleLLM:

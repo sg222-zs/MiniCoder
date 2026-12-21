@@ -48,4 +48,3 @@ pub fn store(id: &str, key: Option<&str>) -> Result<(), String> {
         Err(e) => Err(e.to_string()),
     }
 }
-

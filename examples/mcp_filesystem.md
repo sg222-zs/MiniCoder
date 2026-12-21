@@ -1,9 +1,9 @@
 # MCP example: a filesystem server over stdio
 
 The smallest useful `mcp.json`: the MCP org's reference filesystem server,
-scoped to the directory you launch MiniCoder from. The agent gains
+scoped to the directory you launch Pocket Harness from. The agent gains
 `mcp__fs__*` tools (read/write/list inside that one directory) while
-MiniCoder's own consent gate and hooks keep applying to every call.
+Pocket Harness's own consent gate and hooks keep applying to every call.
 
 ## Use it
 
@@ -26,10 +26,10 @@ package, which can outlast the 15-second handshake budget; if `/mcp` shows
 the server as dead on first run, `/mcp reconnect fs` picks it up once the
 npx cache is warm, and every later start is fast.
 
-The `"."` argument is resolved by the server itself, so launch MiniCoder
+The `"."` argument is resolved by the server itself, so launch Pocket Harness
 from the directory you want exposed. To expose a fixed tree instead, put an
 absolute path there. Anything outside the listed directories is refused by
-the server, not by MiniCoder.
+the server, not by Pocket Harness.
 
 ## What you should see
 

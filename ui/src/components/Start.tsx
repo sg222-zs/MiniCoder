@@ -2,7 +2,7 @@
 import { t } from "../i18n.ts";
 import { useState } from "react";
 import { app, frontPage, NO_FILES, useApp } from "../store.ts";
-import type { Session } from "../state.ts";
+import { progress, type Session } from "../state.ts";
 import { lines, shorten } from "../tools.ts";
 import { Icon } from "./bits.tsx";
 import { address } from "./BrowserView.tsx";
@@ -50,7 +50,7 @@ export function Home({ session }: { session: Session }) {
         <div className="doors">
           <button type="button" onClick={() => app.openTab("plan")}>
             <Icon name="plan" /><span>{t`计划`}</span>
-            <small>{todos.length ? `${todos.filter((x) => x.status === "done" || x.status === "skipped").length}/${todos.length}` : t`还没有`}</small>
+            <small>{todos.length ? progress(todos) : t`还没有`}</small>
           </button>
           <button type="button" onClick={() => app.set({ aside: true })}>
             <Icon name="comment" /><span>{t`旁支提问`}</span>

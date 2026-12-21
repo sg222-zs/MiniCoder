@@ -63,7 +63,10 @@ export interface Todo { content: string; status: TodoStatus }
 export interface LlmRetry { attempt: number; max_attempts: number; reason: string }
 
 /** True when every task in the list is completed or intentionally skipped. */
-export const isTodoSettled = (list: Todo[]): boolean => list.every((t) => t.status === "done" || t.status === "skipped");
+const isResolved = (t: Todo) => t.status === "done" || t.status === "skipped";
+export const isTodoSettled = (list: Todo[]): boolean => list.every(isResolved);
+export const resolved = (list: Todo[]): number => list.filter(isResolved).length;
+export const progress = (list: Todo[]): string => `${resolved(list)}/${list.length}`;
 
 /** A command the conversation has run, also after it has ended. key: unique, also across engines.
  * gone: of an engine before this one, whose logs went with it */
@@ -187,13 +190,13 @@ function apply(s: Session, e: SessionEvent): void {
       s.unfinished = null; // it goes on, or the user has chosen something else
       // a list that is done belongs to the work before
       if (isTodoSettled(s.todos)) s.todos = [];
-      if (attachments.length) s.names = { ...s.names, ...Object.fromEntries(attachments.map((a) => [a.id, a.name])) };
+      name(s, attachments);
       s.turns.push({ key: e.seq, user: { text: e.text, attachments }, items: [], duration_ms: null, at: null });
       break;
     }
     case "message_added": {
       const attachments = e.attachments ?? [];
-      if (attachments.length) s.names = { ...s.names, ...Object.fromEntries(attachments.map((a) => [a.id, a.name])) };
+      name(s, attachments);
       items(s).push({ kind: "added", key: e.seq, id: e.id, text: e.text, attachments });
       break;
     }
@@ -324,14 +327,13 @@ function apply(s: Session, e: SessionEvent): void {
       s.turns = s.turns.slice(0, item < 0 ? turn : turn + 1);
       if (item >= 0) {
         const kept = s.turns[turn]!.items.slice(0, item);
-        const stepTool = kept.findLast((i): i is Tool => i.kind === "tool" && i.name === "todo_write" && i.status === "ok");
-        const stepList = stepTool ? todos(stepTool.arguments) : [];
+        const stepList = lastTodos(kept);
         s.turns[turn] = { ...s.turns[turn]!, items: kept, steps: stepList.length ? stepList : undefined };
       }
       s.planned = false;
       s.followup = null;
       s.focus = "";
-      s.todos = todos((s.turns.flatMap((t) => t.items).findLast((i) => i.kind === "tool" && i.name === "todo_write" && i.status === "ok") as Tool | undefined)?.arguments ?? {});
+      s.todos = lastTodos(s.turns.flatMap((t) => t.items));
       break;
     }
     case "memory_saved": {
@@ -414,6 +416,10 @@ function apply(s: Session, e: SessionEvent): void {
   }
 }
 
+function name(s: Session, attachments: Attachment[]): void {
+  if (attachments.length) s.names = { ...s.names, ...Object.fromEntries(attachments.map((a) => [a.id, a.name])) };
+}
+
 function items(s: Session): Item[] {
   let turn = s.turns.at(-1);
   if (!turn) s.turns.push(turn = { key: 0, user: null, items: [], duration_ms: null, at: null });
@@ -438,6 +444,12 @@ function todos({ tasks }: Arguments): Todo[] {
   return Array.isArray(tasks)
     ? tasks.filter((t): t is Todo => typeof t?.content === "string" && typeof t?.status === "string" && TODO_STATUSES.has(t.status))
     : [];
+}
+
+/** As the last todo_write among these has written them */
+function lastTodos(list: Item[]): Todo[] {
+  const tool = list.findLast((i): i is Tool => i.kind === "tool" && i.name === "todo_write" && i.status === "ok");
+  return tool ? todos(tool.arguments) : [];
 }
 
 /** The list of commands, with what the engine says of those it knows now. One it no longer

@@ -14,7 +14,7 @@ function modeText(mode: Choice, session: Session | undefined): string {
   if (mode === "plan") return t`只调查、不改动：自己读代码、运行只读命令，然后给出计划，等你同意后再执行`;
   if (mode === "full") return docker ? t`什么都不问，也不审查，命令仍在 Docker 里运行` : t`什么都不问，也不审查，命令直接在本机运行`;
   if (mode === "auto") return t`不打断你：工作区和沙箱内直接放行，永久删除系统盘/数据或离开沙箱时由模型审查`;
-  return t`工作区普通改动直接放行，关键文件先问你；${!sandboxed ? t`只读命令直接运行，其余命令由模型审查` : docker ? t`命令在 Docker 里直接运行` : t`命令在沙箱里直接运行，高危或沙箱外命令由模型审查`}`;
+  return t`项目里的普通改动直接进行，关键文件和项目外的文件先问你；${!sandboxed ? t`没有沙箱时，除了只读命令都先问你` : docker ? t`命令在 Docker 里直接运行` : t`命令在沙箱里直接运行，高危命令和离开沙箱先问你`}`;
 }
 
 export function ModeMenu({ mode, session, disabled }: { mode: Choice; session: Session | undefined; disabled: boolean }) {

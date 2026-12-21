@@ -3,7 +3,7 @@ import { t } from "../i18n.ts";
 import { useEffect, useRef, useState } from "react";
 import type { Shown, Worktree } from "../protocol.ts";
 import { app, explain, NO_FILES, sameTab, useApp } from "../store.ts";
-import type { Session } from "../state.ts";
+import { progress, type Session } from "../state.ts";
 import { lines, shorten } from "../tools.ts";
 import { Fold, Icon, usePicture } from "./bits.tsx";
 import { Colored } from "./Colored.tsx";
@@ -38,7 +38,7 @@ export function Tabs({ session }: { session: Session }) {
           const file = typeof one === "object" && "file" in one ? one.file : null, job = typeof one === "object" && "job" in one ? one : null;
           const agent = typeof one === "object" && "agent" in one ? one : null;
           const name = file !== null ? file.split(/[\\/]/).pop()! : job ? short(job.command) : agent ? short(agent.title) : t(NAMES[one as keyof typeof NAMES][1]);
-          const count = one === "changes" && changed ? changed : one === "plan" && todos.length ? `${todos.filter((x) => x.status === "done" || x.status === "skipped").length}/${todos.length}` : null;
+          const count = one === "changes" && changed ? changed : one === "plan" && todos.length ? progress(todos) : null;
           return (
             <span key={file !== null ? `/${file}` : job ? `job:${job.job}` : agent ? `agent:${agent.agent}` : String(one)} className="tab">
               <button type="button" role="tab" aria-selected={sameTab(tab, one)} aria-label={name} title={file ?? job?.command ?? agent?.title ?? name} onClick={() => app.openTab(one)} onAuxClick={(e) => e.button === 1 && app.closeTab(one)}>

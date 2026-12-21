@@ -4,9 +4,9 @@ requires = ["hatchling==1.27.0"]
 build-backend = "hatchling.build"
 
 [project]
-name = "minicoder"
+name = "pocket-harness"
 version = "0.34.0"
-description = "The engine of MiniCoder, a desktop AI coding agent. Small enough to read. Not a program of its own: see desktop/."
+description = "The engine of Pocket Harness, a desktop AI coding agent. Small enough to read. Not a program of its own: see desktop/."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
@@ -27,12 +27,12 @@ classifiers = [
     "Topic :: Software Development :: Code Generators",
 ]
 dependencies = [
-    "openai>=1.0",
+    "httpx2>=2.0",
     "python-dotenv>=1.0",
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["minicoder"]
+packages = ["pocket_harness"]
 
 [tool.hatch.build.targets.sdist]
 exclude = ["ui", "desktop", "evals", ".github"]
@@ -40,11 +40,11 @@ exclude = ["ui", "desktop", "evals", ".github"]
 [project.optional-dependencies]
 litellm = ["litellm>=1.60.0,<2.0.0"]
 docs = ["pypdf>=5.0", "openpyxl>=3.1"]  # what the desktop program brings, see desktop/build_runtime.py
-dev = ["pytest>=7.0", "ruff>=0.9.0", "minicoder[docs]"]
+dev = ["pytest>=7.0", "ruff>=0.9.0", "pocket-harness[docs]"]
 
 [project.scripts]
 # for a checkout: the desktop window starts this when it brings no Python of its own, see desktop/src/host.rs
-minicoder-host = "minicoder.host.pipe:main"
+pocket-harness-host = "pocket_harness.host.pipe:main"
 
 [project.urls]
 Homepage = "https://github.com/sg222-zs/MiniCoder"

@@ -1,8 +1,8 @@
-//! The desktop window of MiniCoder.
+//! The desktop window of Pocket Harness.
 //!
 //! Only what needs the system is here: the window, the process of the host, its
 //! pipe, dialogs, notifications and the keychain. Conversations, projects and
-//! everything else are the host's, minicoder/host in Python, and how they look is
+//! everything else are the host's, pocket_harness/host in Python, and how they look is
 //! the page's, ui/. Both work without this program, with a browser.
 //!
 //! The page is trusted less than this program. It shows text that a model wrote, so
@@ -30,7 +30,7 @@ use tauri_plugin_window_state::StateFlags;
 
 use host::Host;
 
-const MAX_DROPPED: u64 = 50_000_000; // as in minicoder/attachments.py
+const MAX_DROPPED: u64 = 50_000_000; // as in pocket_harness/attachments.py
 
 struct Shell {
     host: Host,
@@ -176,7 +176,7 @@ fn notify(app: AppHandle, title: String, body: String, session_id: String) {
     let mut note = notify_rust::Notification::new();
     note.summary(&title).body(&body.replace('&', "&amp;").replace('<', "&lt;")); // may contain markup on Linux
     #[cfg(target_os = "linux")]
-    note.appname("MiniCoder").icon("minicoder-desktop").action("default", &app.state::<Shell>().say("打开", "Open"));
+    note.appname("Pocket Harness").icon("pocket-harness-desktop").action("default", &app.state::<Shell>().say("打开", "Open"));
     #[cfg(windows)]
     note.app_id(&app.config().identifier);
     std::thread::spawn(move || {
@@ -308,7 +308,7 @@ fn window_event(app: &AppHandle, event: &WindowEvent) {
                         "Conversations that are still running: {busy}. Quitting interrupts them. What has been said is kept."
                     ),
                 ))
-                .title(shell.say("退出 MiniCoder", "Quit MiniCoder"))
+                .title(shell.say("退出 Pocket Harness", "Quit Pocket Harness"))
                 .buttons(MessageDialogButtons::OkCancelCustom(shell.say("退出", "Quit"), shell.say("取消", "Cancel")))
                 .show(move |yes| {
                     if yes {
@@ -386,7 +386,7 @@ fn main() {
                 std::env::set_current_dir(image)?;
             }
             WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-                .title("MiniCoder")
+                .title("Pocket Harness")
                 .inner_size(1280.0, 820.0)
                 .min_inner_size(400.0, 480.0)
                 .decorations(false)

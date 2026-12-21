@@ -1,5 +1,5 @@
 // How the page reaches the host: through the Rust shell of the desktop window,
-// which holds the pipe to minicoder-host. The rest of the page uses only what is
+// which holds the pipe to pocket-harness-host. The rest of the page uses only what is
 // declared here, so that a test can put something else in its place.
 import type { Language } from "./i18n.ts";
 import { Channel, invoke } from "@tauri-apps/api/core";

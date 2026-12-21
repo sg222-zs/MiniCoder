@@ -1,5 +1,5 @@
-// What the host says and understands: minicoder/host/sessions.py, and for the
-// events of one conversation minicoder/events.py and minicoder/serve.py.
+// What the host says and understands: pocket_harness/host/sessions.py, and for the
+// events of one conversation pocket_harness/events.py and pocket_harness/serve.py.
 // test/recorded.ts is a real recording that has to fit these types. The Python
 // tests write it, so a field that changes there does not compile here.
 
@@ -40,7 +40,7 @@ export interface FollowupSuggestion {
 }
 /** How long the model thinks before it answers */
 export type Effort = "low" | "medium" | "high" | "xhigh";
-/** What a model has. They are not the same for all, see minicoder/effort.py */
+/** What a model has. They are not the same for all, see pocket_harness/effort.py */
 export type Level = Effort | "max";
 /** used: what the model calls the chosen one, "" if it is not asked for. levels: null, if nobody knows; []: there is no choice */
 export interface EffortState { chosen: Effort; used: Level | ""; levels: Level[] | null }
@@ -156,7 +156,7 @@ interface Events {
   /** commands in the background: those that run, and those that have ended and the model has not been told of */
   tasks_changed: { tasks: Task[] };
   session_saved: { session_id: string; tasks: number };
-  /** what a sub-agent does, step by step (minicoder/subagents.py). The model sees only its report */
+  /** what a sub-agent does, step by step (pocket_harness/subagents.py). The model sees only its report */
   subagent_started: { id: string; name: string | null; task: string; mode: string };
   subagent_text: { id: string; text: string };
   subagent_tool_started: { id: string; call_id: string; name: string; arguments: Arguments };
@@ -359,7 +359,7 @@ export interface SettingValues {
 export type RuleKind = "allow" | "ask" | "deny";
 export interface PermissionRules { path: string; problem: string | null; rules: Record<RuleKind, string[]> }
 
-/** What the form of a model service has: minicoder/host/providers.py */
+/** What the form of a model service has: pocket_harness/host/providers.py */
 export interface ProviderForm {
   /** not while it is a new one */
   id?: string;
@@ -383,7 +383,7 @@ export interface Provider extends ProviderForm {
   key: boolean;
   /** by model, see EffortState.levels */
   efforts: Record<string, Level[] | null>;
-  /** which web search it brings along (minicoder/searchsource.py). null: not found out yet */
+  /** which web search it brings along (pocket_harness/searchsource.py). null: not found out yet */
   search?: "api" | "server" | "none" | "checking" | null;
 }
 /** ID of the service that the environment variables describe. Saved, it becomes a copy with an ID of its own */

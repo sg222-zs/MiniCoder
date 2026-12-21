@@ -5,7 +5,7 @@ import type { Arguments, Change, Decision, Memory } from "../protocol.ts";
 import { app, NO_FILES, useApp, type Prefs } from "../store.ts";
 import type { AddedMessage, Item, LlmRetry, Session, Tool, Turn } from "../state.ts";
 import { act, ago, alwaysLabel, changed, describe, duration, edited, failureKind, finder, isQuietTool, segments, short, shorten, spent, summary, verb, what, type Counted, type Segment } from "../tools.ts";
-import { Files, Fold, Icon } from "./bits.tsx";
+import { Files, Fold, Icon, useCopied } from "./bits.tsx";
 import { Ansi } from "./Colored.tsx";
 import { Count, Diff } from "./Diff.tsx";
 import { FileLink, Finder, Kind } from "./FileName.tsx";
@@ -198,7 +198,7 @@ const TurnView = memo(({ turn, running, compacting, stopping, waiting, focus, re
       {turn.user && (
         <div className="user">
           <Files session={about.id} files={turn.user.attachments} />
-          {remarks.length > 0 && <Fold className="remarks" summary={<><Icon name="comment" />{t`${remarks.length} 条批注`}</>}>{() => <ul>{remarks.map((r, i) => <li key={i}>{r}</li>)}</ul>}</Fold>}
+          <Remarks remarks={remarks} />
           {text && <span>{text}</span>}
         </div>
       )}
@@ -253,45 +253,26 @@ function ThinkingStatus({ retry, items }: { retry: LlmRetry | null; items: Item[
   const elapsed = Math.max(0, Math.floor((now - stateRef.current.startedAt) / 1000));
   const silent = Math.max(0, Math.floor((now - stateRef.current.activeAt) / 1000));
 
+  let label = t`正在思考…`, preview = "", note = "";
   if (retry) {
-    const label = retry.reason === "timeout"
-      ? t`响应超时，正在第 ${retry.attempt}/${retry.max_attempts} 次重连…`
-      : retry.reason === "connection"
-        ? t`连接中断，正在第 ${retry.attempt}/${retry.max_attempts} 次重连…`
-        : retry.reason === "rate_limit"
-          ? t`触发限流，正在第 ${retry.attempt}/${retry.max_attempts} 次重试…`
-          : t`服务暂不可用，正在第 ${retry.attempt}/${retry.max_attempts} 次重试…`;
-    return <p className="status working thinking-live"><span>{label}</span>{elapsed >= 3 && <small className="elapsed">{t`已等待 ${elapsed} 秒`}</small>}</p>;
+    const { attempt, max_attempts: most } = retry;
+    label = retry.reason === "timeout" ? t`响应超时，正在第 ${attempt}/${most} 次重连…`
+      : retry.reason === "connection" ? t`连接中断，正在第 ${attempt}/${most} 次重连…`
+      : retry.reason === "rate_limit" ? t`触发限流，正在第 ${attempt}/${most} 次重试…`
+      : t`服务暂不可用，正在第 ${attempt}/${most} 次重试…`;
+    if (elapsed >= 3) note = t`已等待 ${elapsed} 秒`;
+  } else if (thinking) {
+    preview = thinking.text.trim().split(/\r?\n/).findLast((line) => line.trim())?.trim().slice(0, 72) ?? "";
+    note = silent >= THINKING_SILENT_S ? t`已等待 ${silent} 秒` : elapsed >= 3 ? t`已思考 ${elapsed} 秒` : "";
+  } else {
+    if (streamingText && silent < TEXT_SILENT_S) return null;
+    if (silent >= 3) note = t`已等待 ${silent} 秒`;
   }
-
-  if (streamingText) {
-    if (silent < TEXT_SILENT_S) return null;
-    return (
-      <p className="status working thinking-live">
-        <span>{t`正在思考…`}</span>
-        <small className="elapsed">{t`已等待 ${silent} 秒`}</small>
-      </p>
-    );
-  }
-
-  if (thinking) {
-    const preview = thinking.text.trim().split(/\r?\n/).findLast((line) => line.trim())?.trim().slice(0, 72) ?? "";
-    const stalled = silent >= THINKING_SILENT_S;
-    return (
-      <p className="status working thinking-live">
-        <span>{t`正在思考…`}</span>
-        {preview && <span className="thinking-preview">{preview}</span>}
-        {stalled
-          ? <small className="elapsed">{t`已等待 ${silent} 秒`}</small>
-          : elapsed >= 3 && <small className="elapsed">{t`已思考 ${elapsed} 秒`}</small>}
-      </p>
-    );
-  }
-
   return (
     <p className="status working thinking-live">
-      <span>{t`正在思考…`}</span>
-      {silent >= 3 && <small className="elapsed">{t`已等待 ${silent} 秒`}</small>}
+      <span>{label}</span>
+      {preview && <span className="thinking-preview">{preview}</span>}
+      {note && <small className="elapsed">{note}</small>}
     </p>
   );
 }
@@ -333,6 +314,11 @@ function Below({ turn, id, added }: { turn: Turn; id: string; added?: AddedMessa
   );
 }
 
+function Remarks({ remarks }: { remarks: string[] }) {
+  if (!remarks.length) return null;
+  return <Fold className="remarks" summary={<><Icon name="comment" />{t`${remarks.length} 条批注`}</>}>{() => <ul>{remarks.map((r, i) => <li key={i}>{r}</li>)}</ul>}</Fold>;
+}
+
 /** What the user said while the turn ran, where the model has seen it */
 function AddedView({ turn, added, running, ...about }: { turn: Turn; added: AddedMessage; running: boolean } & About) {
   const { remarks, text } = useMemo(() => apart(added.text), [added.text]);
@@ -340,7 +326,7 @@ function AddedView({ turn, added, running, ...about }: { turn: Turn; added: Adde
     <>
       <div className="user added">
         <Files session={about.id} files={added.attachments} />
-        {remarks.length > 0 && <Fold className="remarks" summary={<><Icon name="comment" />{t`${remarks.length} 条批注`}</>}>{() => <ul>{remarks.map((r, i) => <li key={i}>{r}</li>)}</ul>}</Fold>}
+        <Remarks remarks={remarks} />
         {text && <span>{text}</span>}
       </div>
       {!running && <Below turn={turn} id={about.id} added={added} />}
@@ -374,13 +360,8 @@ export function Waiting({ id, running }: { id: string; running: boolean }) {
 }
 
 function Copy({ text, label }: { text: string; label: string }) {
-  const [copied, setCopied] = useState(false);
-  const copy = async () => {
-    await navigator.clipboard.writeText(text);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
-  };
-  return <button type="button" className="quiet" aria-label={label} title={copied ? t`已复制` : label} onClick={copy}><Icon name={copied ? "check" : "copy"} /></button>;
+  const [copied, copy] = useCopied();
+  return <button type="button" className="quiet" aria-label={label} title={copied ? t`已复制` : label} onClick={() => copy(text)}><Icon name={copied ? "check" : "copy"} /></button>;
 }
 
 /** Below a turn that is over: which files it changed, and what can be done with its answer */

@@ -30,11 +30,11 @@ Pocket Harness 将**权限分类**和**工作区写入**彻底解耦，并按会
 
 ---
 
-## 2. Git Worktree 隔离：`minicoder/host/worktrees.py`
+## 2. Git Worktree 隔离：`pocket_harness/host/worktrees.py`
 
 当你新建会话选择「独立副本（Worktree）」或在某条历史消息上分叉到副本时：
 
-1. 宿主在 `~/.local/share/minicoder/worktrees/<repo>-<id>` 下调用 `git worktree add -b minicoder/<id>` 创建独立工作目录和分支；
+1. 宿主在 `~/.local/share/minicoder/worktrees/<repo>-<id>` 下调用 `git worktree add -b pocket_harness/<id>` 创建独立工作目录和分支；
 2. 映射关系保存在 `~/.minicoder/worktrees/<session_id>.json`；
 3. 该会话的 Engine 进程以 Worktree 目录作为 `cwd` 启动，但它依然归属于原项目分组；
 4. 有未提交改动或新提交的副本不会被误删，只有空会话才自动回收。
@@ -43,7 +43,7 @@ Pocket Harness 将**权限分类**和**工作区写入**彻底解耦，并按会
 
 ## 3. 托管长任务与独立验收：`runs.py` & `verification.py`
 
-在输入框旁点「任务」会启动一个受控的 `Run`（`minicoder/runs.py`）：
+在输入框旁点「任务」会启动一个受控的 `Run`（`pocket_harness/runs.py`）：
 
 - **双预算熔断**：同时监控墙上时钟（`timeout_s`）和总 Token 消耗（`max_tokens`），并在消耗超过 60% / 90% 时通过 `<harness-note>` 提醒模型收敛收尾。
 - **中断恢复防重放（`receipts` + `replay_guard`）**：
@@ -59,7 +59,7 @@ Pocket Harness 将**权限分类**和**工作区写入**彻底解耦，并按会
 
 普通的 `edit_file` 撤销很容易做（写前存一份原文件即可），但**如果 Agent 跑了一条 `bash` 命令改了或删了一堆文件，怎么撤回？**
 
-`minicoder/snapshots.py` 用了一个非常巧妙的方案——**独立 Git 对象库快照**：
+`pocket_harness/snapshots.py` 用了一个非常巧妙的方案——**独立 Git 对象库快照**：
 - 不污染用户项目自己的 `.git` 提交历史和暂存区；
 - 在每个回合开始前，把当前工作区状态通过 `GIT_INDEX_FILE` 和独立的 `objects` 目录拍一张 Git tree 快照；
 - 用户点击「退回到这里」时，直接把工作区还原到对应回合的 tree 快照，连命令修改或删除的文件也能一并找回（非 Git 仓库则优雅降级为还原文件编辑工具记录的 checkpoint）。
@@ -68,17 +68,25 @@ Pocket Harness 将**权限分类**和**工作区写入**彻底解耦，并按会
 
 ## 5. 关键源码导读
 
-1. `minicoder/runs.py`：看 `Run`（预算、回执、重放保护）和 `WorkspaceWriter`（跨进程非阻塞文件锁与 `busy()` 探测）。
-2. `minicoder/agent.py`：看 `_writes_workspace()` 和 `_refusal()` 的分层并发控制。
-3. `minicoder/host/worktrees.py`：看 Worktree 的创建、状态检查与安全清理。
-4. `minicoder/snapshots.py`：看如何借助独立 Git 对象库实现无侵入整轮撤销。
+1. `pocket_harness/runs.py`：看 `Run`（预算、回执、重放保护）和 `WorkspaceWriter`（跨进程非阻塞文件锁与 `busy()` 探测）。
+2. `pocket_harness/agent.py`：看 `_writes_workspace()` 和 `_refusal()` 的分层并发控制。
+3. `pocket_harness/host/worktrees.py`：看 Worktree 的创建、状态检查与安全清理。
+4. `pocket_harness/snapshots.py`：看如何借助独立 Git 对象库实现无侵入整轮撤销。
 
 ---
 
 ## 6. 动手试一试
 
-运行多会话并发、非工作区工具免锁、托管任务互斥与恢复的完整测试集：
+看工作区写锁怎样让两个托管任务互斥：
 
-```bash
-python -m pytest tests/test_runs.py -q
+```python
+import os
+from pocket_harness.runs import WorkspaceWriter
+
+first, second = WorkspaceWriter(os.getcwd()), WorkspaceWriter(os.getcwd())
+print("第一个拿到锁：", first.acquire())
+print("第二个：", second.acquire())
+first.release()
+print("释放以后：", second.acquire())
+second.release()
 ```

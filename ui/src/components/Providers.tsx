@@ -6,7 +6,7 @@ import { app, explain, nameOf, NEW, useApp } from "../store.ts";
 import { Icon } from "./bits.tsx";
 
 const PROTOCOLS = { openai: "OpenAI Chat", anthropic: "Anthropic" } as const;
-/** what a card says of its web search, see minicoder/searchsource.py */
+/** what a card says of its web search, see pocket_harness/searchsource.py */
 const SEARCH: Record<string, [string, string]> = {
   api: ["联网搜索：用它的搜索 API", "模型用 web_search 搜索，结果留在对话里"],
   server: ["联网搜索：用它自带的搜索", "服务在回答时自己搜索，搜到的内容只在那一次回答里"],

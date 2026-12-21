@@ -65,18 +65,24 @@ function AskCardInner({ sessionId, request }: { sessionId: string; request: Ques
   };
 
   const submit = () => {
-    if (answered) return;
-    if (app.answerQuestion(sessionId, requestId, buildAnswers())) setAnswered(true);
+    if (!answered && app.answerQuestion(sessionId, requestId, buildAnswers())) setAnswered(true);
   };
 
   const dismiss = () => {
-    if (answered) return;
-    if (app.dismissQuestion(sessionId, requestId)) setAnswered(true);
+    if (!answered && app.dismissQuestion(sessionId, requestId)) setAnswered(true);
+  };
+
+  const last = step >= questions.length - 1;
+  const next = () => { if (last) submit(); else setStep(step + 1); };
+
+  /** The user is at it, so the time stops for good. */
+  const engage = () => {
+    touched.current = true;
+    hold(true);
   };
 
   const selectOption = (q: AskQuestionItem, label: string) => {
-    touched.current = true;
-    hold(true);
+    engage();
     if (q.multi_select) {
       setPicked((prev) => {
         const list = prev[q.id] ?? [];
@@ -114,8 +120,7 @@ function AskCardInner({ sessionId, request }: { sessionId: string; request: Ques
         }
       } else if (e.key === "Enter" && !e.shiftKey && !e.altKey) {
         e.preventDefault();
-        if (step < questions.length - 1) setStep(step + 1);
-        else submit();
+        next();
       }
     };
     document.addEventListener("keydown", onKey, true);
@@ -132,12 +137,12 @@ function AskCardInner({ sessionId, request }: { sessionId: string; request: Ques
       aria-label={t`需要你确认`}
       onMouseEnter={() => hold(true)}
       onMouseLeave={() => { if (!touched.current) hold(false); }}
-      onFocusCapture={() => { touched.current = true; hold(true); }}
+      onFocusCapture={engage}
     >
       <div className="ask-head">
         <div className="ask-tabs">
           {questions.length > 1 ? questions.map((q, i) => (
-            <button key={q.id} type="button" className={i === step ? "ask-tab active" : "ask-tab"} onClick={() => { touched.current = true; hold(true); setStep(i); }}>
+            <button key={q.id} type="button" className={i === step ? "ask-tab active" : "ask-tab"} onClick={() => { engage(); setStep(i); }}>
               <span>{i + 1}. {q.header || t`问题 ${i + 1}`}</span>
             </button>
           )) : (
@@ -157,7 +162,7 @@ function AskCardInner({ sessionId, request }: { sessionId: string; request: Ques
 
       <div className="ask-options" role={current.multi_select ? "group" : "radiogroup"} aria-label={current.question}>
         {current.options.map((opt, idx) => {
-          const active = !otherOn[current.id] && selected.includes(opt.label) || (current.multi_select && selected.includes(opt.label));
+          const active = selected.includes(opt.label) && (current.multi_select || !otherOn[current.id]);
           return (
             <button
               key={opt.label}
@@ -187,8 +192,7 @@ function AskCardInner({ sessionId, request }: { sessionId: string; request: Ques
             className="quiet"
             disabled={answered}
             onClick={() => {
-              touched.current = true;
-              hold(true);
+              engage();
               setOtherOn((prev) => ({ ...prev, [current.id]: !prev[current.id] }));
               requestAnimationFrame(() => otherRef.current?.focus());
             }}
@@ -205,8 +209,7 @@ function AskCardInner({ sessionId, request }: { sessionId: string; request: Ques
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                   e.preventDefault();
-                  if (step < questions.length - 1) setStep(step + 1);
-                  else submit();
+                  next();
                 }
               }}
             />
@@ -225,10 +228,10 @@ function AskCardInner({ sessionId, request }: { sessionId: string; request: Ques
           )}
         </div>
         <div className="row">
-          {questions.length > 1 && step > 0 && (
+          {step > 0 && (
             <button type="button" className="quiet" disabled={answered} onClick={() => setStep(step - 1)}>{t`上一题`}</button>
           )}
-          {questions.length > 1 && step < questions.length - 1 ? (
+          {!last ? (
             <button type="button" className="main" disabled={answered} onClick={() => setStep(step + 1)}>{t`下一题`}</button>
           ) : (
             <button type="button" className="main" disabled={answered} onClick={submit}>

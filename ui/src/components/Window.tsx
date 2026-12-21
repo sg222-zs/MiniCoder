@@ -294,7 +294,7 @@ function useTitle(session: Session | undefined): void {
   const waits = useApp((s) => s.listing.some((l) => l.status === "waiting"));
   const current = useApp(() => app.project());
   const name = (session?.project ?? current ?? "").split(/[\\/]/).pop();
-  const title = (waits ? t`等待确认 · ` : session?.running ? t`运行中 · ` : "") + (name || "MiniCoder");
+  const title = (waits ? t`等待确认 · ` : session?.running ? t`运行中 · ` : "") + (name || "Pocket Harness");
   useEffect(() => { document.title = title; }, [title]);
 }
 

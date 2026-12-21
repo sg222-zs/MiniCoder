@@ -9,7 +9,7 @@ import { app, explain, useApp } from "../store.ts";
 import type { Task } from "../protocol.ts";
 import type { Command, Session, Tool } from "../state.ts";
 import { forgetStyles, withStyles } from "../xtermStyles.ts";
-import { Icon } from "./bits.tsx";
+import { Icon, useCopied } from "./bits.tsx";
 import { Ansi } from "./Colored.tsx";
 
 /** A colour of the page as xterm takes it: it does not know oklch() and light-dark() */
@@ -74,7 +74,7 @@ export function TerminalView({ session }: { session: Session }) {
         {ended && <button type="button" className="quiet" onClick={() => app.closeTerminal(session.id)}>{t`重新打开`}</button>}
       </div>
       {term?.problem && <p className="status bad">{t`终端没能打开：${term.problem}`}</p>}
-      <p className="hint">{t`这里输入的命令由你自己运行，不受 MiniCoder 的沙箱和撤销保护。`}</p>
+      <p className="hint">{t`这里输入的命令由你自己运行，不受 Pocket Harness 的沙箱和撤销保护。`}</p>
       <div className="screen" ref={box} />
       <Jobs session={session} />
     </div>
@@ -147,8 +147,8 @@ export function JobView({ session, job, command }: { session: Session; job: stri
   const server = useApp((s) => s.listing.find((l) => l.session_id === session.id)?.server);
   const task = session.commands.find((x) => x.key === `${session.engine}:${job}`); // also once it has ended
   const running = isServer ? Boolean(server?.running) : task?.status === "running";
-  const [text, setText] = useState<string | null>(null), [problem, setProblem] = useState(""), [copied, setCopied] = useState(false);
-  const [copiedOut, setCopiedOut] = useState(false), [wrap, setWrap] = useState(true), [filter, setFilter] = useState("");
+  const [text, setText] = useState<string | null>(null), [problem, setProblem] = useState(""), [copied, copy] = useCopied();
+  const [copiedOut, copyOut] = useCopied(), [wrap, setWrap] = useState(true), [filter, setFilter] = useState("");
   const box = useRef<HTMLPreElement>(null), pinned = useRef(true);
   useEffect(() => {
     let alive = true;
@@ -171,7 +171,7 @@ export function JobView({ session, job, command }: { session: Session; job: stri
         <small data-running={running || undefined}>{state}</small>
         <button type="button" className="quiet" aria-pressed={wrap} onClick={() => setWrap(!wrap)}>{t`换行`}</button>
         {text && <button type="button" className="quiet" aria-label={t`复制输出`} title={copiedOut ? t`已复制` : t`复制全部输出`}
-          onClick={() => void navigator.clipboard.writeText(text).then(() => { setCopiedOut(true); setTimeout(() => setCopiedOut(false), 1500); })}><Icon name={copiedOut ? "check" : "copy"} /></button>}
+          onClick={() => void copyOut(text)}><Icon name={copiedOut ? "check" : "copy"} /></button>}
         {running && foreground && <button type="button" className="quiet" title={t`不再等它：对话接着往下走，它结束时结果会告诉模型`}
           onClick={() => app.send({ type: "to_background", session_id: session.id, id: job })}><Icon name="down" />{t`转到后台`}</button>}
         {running && <button type="button" className="quiet" onClick={stop}><Icon name="stop" />{t`停止`}</button>}
@@ -179,7 +179,7 @@ export function JobView({ session, job, command }: { session: Session; job: stri
       <div className="command">
         <code>{command}</code>
         <button type="button" className="quiet" aria-label={t`复制命令`} title={copied ? t`已复制` : t`复制命令`}
-          onClick={() => void navigator.clipboard.writeText(command).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500); })}><Icon name={copied ? "check" : "copy"} /></button>
+          onClick={() => void copy(command)}><Icon name={copied ? "check" : "copy"} /></button>
       </div>
       {text !== null && text.length > 0 && (
         <div className="job-filter">

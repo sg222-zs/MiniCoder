@@ -51,6 +51,16 @@ export function Dot({ status, unread }: { status: Status; unread?: boolean }) {
   return <span className="dot" data-status={unread ? "unread" : status} role="img" aria-label={label} title={label} />;
 }
 
+/** Copies a text, and says so for a moment. */
+export function useCopied(): [copied: boolean, copy: (text: string) => Promise<void>] {
+  const [copied, setCopied] = useState(false);
+  return [copied, async (text) => {
+    await navigator.clipboard.writeText(text);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
+  }];
+}
+
 /** Shown as a modal. `onClose` also runs for Escape. `data-first` marks what gets the focus. */
 export function Dialog({ onClose, children, ...props }: ComponentProps<"dialog"> & { onClose: () => void }) {
   const ref = useRef<HTMLDialogElement>(null);

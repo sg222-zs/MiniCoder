@@ -3,7 +3,7 @@
     python desktop/build_runtime.py
 
 It is a build of CPython that runs from any folder (python-build-standalone),
-with minicoder and what it needs. Not PyInstaller: the engines are started with
+with pocket_harness and what it needs. Not PyInstaller: the engines are started with
 sys.executable, which must be a Python, and a single packed file is a second
 process that can be left behind.
 
@@ -99,7 +99,7 @@ def main() -> None:
     pip = ("-m", "pip", "install", "--no-compile", "--disable-pip-version-check", "--no-warn-script-location", "--quiet")
     if args.upgrade:
         run(*pip, f"{HERE.parent}[docs]")
-        frozen = run("-m", "pip", "freeze", "--exclude", "minicoder")
+        frozen = run("-m", "pip", "freeze", "--exclude", "pocket-harness")
         REQUIREMENTS.write_text(f"# written by build_runtime.py --upgrade\n{frozen}", encoding="utf-8")
     else:
         run(*pip, "--only-binary", ":all:", "-r", str(REQUIREMENTS))
@@ -118,12 +118,12 @@ def main() -> None:
             path.unlink()
     for path in (RUNTIME / "bin").glob("*") if not windows else ():
         if path != python:
-            path.unlink()  # minicoder, openai, ...: they name a Python that is not there any more
+            path.unlink()  # pocket_harness, httpx2, ...: they name a Python that is not there any more
 
     # Installed, the files cannot be written to, so they are compiled now. Unchecked:
     # packages do not keep the times by which Python would see that they fit
     subprocess.run([python, "-I", "-m", "compileall", "-q", "-j0", "--invalidation-mode", "unchecked-hash", library], check=True)
-    print(run("-c", "import minicoder.start, minicoder.host.pipe, openpyxl, pypdf, sys; print(sys.version)").strip())
+    print(run("-c", "import pocket_harness.start, pocket_harness.host.pipe, openpyxl, pypdf, sys; print(sys.version)").strip())
     size = sum(f.stat().st_size for f in RUNTIME.rglob("*") if f.is_file())
     print(f"{RUNTIME}: {size / 1e6:.0f} MB")
 

@@ -5,7 +5,7 @@
 //! user has not typed. What is typed here is the user's own: no sandbox, no undo, and no key of
 //! a model service is added to its environment. Output goes to the page as raw bytes; the page
 //! keeps them, so a terminal goes on when its tab is closed and is shown again (store.ts).
-//! It ends with MiniCoder: closing the pseudo-terminal ends the shell.
+//! It ends with Pocket Harness: closing the pseudo-terminal ends the shell.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};

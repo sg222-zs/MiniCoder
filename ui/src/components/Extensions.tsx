@@ -278,7 +278,7 @@ const folderOf = (path: string) => path.split(/[\\/]/).slice(-2, -1)[0] ?? path;
 
 const OWNERS: Record<Skill["source"], string> = { builtin: "内置的", user: "你自己的", project: "项目里的" };
 
-/** Why a SKILL.md is not used (minicoder/skills.py) */
+/** Why a SKILL.md is not used (pocket_harness/skills.py) */
 function why(one: SkippedSkill): string {
   switch (one.reason) {
     case "unreadable": return t`读不出来：没有权限，或者不是 UTF-8 编码。`;
