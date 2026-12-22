@@ -12,6 +12,7 @@ const SEARCH: Record<string, [string, string]> = {
   server: ["联网搜索：用它自带的搜索", "服务在回答时自己搜索，搜到的内容只在那一次回答里"],
   none: ["联网搜索：它没有提供", "模型直接打开已知的网页。可以在“行为”里配置 Tavily 或 SearXNG"],
   checking: ["联网搜索：正在检测…", "第一次使用时检测一次，结果会记住"],
+  unknown: ["联网搜索：还不知道", "还没有检测过，或者上次服务没有给出结果"],
 };
 const EMPTY: ProviderForm = { name: "", supplier: "", protocol: "openai", auth: "bearer", base_url: "", endpoint: "", remark: "", model: "", models: [], context: null };
 
@@ -51,7 +52,7 @@ export function Providers() {
 function Card({ provider: p, active, onEdit }: { provider: Provider; active: boolean; onEdit: () => void }) {
   const [busy, setBusy] = useState(false), [result, setResult] = useState<{ good: boolean; text: string } | null>(null);
   const [detecting, setDetecting] = useState(false);
-  const search = detecting ? "checking" : p.search;
+  const search = detecting ? "checking" : p.search ?? "unknown";
   const run = async (action: () => Promise<void>, good?: () => string) => {
     setBusy(true);
     setResult(null);
@@ -75,7 +76,7 @@ function Card({ provider: p, active, onEdit }: { provider: Provider; active: boo
       </div>
       <p>{t`协议：${PROTOCOLS[p.protocol]} · `}{!p.key ? <b>{t`缺少 API Key`}</b> : p.models.length ? t`${p.models.length} 个模型` : t`还没有获取模型`}{p.model && <>{t` · 默认 ${p.model}`}</>}</p>
       {p.remark && <p>{p.id === ENVIRONMENT ? t(p.remark) : p.remark}</p>}
-      {p.key && search && <p className="search" title={t(SEARCH[search]![1])}>{t(SEARCH[search]![0])}
+      {p.key && p.endpoint && <p className="search" title={t(SEARCH[search]![1])}>{t(SEARCH[search]![0])}
         {search !== "checking" && <button type="button" className="quiet" disabled={busy}
           onClick={() => { setDetecting(true); void run(() => app.detectSearch(p.id)).finally(() => setDetecting(false)); }}>{t`重新检测`}</button>}</p>}
       {result && <p className={result.good ? "good" : "bad"} role="status">{result.text}</p>}

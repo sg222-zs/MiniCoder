@@ -1,12 +1,14 @@
 // Zero-dependency lightweight Mermaid -> SVG renderer for common diagrams
-// (flowchart / graph TD|TB|LR|RL|BT and sequenceDiagram).
+// (flowchart / graph TD|TB|LR|RL|BT and sequenceDiagram; pie and xychart are in charts.ts).
 // Produces a self-contained SVG string rendered through <img src="data:image/svg+xml,...">,
 // so scripts and external resources can never execute. Unsupported syntax returns null
 // and falls back cleanly to a highlighted code block.
 
-const xml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+import { renderChart } from "./charts.ts";
 
-function measure(text: string): number {
+export const xml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+
+export function measure(text: string): number {
   let w = 0;
   for (const ch of text) w += ch.charCodeAt(0) > 0x2e7f ? 14 : 8;
   return w;
@@ -61,7 +63,7 @@ export function renderMermaid(source: string, options: MermaidOptions = {}): str
   const flow = first.match(/^(?:flowchart|graph)\s+(TD|TB|LR|RL|BT)\b/i);
   if (flow) return flowchart(lines.slice(1), flow[1]!.toUpperCase(), colors);
   if (/^sequenceDiagram\b/i.test(first)) return sequence(lines.slice(1), colors);
-  return null;
+  return renderChart(lines, options);
 }
 
 type Shape = "rect" | "round" | "diamond" | "stadium";

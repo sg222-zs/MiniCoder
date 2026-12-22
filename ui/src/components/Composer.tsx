@@ -5,7 +5,7 @@ import type { Choice, Usage } from "../protocol.ts";
 import { app, frontPage, isEmpty, NEW, NOTHING, useApp, useSession } from "../store.ts";
 import { short } from "../tools.ts";
 import type { Session } from "../state.ts";
-import { Icon, useMenu, type IconName } from "./bits.tsx";
+import { Icon, useMenu, Zoomable, type IconName } from "./bits.tsx";
 import { ModelMenu, ModeMenu } from "./Choosers.tsx";
 import { Suggestions, useSuggestions } from "./Suggest.tsx";
 
@@ -147,13 +147,13 @@ export function Composer({ children }: { children?: ReactNode }) {
           <div className="added" aria-label={t`附件`}>
             {draft.files.map((file, i) => (
               <div key={i} className={file.preview ? "has-img" : undefined} title={file.name}>
-                {file.preview ? <img src={file.preview} alt={file.name} /> : <span>{file.name}</span>}
+                {file.preview ? <Zoomable src={file.preview} name={file.name} /> : <span>{file.name}</span>}
                 <button type="button" aria-label={t`移除 ${file.name}`} onClick={() => app.edit(view, { files: draft.files.filter((f) => f !== file) })}><Icon name="close" /></button>
               </div>
             ))}
             {draft.marks.map((mark, i) => (
               <div key={`mark ${i}`} title={`${mark.selector}\n${mark.said}`}>
-                {mark.picture && <img src={`data:image/jpeg;base64,${mark.picture}`} alt="" />}
+                {mark.picture && <Zoomable src={`data:image/jpeg;base64,${mark.picture}`} name={mark.said} />}
                 <span><Icon name="pin" /> {mark.said}</span>
                 <button type="button" aria-label={t`移除批注 ${mark.said}`} onClick={() => app.edit(view, { marks: draft.marks.filter((m) => m !== mark) })}><Icon name="close" /></button>
               </div>

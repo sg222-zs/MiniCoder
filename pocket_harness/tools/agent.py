@@ -133,7 +133,7 @@ class AgentTool(Tool):
         worker.messages.append(note("parent", REPORT))
         if pins := constraints.current(parent.messages):
             worker.messages.append({**note("parent", "Inherit the current constraints of the main conversation."), "pins": pins})
-        worker.load(parent.loaded)  # what the parent has found is there from the start
+        worker.load(parent.loaded, whole=True)  # what the parent has found is there from the start
         worker.check_interrupt = parent.check_interrupt
         worker.history_before = parent.review_history
         # its commands run in the parent's task list, but what ends there is the parent's to hear

@@ -29,12 +29,14 @@ from collections.abc import Callable, Iterator
 from urllib.parse import quote, quote_plus
 
 from ..webpage import host_of, is_local
+from . import project
 from .chrome import SIZE, BrowserError, Chrome
 
 MAX_LINES = 4000  # of a page. Long before that the text limit of the tool ends it
 MAX_CONSOLE = 200
 MAX_STALE = 256
 BY_USER = 2.0  # seconds after a click or a key of the user in which a new page counts as their wish
+MAX_HEIGHT = 5000  # of a page in the panel: one as wide as a desktop is made much smaller in a narrow panel, and has to fill it
 PACE = 0.033  # seconds between two pictures. 60 a second would cost twice the work
 QUIET = 0.35  # seconds without a request, after which a page counts as finished
 ACTIONS = ("click", "type", "press", "select", "hover", "scroll", "back", "forward", "reload", "wait", "resize", "upload")
@@ -222,6 +224,9 @@ class Tab:
         self.title = ""
         self.dialog: dict | None = None  # one that the user has to answer
         self._viewers: dict[object, Callable[[dict], None]] = {}
+        self.files: Callable[[], str | None] = lambda: None  # the folder whose files are pages here, see project.py
+        self._of_project = False  # the page is one of them
+        self._large: dict[str, str] = {}  # file:// address of a PDF that Chrome opens itself -> what we call it
         self._size = SIZE
         self._next_at = 0.0
         self._in_look_until = 0.0
@@ -244,7 +249,8 @@ class Tab:
             self._chrome.post(f"{domain}.enable", session)
         if not self._chrome.window:
             self._chrome.post("Network.setUserAgentOverride", session, userAgent=self._chrome.ua)
-        self._chrome.post("Fetch.enable", session, patterns=[{"resourceType": "Document", "requestStage": "Request"}])
+        self._chrome.post("Fetch.enable", session, patterns=[{"resourceType": "Document", "requestStage": "Request"},
+                                                             {"urlPattern": f"{project.ORIGIN}*", "requestStage": "Request"}])
         # popups and frames stop before they run, until we have looked at them
         self._chrome.post("Target.setAutoAttach", session, autoAttach=True, waitForDebuggerOnStart=True, flatten=True, filter=[{"type": "iframe"}])
 
@@ -284,7 +290,7 @@ class Tab:
 
     def _may_go(self, url: str) -> bool:
         if not url.startswith(("http://", "https://")):
-            return url == "about:blank"
+            return url == "about:blank" or url in self._large
         host = host_of(url)
         if self.context == "profile" and is_local(host):
             return False
@@ -295,12 +301,36 @@ class Tab:
 
     def _on_Fetch_requestPaused(self, p: dict, session: str) -> None:
         url = p["request"]["url"]
-        if p["frameId"] != self.target or self._may_go(url):  # the main frame has the ID of its target
-            self._chrome.post("Fetch.continueRequest", session, requestId=p["requestId"])
+        main = p["frameId"] == self.target and p.get("resourceType") == "Document"  # the main frame has the ID of its target
+        if not main or self._may_go(url):
+            mine = host_of(url) == project.HOST
+            if main:
+                self._of_project = mine
+            if not mine:
+                self._chrome.post("Fetch.continueRequest", session, requestId=p["requestId"])
+            elif self._of_project and session == self.session and self.context == "local":
+                # beside this thread, which all events of Chrome come through
+                threading.Thread(target=self._serve, args=(p, session), daemon=True).start()
+            else:  # another site has no business there
+                self._chrome.post("Fetch.failRequest", session, requestId=p["requestId"], errorReason="AccessDenied")
             return
         self._chrome.post("Fetch.failRequest", session, requestId=p["requestId"], errorReason="Aborted")
         self._notes.append(f"The page wanted to go to another site, which was not opened: {url[:500]}\n"
                            "Call browser_open with that address if you need it.")
+
+    def _to_open(self, url: str) -> str:
+        """The address for Chrome: another one for a large PDF of the project."""
+        if host_of(url) == project.HOST and (file := project.too_large(self.files(), url)) is not None:
+            self._large[file.as_uri()] = url
+            return file.as_uri()
+        return url
+
+    def _serve(self, p: dict, session: str) -> None:
+        asked = {name.lower(): value for name, value in p["request"].get("headers", {}).items()}
+        status, headers, body = project.answer(self.files(), p["request"]["url"], asked.get("range"))
+        with contextlib.suppress(BrowserError):  # the page is gone
+            self._chrome.post("Fetch.fulfillRequest", session, requestId=p["requestId"], responseCode=status,
+                              responseHeaders=[{"name": n, "value": v} for n, v in headers.items()], body=base64.b64encode(body).decode())
 
     def _on_Target_attachedToTarget(self, p: dict, session: str) -> None:
         info, child = p["targetInfo"], p["sessionId"]
@@ -324,7 +354,9 @@ class Tab:
         if session != self.session or p["frame"].get("parentId"):
             return
         self.url = p["frame"].get("unreachableUrl") or p["frame"]["url"]
+        self.url = self._large.get(self.url, self.url)
         self.failed = "unreachableUrl" in p["frame"]
+        self._of_project = host_of(self.url) == project.HOST
         self._refs, self._nodes, self._labels, self._before = {}, {}, {}, []
         self._document += 1
         self._positions.clear()
@@ -463,7 +495,7 @@ class Tab:
             self.status = 0
             self._acting = True
             try:
-                problem = self._chrome.call("Page.navigate", self.session, timeout=30, url=url).get("errorText")
+                problem = self._chrome.call("Page.navigate", self.session, timeout=30, url=self._to_open(url)).get("errorText")
                 # with a note, that says it: another site, a download
                 if problem and not self._notes and not (problem == "net::ERR_HTTP_RESPONSE_CODE_FAILURE" and self.status):
                     raise BrowserError(f"{url} could not be opened ({problem}): {_why(problem, is_local(host))}")
@@ -690,7 +722,7 @@ class Tab:
 
     def watch(self, viewer: object, show: Callable[[dict], None], width: int, height: int, scale: float) -> None:
         """show(picture) is called by the thread that reads."""
-        width, height, scale = max(200, min(int(width), 2560)), max(200, min(int(height), 2000)), max(1.0, min(float(scale), 2.0))
+        width, height, scale = max(200, min(int(width), 2560)), max(200, min(int(height), MAX_HEIGHT)), max(1.0, min(float(scale), 2.0))
         self._viewers[viewer] = show
         self._framed = self._shown = self._looked = ""  # whoever is new has seen nothing yet
         self._unseen.clear()
@@ -782,7 +814,7 @@ class Tab:
             self.allowed.add(host)
             self.by_model = False
             self._loading, self._last = True, time.monotonic()
-            problem = self._chrome.call("Page.navigate", self.session, timeout=30, url=url).get("errorText")
+            problem = self._chrome.call("Page.navigate", self.session, timeout=30, url=self._to_open(url)).get("errorText")
             if problem and problem != "net::ERR_ABORTED":
                 raise BrowserError(problem)
         elif action == "stop":
@@ -796,6 +828,10 @@ class Tab:
         if self.dialog is not None:
             self._user_until = time.monotonic() + BY_USER
             self._chrome.post("Page.handleJavaScriptDialog", self.session, accept=accept, promptText=text)
+
+    def extent(self) -> int:
+        """How wide what is on the page is. More than the page has: the rest is out of sight."""
+        return int(self._chrome.call("Page.getLayoutMetrics", self.session, timeout=5)["cssContentSize"]["width"])
 
     def pick(self, x: float, y: float) -> dict | None:
         """The element at this place, for a remark of the user about it."""

@@ -8,7 +8,7 @@ from typing import ClassVar
 
 from .. import docsearch
 from ..attachments import failed
-from .base import SKIP_DIRS, Tool, keep_visible, quote_untrusted, short_path
+from .base import SKIP_DIRS, Tool, git_ignored, is_below, keep_visible, quote_untrusted, short_path
 
 MAX_LINE = 400  # characters. One hit in a minified file would otherwise fill the context
 
@@ -94,6 +94,8 @@ class GrepTool(Tool):
             return "\n".join(matches) + note
         if scan_truncated:
             return f"No matches found in scanned files.\n{scan_limit_msg}{note}"
+        if base.is_dir() and git_ignored(base, include or ""):
+            note += "\n(files that git ignores were not searched: name the directory or file to search it)"
         return f"No matches found{' in text files' if documents else ''}.{note}"
 
     @staticmethod
@@ -110,12 +112,12 @@ class GrepTool(Tool):
 
     @staticmethod
     def _walk(root: Path, include: str | None) -> tuple[list[Path], bool]:
-        """Walk dir tree, skipping junk dirs."""
-        results = []
+        """Walk dir tree, skipping junk dirs and what git ignores."""
+        results, ignored = [], git_ignored(root, include or "")
         if include and ("/" in include or os.sep in include):  # a path, which only rglob() understands
-            found = (p for p in root.rglob(include) if SKIP_DIRS.isdisjoint(p.relative_to(root).parts))
+            found = (p for p in root.rglob(include) if SKIP_DIRS.isdisjoint(p.relative_to(root).parts) and not is_below(p, ignored))
         else:
-            found = _below(root, include or "*")
+            found = _below(root, include or "*", ignored)
         for item in found:
             if item.is_file():
                 results.append(item)
@@ -124,13 +126,14 @@ class GrepTool(Tool):
         return results, False
 
 
-def _below(root: Path, name: str):
+def _below(root: Path, name: str, ignored: frozenset[Path]):
     """The files with such a name. Junk directories are not even entered: node_modules
     alone often has more files than all the rest."""
     for folder, folders, files in os.walk(root):
-        folders[:] = sorted(f for f in folders if f not in SKIP_DIRS)
+        folders[:] = sorted(f for f in folders if f not in SKIP_DIRS and Path(folder, f) not in ignored)
         for file in sorted(fnmatch.filter(files, name)):
-            yield Path(folder, file)
+            if (path := Path(folder, file)) not in ignored:
+                yield path
 
 
 def _around(line: str, at: int) -> str:

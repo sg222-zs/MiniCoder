@@ -11,6 +11,7 @@ export function shorten(path: string, cwd: string): string {
 
 /** the one argument that says it */
 export function what(args: Arguments, cwd: string, names: Record<string, string>): string {
+  if (typeof args.action === "string" && isDesktop(args)) return onDesktop(args);
   if (typeof args.action === "string") return args.action in SERVER ? `${t(SERVER[args.action]!)} ${args.command ?? ""}`.trim() : act(args);
   if (Array.isArray(args.questions)) {
     const labels = args.questions
@@ -38,6 +39,20 @@ export function act(args: Arguments, element?: string): string {
   return [t(ACTS[String(args.action)] ?? String(args.action)), text, name && (text ? t`（${name}）` : t`“${name}”`)].filter(Boolean).join(" ");
 }
 
+const DESKTOP: Record<string, string> = {
+  apps: "看有哪些窗口", open: "打开", look: "查看窗口", click: "点击", type: "输入", key: "按键", scroll: "滚动", drag: "拖动", hover: "移到", wait: "等待窗口变化", steps: "连续操作",
+};
+/** computer and browser_act share some actions. Only the first has a window */
+const isDesktop = (args: Arguments) => args.action === "apps" || typeof args.window === "number" || (args.action === "open" && args.command === undefined);
+
+/** A step of computer */
+export function onDesktop(args: Arguments, element?: string): string {
+  if (Array.isArray(args.steps)) return t`${args.steps.length} 步：${args.steps.map((step) => onDesktop((step ?? {}) as Arguments)).join(t`，`)}`;
+  const name = element?.match(/'(.*)'/)?.[1] ?? "";
+  const text = typeof args.text !== "string" ? "" : args.action === "type" ? t`“${args.text}”` : args.text;
+  return [t(DESKTOP[String(args.action)] ?? String(args.action)), text, name && (text ? t`（${name}）` : t`“${name}”`)].filter(Boolean).join(" ");
+}
+
 export function describe(args: Arguments): string {
   if (typeof args.command === "string") return `$ ${args.command}${args.outside_sandbox ? t`\n（申请在沙箱外运行）` : ""}`;
   if (Array.isArray(args.args)) return `$ git ${args.args.map((a) => (/^[\w./:=@-]+$/.test(String(a)) ? a : JSON.stringify(a))).join(" ")}`;
@@ -56,7 +71,7 @@ const KINDS: Record<string, string> = {
 const WORDS: Record<string, (n: number) => string> = {
   read: (n) => t`看了 ${n} 个文件`, search: (n) => t`搜索 ${n} 次`, edit: (n) => t`改了 ${n} 个文件`,
   bash: (n) => t`运行 ${n} 条命令`, web_fetch: (n) => t`打开 ${n} 个网页`, web_search: (n) => t`联网搜索 ${n} 次`,
-  browser: (n) => t`操作浏览器 ${n} 次`, agent: (n) => t`派出 ${n} 个子任务`, todo_write: () => t`更新计划`, load_skill: (n) => t`加载 ${n} 个技能`,
+  browser: (n) => t`操作浏览器 ${n} 次`, computer: (n) => t`操作桌面程序 ${n} 次`, agent: (n) => t`派出 ${n} 个子任务`, todo_write: () => t`更新计划`, load_skill: (n) => t`加载 ${n} 个技能`,
   ask_user: (n) => t`确认问题 ${n} 次`, suggest_next: () => t`准备后续建议`,
 };
 
@@ -127,6 +142,7 @@ export function alwaysLabel(rule: string): string {
   if (!pattern) return t`总是允许 ${tool}`;
   if (tool === "browser_open") return t`总是允许打开 ${pattern}`;
   if (tool === "browser_act") return t`总是允许在 ${pattern} 上操作`;
+  if (tool === "computer") return t`总是允许操作 ${pattern}`;
   return tool === "bash" ? t`总是允许这条命令` : t`总是允许 ${tool} ${pattern}`;
 }
 
@@ -170,7 +186,7 @@ export function ago(at: number, now = Date.now()): string {
 const VERBS: Record<string, string> = {
   read_file: "查看", read_document: "阅读", grep: "搜索", glob: "查找", search_code: "检索代码", edit_file: "修改", write_file: "写入", delete_file: "删除",
   bash: "运行", git: "Git 操作", web_fetch: "打开网页", web_search: "联网搜索", agent: "子任务", todo_write: "更新计划", load_skill: "使用技能",
-  browser_open: "浏览器打开", browser_read: "读取页面", browser_act: "操作页面", browser_screenshot: "页面截图", browser_console: "查看控制台", preview_server: "本地服务",
+  browser_open: "浏览器打开", browser_read: "读取页面", browser_act: "操作页面", browser_screenshot: "页面截图", browser_console: "查看控制台", preview_server: "本地服务", computer: "桌面程序",
   ask_user: "询问确认", suggest_next: "后续建议",
 };
 export const verb = (name: string) => t(VERBS[name] ?? name);

@@ -31,7 +31,7 @@ Pocket Harness 用三个小而精的模块解决了这两件事：`notes.py`、`
 |---|---|---|
 | `edit_file` | 改在第几行（两边的文本模型刚写过） | 完整 diff（`ToolResult.shown`） |
 | `read_file` | 同样的内容已经在对话里，就只说“没变” | 完整内容 |
-| `grep` / `glob` | 相对路径；超长的行只留命中附近 400 字符；不进 `node_modules` 等目录 | 相同 |
+| `grep` / `glob` | 相对路径；超长的行只留命中附近 400 字符；不进 `node_modules` 等目录，也跳过被 git 忽略的文件 | 相同 |
 | `bash` | 进度条只留最后一帧，去掉颜色码 | 保留颜色 |
 
 ---

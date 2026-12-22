@@ -229,7 +229,7 @@ class RepoIndex:
     def _git_files(self) -> list[str] | None:
         try:
             proc = subprocess.run(
-                ["git", "-C", self.root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                ["git", "-c", "core.fsmonitor=false", "-C", self.root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
                 capture_output=True, timeout=30, check=False,
             )
         except (OSError, subprocess.TimeoutExpired):

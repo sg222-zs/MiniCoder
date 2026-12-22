@@ -33,7 +33,7 @@ command can do, the other lets a person judge it. Where one works, the other is
 only a nuisance.
 
 A rule is `tool` or `tool:pattern`. What the pattern means depends on the tool:
-a path for the file tools, a host for web_fetch and the browser, the beginning of the command
+a path for the file tools, a host for web_fetch and the browser, a program for computer, the beginning of the command
 for bash (or, written `bash:=command`, all of it). Precedence: deny, full mode,
 ask, allow, then the mode's default.
 
@@ -95,7 +95,8 @@ MAX_BLOCKED_IN_A_ROW, MAX_BLOCKED = 3, 20
 _INTERPRETERS = frozenset(["bash", "sh", "zsh", "fish", "env", "sudo", "xargs", "eval", "exec", "python", "python3", "node", "deno", "bun", "ruby", "perl", "php", "npx", "bunx", "uvx", "npm", "pnpm", "yarn", "uv", "pip", "pipx", "cargo", "go", "make", "docker", "ssh", "timeout", "nohup", "time", "watch"])
 MAX_WALK = 200_000  # files looked at to find those a deny rule protects
 _OTHER_TOOLS = frozenset({"search_code", "load_skill", "todo_write", "web_search", "web_fetch", "bash", "agent",
-                          "browser_open", "browser_read", "browser_act", "browser_screenshot", "browser_console", "preview_server"})
+                          "browser_open", "browser_read", "browser_act", "browser_screenshot", "browser_console", "preview_server",
+                          "computer"})
 # their rules name hosts. One that stops web_fetch also stops the browser
 _HOST_TOOLS = frozenset({"web_fetch", "browser_open", "browser_act"})
 
@@ -166,7 +167,7 @@ class Rule:
         known = tool in FILE_READERS | FILE_WRITERS | _OTHER_TOOLS or tool.startswith("mcp__")
         if not known or (colon and not pattern):
             raise ValueError(f"not a valid rule: {text!r}")
-        if pattern not in ("", "*") and tool not in FILE_READERS | FILE_WRITERS | _HOST_TOOLS | {"bash"}:
+        if pattern not in ("", "*") and tool not in FILE_READERS | FILE_WRITERS | _HOST_TOOLS | {"bash", "computer"}:
             raise ValueError(f"{tool} takes no pattern: {text!r}")
         return cls(tool, pattern or "*")
 
@@ -212,6 +213,7 @@ class Permission:
         self._lock = threading.RLock()
         self.skills = None  # skills.SkillLoader: which of them come with the project
         self.browser = None  # tools.browser.Link: where the page is that browser_act is about
+        self.computer = None  # tools.computer.Link: which program a window belongs to
         self.reviewer = None  # review.Reviewer, who decides in auto mode instead of the user
         # on_review(tool_name, arguments, verdict): None when it begins, then the Verdict
         self.on_review = None
@@ -321,6 +323,8 @@ class Permission:
             if refusal is None:
                 trust.remember(skill.directory)
             return refusal
+        if tool_name == "computer":
+            return self._desktop(arguments)
         if self._stopped_by("ask", tool_name, arguments) is None:
             if self._needs_no_question(tool_name, arguments):
                 return None
@@ -353,6 +357,25 @@ class Permission:
                     self._in_a_row = self._blocked = 0
                     self.blocked = None
         return self._ask_user(tool_name, arguments)
+
+    def _desktop(self, arguments: dict) -> str | None:
+        """The user agrees to each program, also in auto mode, like in Codex and Claude Code. A yes holds for the
+        conversation, but not for programs that could do or show anything (tools.computer.SENSITIVE), and
+        borrowing the user's mouse is a question of its own."""
+        if arguments.get("action") == "apps":
+            return None  # titles only
+        link = self.computer
+        if link is not None and link.app(arguments) is None:
+            return None  # there is no such program or window, and the tool says so
+        if link is not None and link.is_ours(arguments):
+            return "Permission denied: this is the window of Pocket Harness itself, where the user answers its questions."
+        asks = link is None or link.sensitive(link.app(arguments)) or self._stopped_by("ask", "computer", arguments) is not None
+        if not asks and (link.agreed(arguments) or (not arguments.get("takeover") and any(self._allows(r, "computer", arguments) for r in self.rules["allow"]))):
+            return None
+        refusal = self._ask_user("computer", arguments)
+        if refusal is None and link is not None:
+            link.agree(arguments)
+        return refusal
 
     def _new_skill(self, tool_name: str, arguments: dict):
         """The skill of this call, if it comes with the project and the user has not agreed to it as it is now."""
@@ -599,6 +622,8 @@ class Permission:
         """What browser_act would touch: the arguments have only a ref."""
         if (skill := self._new_skill(tool_name, arguments)) is not None:
             return {"skill": str(skill.path)}
+        if tool_name == "computer" and self.computer is not None:
+            return self.computer.about(arguments)
         return self.browser.about(arguments) if tool_name == "browser_act" and self.browser is not None else {}
 
     def outside(self, tool_name: str, arguments: dict) -> bool:
@@ -633,6 +658,9 @@ class Permission:
             if self._is_command(tool_name):
                 if _command_hits(rule.pattern, arguments.get("command")):
                     return rule
+            elif tool_name == "computer":
+                if self.computer is not None and self.computer.app(arguments) == rule.pattern.lower():
+                    return rule
             elif tool_name in _HOST_TOOLS:
                 host, wanted = self._host(tool_name, arguments), rule.pattern.lower().removeprefix("*.")
                 if host is not None and (host == wanted or host.endswith("." + wanted)):
@@ -662,6 +690,8 @@ class Permission:
             return any(regex.fullmatch(real) for regex in _path_regexes(rule.pattern, self._base(), False))
         if rule.pattern == "*":
             return True
+        if tool_name == "computer":
+            return self.computer is not None and self.computer.app(arguments) == rule.pattern.lower()
         if self._is_command(tool_name):
             command = arguments.get("command")
             if not isinstance(command, str) or _SHELL_SYNTAX.search(command.strip()):
@@ -803,6 +833,9 @@ class Permission:
             # the whole command, not its beginning: "cat a.txt" must not turn
             # into permission for "cat a.txt ~/.ssh/id_rsa"
             return None if not command or _SHELL_SYNTAX.search(command) else f"bash:={command}"
+        if tool_name == "computer":
+            app = self.computer.app(arguments) if self.computer is not None else None
+            return f"computer:{app}" if app and not self.computer.sensitive(app) and not arguments.get("takeover") else None
         if tool_name in _HOST_TOOLS:
             host = self._host(tool_name, arguments)
             return f"{tool_name}:{host}" if host else None

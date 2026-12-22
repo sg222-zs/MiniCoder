@@ -49,22 +49,22 @@ export function Overview({ session }: { session: Session }) {
   );
 }
 
-/** MCP servers and skills in one line, as the engine has found them (U6f). Not there while they are as they come */
+/** MCP servers and skills in one line, as the engine has found them (U6f). Not there while they are as they come.
+ * A server that could not be reached is not said here, it would only worry: the settings say it, and why */
 function Abilities({ session }: { session: Session }) {
   const { mcp, skills } = session;
-  if (!mcp.length && (!skills || skills.default)) return null;
   const count = (status: string) => mcp.filter((m) => m.status === status).length;
-  const failed = count("failed"), waiting = count("untrusted");
+  const connected = count("connected"), waiting = count("untrusted");
   const parts = [
-    ...(mcp.length ? [t`MCP ${count("connected")} 个已连接`] : []),
+    ...(connected ? [t`MCP ${connected} 个已连接`] : []),
     ...(count("connecting") ? [t`连接中…`] : []),
-    ...(failed ? [t`${failed} 个失败`] : []),
     ...(waiting ? [t`${waiting} 个等你同意`] : []),
-    ...(skills ? [t`技能 ${skills.count} 个`] : []),
   ];
-  const page = mcp.length ? "mcp" : "skills";
+  if (!parts.length && (!skills || skills.default)) return null;
+  const page = parts.length ? "mcp" : "skills";
+  if (skills) parts.push(t`技能 ${skills.count} 个`);
   return (
-    <button type="button" className="abilities" data-warn={failed + waiting > 0 || undefined} title={t`打开设置`} onClick={() => app.openSettings(page)}>
+    <button type="button" className="abilities" data-warn={waiting > 0 || undefined} title={t`打开设置`} onClick={() => app.openSettings(page)}>
       <Icon name="box" /><span>{parts.join(" · ")}</span><Icon name="chevron" />
     </button>
   );

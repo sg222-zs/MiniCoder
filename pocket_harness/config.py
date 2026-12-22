@@ -126,6 +126,8 @@ class Config:
     # T: browser_open and so on, a Chrome that the agent drives
     browser: bool = False
     browser_check: bool = True  # load its page again after changes, and tell the agent of new errors
+    # computer: the programs on the user's desktop, see pocket_harness/computer
+    computer: bool = False
     # K: read_document for PDF, Word and Excel files
     docs: bool = False
     # O: read_file opens pictures, read_document is there, messages take attachments
@@ -185,6 +187,7 @@ class Config:
             search_source=(os.getenv("MINICODER_SEARCH_SOURCE") or "").strip(),
             searxng_url=(os.getenv("MINICODER_SEARXNG_URL") or "").strip() or None,
             browser=_flag("MINICODER_BROWSER"),
+            computer=_flag("MINICODER_COMPUTER"),
             browser_check=os.getenv("MINICODER_BROWSER_CHECK", "1").strip() != "0",
             docs=_flag("MINICODER_DOCS"),
             uploads=_flag("MINICODER_UPLOADS"),

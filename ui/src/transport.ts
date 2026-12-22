@@ -3,7 +3,7 @@
 // declared here, so that a test can put something else in its place.
 import type { Language } from "./i18n.ts";
 import { Channel, invoke } from "@tauri-apps/api/core";
-import type { Attachment, Command, HostMessage, Method, Methods, ProviderForm, SavedProvider, Settings } from "./protocol.ts";
+import type { Attachment, Command, FoundSkills, HostMessage, Method, Methods, ProviderForm, SavedProvider, Settings } from "./protocol.ts";
 
 export type Connection =
   | { state: "connecting" | "open" }
@@ -30,6 +30,8 @@ export interface Shell {
   pickFolder(): Promise<{ path: string; contains_home: boolean; known: boolean; git?: boolean } | null>;
   /** the folder that pickFolder() found last */
   createProject(name: string, memory: boolean): Promise<{ path: string; contains_home: boolean }>;
+  /** the skills in a folder that the user picks, to read before they are installed. null: none was picked */
+  pickSkills(): Promise<FoundSkills | null>;
   /** like the requests of these names, but the key also goes into the keychain */
   saveProvider(provider: ProviderForm, key: string | undefined, activate: boolean): Promise<SavedProvider>;
   removeProvider(id: string): Promise<Settings & { busy: number }>;
@@ -109,6 +111,7 @@ export class DesktopTransport extends Transport {
   override readonly shell: Shell = {
     pickFolder: () => invoke("pick_folder"),
     createProject: (name, memory) => invoke("create_project", { name, memory }),
+    pickSkills: () => invoke("pick_skills"),
     saveProvider: (provider, key, activate) => invoke("save_provider", { provider, key: key ?? null, activate }),
     removeProvider: (id) => invoke("remove_provider", { id }),
     attachDropped: (sessionId, id) => invoke("attach_dropped", { sessionId, id }),

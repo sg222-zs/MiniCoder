@@ -62,9 +62,9 @@ It can be stale after edits: confirm with search_code, grep or read_file before 
 # appended when MINICODER_SKILLS is on and at least one skill was found
 DEFERRED_PROMPT = """\
 # Tools to load
-These tools are there too, but only their names are listed here. Before you use one, call tool_search with
-'select:' and their names, or with keywords; then it can be called like the others, for the rest of the conversation.
-{catalog}"""
+Tools that say 'Load first' do not show their parameters. Before you use one, call tool_search with
+'select:' and their names, or with keywords. The result describes them; then call them like the others, for the rest
+of the conversation."""
 
 SKILLS_PROMPT = """\
 # Skills
@@ -203,7 +203,7 @@ NO_SEARCH = ("There is no web search here; do not look for a tool for it. Open k
 
 def system_prompt(
     tools, repo_map: str | None = None, skills: str | None = None, project_doc: str | None = None,
-    window: bool = False, deferred: str | None = None, searching: bool = False,
+    window: bool = False, deferred: bool = False, searching: bool = False,
 ) -> str:
     """What is the same for everybody comes first, what belongs to this session after it. How a
     tool is used is said in its own description, which is sent along with every request anyway."""
@@ -222,8 +222,8 @@ def system_prompt(
     if window:
         prompt += WINDOW_RULES
     extras = _with_extras("", repo_map, skills, project_doc)
-    if deferred:  # last: an MCP server that is turned on or off changes only the end
-        extras += "\n" + DEFERRED_PROMPT.format(catalog=deferred) + "\n"
+    if deferred:
+        extras += "\n" + DEFERRED_PROMPT + "\n"
     return prompt + NOTES_PROMPT + extras
 
 

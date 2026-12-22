@@ -23,8 +23,8 @@ use tauri::{AppHandle, Manager};
 
 use crate::keychain;
 
-/// What the page may ask for. Not attach_file, add_project and set_keys: with them it
-/// could read any file, and choose the folder in which commands run unasked. And
+/// What the page may ask for. Not attach_file, skills_in_folder, add_project and set_keys: with
+/// them it could read any file, and choose the folder in which commands run unasked. And
 /// save_provider and remove_provider are commands of main.rs, which keep the keys.
 const METHODS: &[&str] = &[
     "open_session",
@@ -37,6 +37,9 @@ const METHODS: &[&str] = &[
     "set_skill",
     "new_skill",
     "delete_skill",
+    "skills_online",
+    "install_skills",
+    "forget_skills",
     "rename_session",
     "pin_session",
     "archive_session",
@@ -59,6 +62,8 @@ const METHODS: &[&str] = &[
     "branch",
     "show_file",
     "show_picture",
+    "locate",
+    "read_table",
     "find_files",
     "list_folder",
     "task_log",
@@ -68,6 +73,7 @@ const METHODS: &[&str] = &[
     "browser_watch",
     "browser_go",
     "browser_dialog",
+    "browser_extent",
     "browser_copy",
     "browser_close",
     "browser_forget",
@@ -357,6 +363,11 @@ fn program(app: &AppHandle) -> Command {
     if let Some(named) = std::env::var_os("MINICODER_HOST") {
         return Command::new(named);
     }
+    // before `runtime`: that is a copy, made when a package was last built, and would answer with old code
+    let exe = std::env::current_exe().ok();
+    if let Some(host) = exe.as_deref().and_then(host_of_checkout) {
+        return Command::new(host);
+    }
     let python = app.path().resource_dir().ok().map(|dir| python_in(&dir.join("runtime")));
     if let Some(python) = python.filter(|p| p.is_file()) {
         let mut command = Command::new(python);
@@ -364,7 +375,6 @@ fn program(app: &AppHandle) -> Command {
         command.args(["-I", "-c", "from pocket_harness.host.pipe import main; main()"]);
         return command;
     }
-    let exe = std::env::current_exe().ok();
     Command::new(host_in_checkout(exe.as_deref(), std::env::var_os("PATH")).unwrap_or_else(|| HOST.into()))
 }
 
@@ -377,6 +387,16 @@ fn host_in_checkout(exe: Option<&Path>, path: Option<OsString>) -> Option<PathBu
         let bin = if cfg!(windows) { "Scripts" } else { "bin" };
         exe?.ancestors().skip(1).map(|dir| dir.join(".venv").join(bin).join(HOST)).find(|p| p.is_file())
     })
+}
+
+/// The host in the `.venv` of the checkout that this program was built in, if it still lies where cargo has
+/// put it: <checkout>/desktop/target/release/<program>.
+fn host_of_checkout(exe: &Path) -> Option<PathBuf> {
+    let root = exe.ancestors().nth(4)?;
+    if !root.join("pyproject.toml").is_file() || !root.join("desktop").join("Cargo.toml").is_file() {
+        return None;
+    }
+    host_in_checkout(Some(exe), None)
 }
 
 fn python_in(runtime: &Path) -> PathBuf {
@@ -544,6 +564,14 @@ mod tests {
         let exe = root.join("repo/desktop/target/release/pocket-harness-desktop");
         assert_eq!(host_in_checkout(Some(&exe), Some("".into())), Some(bin.join(HOST)));
         assert_eq!(host_in_checkout(Some(Path::new("/nowhere/pocket-harness-desktop")), Some("".into())), None);
+        // its own checkout, wherever PATH leads and whatever copy lies beside it
+        assert_eq!(host_of_checkout(&exe), None); // no checkout yet
+        std::fs::create_dir_all(root.join("repo/desktop/target/release/runtime/bin")).unwrap();
+        std::fs::write(root.join("repo/pyproject.toml"), "").unwrap();
+        std::fs::write(root.join("repo/desktop/Cargo.toml"), "").unwrap();
+        assert_eq!(host_of_checkout(&exe), Some(bin.join(HOST)));
+        // a package brings its own
+        assert_eq!(host_of_checkout(&root.join("repo/desktop/target/release/bundle/app/pocket-harness-desktop")), None);
         // PATH comes first
         let other = root.join("other");
         std::fs::create_dir_all(&other).unwrap();

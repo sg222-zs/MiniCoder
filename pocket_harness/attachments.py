@@ -317,39 +317,61 @@ def to_api(messages: list[dict], blind: bool = False, refused: dict[str, str] | 
 
     A picture that cannot go along is replaced by the reason, so that the model
     says so instead of guessing: the model is `blind`, the service `refused` this
-    one ({path: why}, or noted in the attachment), or newer ones have used up the room."""
-    if not any(m.get("attachments") for m in messages):
+    one ({path: why}, or noted in the attachment), or they have used up the room."""
+    if not any(m.get("attachments") for m in messages):  # nearly always
         marked = any(not _LOCAL.isdisjoint(m) for m in messages)
         return ([_unmarked(m) for m in messages] if marked else messages), set()
-    sent, room, out = set(), MAX_IMAGES_SENT, []
-    for message in reversed(messages):
+    refused, sent, out = refused or {}, set(), []
+    crowded = set() if blind else _no_room(messages, refused)
+    for n, message in enumerate(messages):
         parts, missing = [], []
-        for a in reversed(images(message)):
+        for k, a in enumerate(images(message)):
             path, data, why = a["path"], b"", ""
             if blind:
                 why = "this model cannot see pictures"
-            elif problem := a.get("refused") or (refused or {}).get(path):
+            elif problem := a.get("refused") or refused.get(path):
                 why = f"the model service did not accept it: {problem}"
+            elif (n, k) in crowded:
+                why = f"left out to save space; read_file shows it again: {path}"
             else:
                 try:
                     data = Path(path).read_bytes()
                 except OSError:
                     why = "the file is gone"
-                if len(data) > room:
-                    why, room = f"left out to save space; read_file shows it again: {path}", 0  # nor any older one
             if why:
-                missing.insert(0, f"[You do not see the picture {a['name']}: {why}. Do not guess what it shows]")
+                missing.append(f"[You do not see the picture {a['name']}: {why}. Do not guess what it shows]")
                 continue
-            room -= len(data)
             sent.add(path)
             url = f"data:{MIME[Path(path).suffix]};base64,{base64.b64encode(data).decode()}"
-            parts.insert(0, {"type": "image_url", "image_url": {"url": url}})
+            parts.append({"type": "image_url", "image_url": {"url": url}})
         if message.get("attachments"):
             text = "\n\n".join([*document_texts(message), "\n".join([message["content"], *missing])])
             message = {k: v for k, v in message.items() if k != "attachments"}
             message["content"] = [{"type": "text", "text": text}, *parts] if parts else text
         out.append(_unmarked(message))
-    return out[::-1], sent
+    return out, sent
+
+
+def _no_room(messages: list[dict], refused: dict[str, str]) -> set[tuple[int, int]]:
+    """Which pictures are left out, as (message, picture in it), because all of them would be too much.
+
+    When they are, the older ones go until half of the room is free. One out for each new one would
+    change an old message in every request, and the service would find nothing after it in its cache.
+    Only what stands before a picture decides, so the same ones are left out the next time."""
+    kept, out, used = [], set(), 0
+    for n, message in enumerate(messages):
+        for k, a in enumerate(images(message)):
+            if a.get("refused") or a["path"] in refused:
+                continue
+            with contextlib.suppress(OSError):  # it is gone
+                kept.append((n, k, os.path.getsize(a["path"])))
+                used += kept[-1][2]
+        if used > MAX_IMAGES_SENT:
+            while used > (MAX_IMAGES_SENT // 2 if kept[0][0] < n else MAX_IMAGES_SENT):  # those just added stay if they can
+                *place, size = kept.pop(0)
+                out.add(tuple(place))
+                used -= size
+    return out
 
 
 def _unmarked(message: dict) -> dict:

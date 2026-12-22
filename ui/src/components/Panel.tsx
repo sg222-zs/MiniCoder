@@ -1,20 +1,22 @@
 // The panel on the right: changes, the plan, the browser and files, each with a tab once it is opened.
 import { t } from "../i18n.ts";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { Shown, Worktree } from "../protocol.ts";
 import { app, explain, NO_FILES, sameTab, useApp } from "../store.ts";
 import { progress, type Session } from "../state.ts";
 import { lines, shorten } from "../tools.ts";
-import { Fold, Icon, usePicture } from "./bits.tsx";
+import { Fold, Icon, usePicture, Zoomable } from "./bits.tsx";
 import { Colored } from "./Colored.tsx";
 import { BrowserView } from "./BrowserView.tsx";
 import { Count, Diff } from "./Diff.tsx";
 import { Kind } from "./FileName.tsx";
 import { Markdown } from "./Markdown.tsx";
+import { DocumentView, NotebookView, readNotebook } from "./Preview.tsx";
 import { Home } from "./Start.tsx";
 import { StepsList } from "./StepsCard.tsx";
 import { SubagentView } from "./Subagent.tsx";
 import { JobView, TerminalView } from "./Terminal.tsx";
+import { TableView } from "./Table.tsx";
 import { Tree } from "./Tree.tsx";
 
 const STATUS = { added: "新建", deleted: "已删除", modified: "" };
@@ -28,7 +30,7 @@ const NAMES = { files: ["folder", "文件"], changes: ["changes", "改动"], pla
 export function Tabs({ session }: { session: Session }) {
   const changed = useApp((s) => s.files[session.id]?.all.length ?? 0), opened = useApp((s) => s.opened), tab = useApp((s) => s.panel), { todos } = session;
   const list = useRef<HTMLDivElement>(null);
-  useEffect(() => { list.current?.querySelector("[aria-selected=true]")?.scrollIntoView?.({ block: "nearest", inline: "nearest" }); }, [tab]);
+  useEffect(() => { list.current?.querySelector(".tab:has([aria-selected=true])")?.scrollIntoView?.({ block: "nearest", inline: "nearest" }); }, [tab]);
   if (!opened.length) return null; // the start page needs none
   return (
     <div className="tabs">
@@ -138,7 +140,7 @@ function Changes({ session }: { session: Session }) {
   );
 }
 
-const PROBLEMS = { large: "文件太大，不在这里显示。", binary: "这不是文本文件，不在这里显示。" };
+const PROBLEMS = { large: "文件太大，不在这里显示。", binary: "这不是文本文件，不在这里显示。", unreadable: "读不了这个文件，它可能已损坏。" };
 
 function FileView({ session, path }: { session: Session; path: string }) {
   const [file, setFile] = useState<Shown | null>(null), [problem, setProblem] = useState(""), [raw, setRaw] = useState(false);
@@ -150,8 +152,9 @@ function FileView({ session, path }: { session: Session; path: string }) {
     }, (error) => { if (turn === asked.current) setProblem(explain(error)); });
   };
   useEffect(load, [changes]); // it may be among them
-  const isMd = /\.(md|markdown)$/i.test(path), isSvg = /\.svg$/i.test(path), isCsv = /\.(csv|tsv)$/i.test(path), isJson = /\.json$/i.test(path);
-  const rendered = isMd || isSvg || isCsv || isJson, name = file?.name ?? shorten(path, session.cwd);
+  const isMd = /\.(md|markdown)$/i.test(path), isSvg = /\.svg$/i.test(path), isCsv = /\.(csv|tsv)$/i.test(path), isTable = isCsv || /\.xls[xm]$/i.test(path), isJson = /\.json$/i.test(path);
+  const inBrowser = /\.(html?|xhtml|pdf)$/i.test(path), notebook = useMemo(() => (/\.ipynb$/i.test(path) && file?.text ? readNotebook(file.text) : null), [file]);
+  const rendered = isMd || isSvg || isCsv || isJson || notebook !== null, name = file?.name ?? shorten(path, session.cwd);
   const matchTarget = target && (target.path === path || target.path === file?.path || target.path === name) ? target : null;
   useEffect(() => { if (matchTarget && rendered) setRaw(true); }, [matchTarget?.seq]);
   return (
@@ -164,62 +167,22 @@ function FileView({ session, path }: { session: Session; path: string }) {
             <button type="button" role="radio" aria-checked={raw} onClick={() => setRaw(true)}>{t`原文`}</button>
           </div>
         )}
+        {inBrowser && <button type="button" className="quiet" title={t`在浏览器里按原来的版式显示`} onClick={() => void app.openAddress(file?.path ?? path, null).catch((e) => app.toast(explain(e)))}><Icon name="globe" />{t`在浏览器中打开`}</button>}
         <button type="button" className="quiet" aria-label={t`在消息里提到`} title={t`在消息里提到这个文件`} onClick={() => app.insert(`@${name} `)}><Icon name="at" /></button>
         {app.shell && file && <button type="button" className="quiet" aria-label={t`在文件夹里显示`} title={t`在文件夹里显示`} onClick={() => app.shell!.reveal(file.path)}><Icon name="folder" /></button>}
         <button type="button" className="quiet" aria-label={t`重新读取`} title={t`重新读取`} onClick={load}><Icon name="refresh" /></button>
       </div>
-      <div className="content shown">
+      {isTable && !raw && file && !problem ? <TableView session={session.id} path={path} head={isCsv} version={file} /> : <div className="content shown">
         {problem ? <p className="nothing">{problem}</p> : !file ? <p className="nothing working">{t`正在打开…`}</p>
-          : /\.(png|jpe?g|gif|webp)$/i.test(name) || (isSvg && !raw) ? <Seen key={asked.current} path={file.path} />
-          : file.text === null ? <p className="nothing">{t(PROBLEMS[file.problem!])}</p>
+          : /\.(png|jpe?g|gif|webp|bmp|ico|avif)$/i.test(name) || (isSvg && !raw) ? <Seen key={asked.current} path={file.path} />
+          : file.document ? <DocumentView document={file.document} />
+          : file.text === null ? <p className="nothing">{file.reason ? explain(file.reason) : t(PROBLEMS[file.problem!])}</p>
           : isMd && !raw ? <Markdown text={file.text} />
-          : isCsv && !raw ? <CsvView text={file.text} sep={/\.tsv$/i.test(name) ? "\t" : ","} />
+          : notebook && !raw ? <NotebookView {...notebook} />
           : isJson && !raw ? <JsonView text={file.text} name={file.name} />
           : <Text text={file.text} name={file.name} target={matchTarget} />}
-      </div>
+      </div>}
     </>
-  );
-}
-
-const MAX_CSV_ROWS = 500;
-
-function parseDelimited(text: string, sep: string): string[][] {
-  const rows: string[][] = [];
-  let row: string[] = [], cell = "", quoted = false;
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i]!;
-    if (quoted) {
-      if (c === '"' && text[i + 1] === '"') { cell += '"'; i++; }
-      else if (c === '"') quoted = false;
-      else cell += c;
-    } else if (c === '"') quoted = true;
-    else if (c === sep) { row.push(cell); cell = ""; }
-    else if (c === "\r" || c === "\n") {
-      if (c === "\r" && text[i + 1] === "\n") i++;
-      row.push(cell); cell = "";
-      if (row.some((x) => x !== "")) rows.push(row);
-      row = [];
-      if (rows.length > MAX_CSV_ROWS) break;
-    } else cell += c;
-  }
-  if (cell || row.length) { row.push(cell); rows.push(row); }
-  return rows;
-}
-
-function CsvView({ text, sep }: { text: string; sep: string }) {
-  const parsed = parseDelimited(text, sep);
-  if (!parsed.length) return <p className="nothing">{t`文件是空的。`}</p>;
-  const [head, ...body] = parsed, shown = body.slice(0, MAX_CSV_ROWS);
-  return (
-    <div className="md">
-      <div className="table">
-        <table>
-          <thead><tr>{head!.map((c, i) => <th key={i}>{c}</th>)}</tr></thead>
-          <tbody>{shown.map((r, i) => <tr key={i}>{head!.map((_, j) => <td key={j}>{r[j] ?? ""}</td>)}</tr>)}</tbody>
-        </table>
-      </div>
-      {body.length >= MAX_CSV_ROWS && <p className="nothing">{t`只预览前 ${MAX_CSV_ROWS} 行，切换到“原文”查看全部。`}</p>}
-    </div>
   );
 }
 
@@ -231,7 +194,7 @@ function JsonView({ text, name }: { text: string; name: string }) {
 
 function Seen({ path }: { path: string }) {
   const url = usePicture(path);
-  return url ? <img className="seen" src={url} alt={path} /> : <p className="nothing">{url === null ? t`打不开这张图片。` : t`正在打开…`}</p>;
+  return url ? <Zoomable className="seen" src={url} name={path} /> : <p className="nothing">{url === null ? t`打不开这张图片。` : t`正在打开…`}</p>;
 }
 
 const MOST = 5000; // lines

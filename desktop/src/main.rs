@@ -91,6 +91,16 @@ fn create_project(shell: State<Shell>, name: String, memory: bool) -> Result<Val
     shell.host.ask("add_project", json!({ "path": path, "name": name, "memory": memory }))
 }
 
+/// The skills in a folder that the user picks, for them to read before one is installed. Null: they picked none.
+#[tauri::command(async)]
+fn pick_skills(shell: State<Shell>, app: AppHandle, window: tauri::WebviewWindow) -> Result<Value, String> {
+    let title = shell.say("选择技能所在的文件夹", "Choose the folder with the skills");
+    match app.dialog().file().set_parent(&window).set_title(title).blocking_pick_folder() {
+        Some(folder) => shell.host.ask("skills_in_folder", json!({ "path": folder.into_path().map_err(|e| e.to_string())? })),
+        None => Ok(Value::Null),
+    }
+}
+
 /// U13: a terminal in the panel, in the folder where the conversation works. The host says which
 /// folder that is: the page names neither a folder nor a program, see pty.rs.
 #[tauri::command(async)]
@@ -366,6 +376,7 @@ fn main() {
             send,
             pick_folder,
             create_project,
+            pick_skills,
             terminal_open,
             terminal_write,
             terminal_resize,

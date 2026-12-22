@@ -4,7 +4,7 @@ import { apart } from "../diff.ts";
 import type { Arguments, Change, Decision, Memory } from "../protocol.ts";
 import { app, NO_FILES, useApp, type Prefs } from "../store.ts";
 import type { AddedMessage, Item, LlmRetry, Session, Tool, Turn } from "../state.ts";
-import { act, ago, alwaysLabel, changed, describe, duration, edited, failureKind, finder, isQuietTool, segments, short, shorten, spent, summary, verb, what, type Counted, type Segment } from "../tools.ts";
+import { act, ago, alwaysLabel, changed, describe, duration, edited, failureKind, finder, isQuietTool, onDesktop, segments, short, shorten, spent, summary, verb, what, type Counted, type Segment } from "../tools.ts";
 import { Files, Fold, Icon, useCopied } from "./bits.tsx";
 import { Ansi } from "./Colored.tsx";
 import { Count, Diff } from "./Diff.tsx";
@@ -567,19 +567,27 @@ export function Approvals({ session }: { session: Session }) {
     : name === "bash" ? t`要运行这条命令，可以吗？`
     : name === "web_fetch" || name === "browser_open" ? t`要打开这个网页，可以吗？`
     : name === "browser_act" ? t`要在 ${hostOf(request.page)} 上${act(args, request.element)}，可以吗？`
+    : name === "computer" ? (request.takeover ? t`要短暂借用你的鼠标和键盘来操作 ${request.app ?? ""}，可以吗？`
+      : args.action === "open" ? t`要打开并操作 ${request.app || String(args.text ?? "")}，可以吗？` : t`要查看和操作 ${request.app ?? ""}，可以吗？`)
     : outside ? t`${name} 要访问工作目录以外的文件，可以吗？` : t`要使用 ${name}，可以吗？`;
-  const warning = blocked ? t`自动审查连续拦下了几次操作，所以请你来决定。理由：${blocked}` : leaves ? t`它可以联网，也可以改动工作目录以外的文件` : outside && preview ? t`这个文件在工作目录以外` : "";
+  const warning = blocked ? t`自动审查连续拦下了几次操作，所以请你来决定。理由：${blocked}` : leaves ? t`它可以联网，也可以改动工作目录以外的文件` : outside && preview ? t`这个文件在工作目录以外`
+    : name === "computer" ? (request.takeover ? t`只有这一步会移动你的鼠标，做完放回原处` : request.sensitive ? t`这个程序能运行命令或看到密码，所以每一步都会问你` : "") : "";
+  const hint = name === "computer" && !warning ? t`它在后台操作，不动你的鼠标。窗口里的内容会发给模型` : "";
   return (
     <ApprovalCard
       key={request.request_id} requestId={request.request_id} more={approvals.length - 1} subtask={!request.linked}
-      leaves={Boolean(leaves)} {...{ title, warning, preview, args, always, id }}
+      leaves={Boolean(leaves)} lasts={name === "computer" && !request.sensitive} says={name === "computer" ? desktopStep(request) : ""} {...{ hint, title, warning, preview, args, always, id }}
     />
   );
 }
 
-function ApprovalCard({ title, preview, args, always, id, requestId, more, subtask, warning, leaves }: {
+/** What it is about to do, instead of the bare arguments */
+const desktopStep = (request: { arguments: Arguments; element?: string; window_title?: string }) =>
+  [request.window_title, onDesktop(request.arguments, request.element)].filter(Boolean).join("\n");
+
+function ApprovalCard({ title, preview, args, always, id, requestId, more, subtask, warning, hint, leaves, lasts, says }: {
   title: string; preview: string; args: Arguments; always: string | null; id: string; requestId: string;
-  more: number; subtask: boolean; warning: string; leaves: boolean;
+  more: number; subtask: boolean; warning: string; hint: string; leaves: boolean; lasts: boolean; says: string;
 }) {
   const [answered, setAnswered] = useState(false); // a double click must not answer twice
   const decide = (decision: Decision) => () => { if (app.decide(id, requestId, decision)) setAnswered(true); };
@@ -591,9 +599,10 @@ function ApprovalCard({ title, preview, args, always, id, requestId, more, subta
         {more > 0 && <small>{t`后面还有 ${more} 个`}</small>}
       </p>
       {warning && <p className="warning">{warning}</p>}
-      {preview ? <Diff text={preview} /> : <pre>{leaves ? `$ ${String(args.command)}` : describe(args)}</pre>}
+      {hint && <p><small>{hint}</small></p>}
+      {preview ? <Diff text={preview} /> : <pre>{leaves ? `$ ${String(args.command)}` : says || describe(args)}</pre>}
       <div className="row">
-        <button type="button" className="main" disabled={answered} onClick={decide("once")}>{t`允许一次`}</button>
+        <button type="button" className="main" disabled={answered} onClick={decide("once")}>{lasts ? t`本次对话允许` : t`允许一次`}</button>
         {always && (
           <button type="button" disabled={answered} title={t`以后所有会话都不再询问。添加规则：${always}`} onClick={decide("always")}>{alwaysLabel(always)}</button>
         )}

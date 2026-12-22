@@ -71,7 +71,7 @@ def _abort_client(client) -> None:
         with contextlib.suppress(Exception):
             close()
 
-from . import effort, limits, vision
+from . import cachelog, effort, limits, vision
 from .attachments import images, to_api
 from .context import _approx_tokens, estimate_tokens
 from .errors import APIConnectionError, APIError, APITimeoutError, BadRequestError, InternalServerError, RateLimitError
@@ -728,6 +728,7 @@ class LLM:
                     continue
                 raise
 
+            cachelog.sent(params)
             if model_index and getattr(self, "on_fallback", None):
                 self.on_fallback(model)
             for attempt in range(3):
@@ -751,7 +752,7 @@ class LLM:
         tc_map: dict[int, dict] = {}  # index -> {id, name, arguments_str}
         prompt_tok = 0
         completion_tok = 0
-        cached = finish = None
+        cached = finish = served = None
         looped, checked, thought = False, 0, 0
         searches: dict[str, dict] = {}
 
@@ -775,6 +776,7 @@ class LLM:
                     prompt_tok = getattr(usage, "prompt_tokens", 0) or 0
                     completion_tok = getattr(usage, "completion_tokens", 0) or 0
                     cached = _cached_tokens(usage)
+                    served = [getattr(chunk, "model", None), getattr(chunk, "system_fingerprint", None)]
 
                 if not getattr(chunk, "choices", None):
                     continue
@@ -872,6 +874,7 @@ class LLM:
             prompt_tok = prompt_tok or asked()
             completion_tok = completion_tok or _approx_tokens("".join(reasoning_parts or ()) + "".join(content_parts)) or 1
         self._count(model or self.model, prompt_tok, completion_tok, cached)
+        cachelog.answered(getattr(_purpose, "name", "chat"), prompt_tok, cached, served)
         kept = {"blocks": blocks, "details": details, "signatures": {tc_map[i]["id"]: extra for i, extra in signatures.items()}}
         kept = {name: value for name, value in kept.items() if value}
 

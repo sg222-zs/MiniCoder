@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from typing import ClassVar
 
-from .base import SKIP_DIRS, Tool, keep_visible, short_path
+from .base import SKIP_DIRS, Tool, git_ignored, is_below, keep_visible, short_path
 
 
 class GlobTool(Tool):
@@ -43,12 +43,13 @@ class GlobTool(Tool):
             if not any(name in pattern for name in SKIP_DIRS):  # or the first 100 may be all from node_modules
                 found = len(hits)
                 inside = len(str(base))
-                hits = [h for h in hits if SKIP_DIRS.isdisjoint(str(h)[inside:].split(os.sep))]
+                ignored = git_ignored(base, pattern)
+                hits = [h for h in hits if SKIP_DIRS.isdisjoint(str(h)[inside:].split(os.sep)) and not is_below(h, ignored)]
                 skipped = found - len(hits)
             if self._visible is not None:
                 hits, note = keep_visible(hits, self._visible(base))
             if skipped:
-                note += f"\n({skipped} more in node_modules, build and the like: name the directory to see them)"
+                note += f"\n({skipped} more in node_modules, build and the like, or ignored by git: name the directory to see them)"
             # sort by mtime, newest first
             hits.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)
 

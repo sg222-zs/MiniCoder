@@ -3,7 +3,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import { app, NEW, NO_FILES, useApp, useSession, type Prefs, type Question as Asked } from "../store.ts";
 import type { Session } from "../state.ts";
 import { Aside } from "./Aside.tsx";
-import { Dialog, Icon, type IconName } from "./bits.tsx";
+import { Dialog, Icon, Viewer, type IconName } from "./bits.tsx";
 import { Composer } from "./Composer.tsx";
 import { Divider } from "./Divider.tsx";
 import { Approvals, Log, Waiting } from "./Log.tsx";
@@ -41,7 +41,7 @@ export function Window() {
 }
 
 function Frame() {
-  const view = useApp((s) => s.view), session = useSession(), prefs = useApp((s) => s.prefs), dialog = useApp((s) => s.dialog);
+  const view = useApp((s) => s.view), session = useSession(), prefs = useApp((s) => s.prefs), dialog = useApp((s) => s.dialog), viewing = useApp((s) => s.viewing);
   const files = useApp((s) => s.files[s.view]) ?? NO_FILES, panel = useApp((s) => s.panel), opened = useApp((s) => s.opened);
   const back = useApp((s) => s.back.length > 0), forward = useApp((s) => s.forward.length > 0);
   const wide = useMedia(WIDE), roomy = useMedia(ROOMY);
@@ -96,6 +96,7 @@ function Frame() {
         </div>
       </div>
       {dialog === "settings" && <Settings />}
+      {viewing && <Viewer {...viewing} />}
       <Rewind />
       <Branch />
       <CreateProject />

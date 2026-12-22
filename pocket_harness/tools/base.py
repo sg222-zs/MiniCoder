@@ -3,6 +3,7 @@
 import os
 import re
 import secrets
+import subprocess
 import threading
 from abc import ABC, abstractmethod
 from pathlib import Path
@@ -25,6 +26,31 @@ def keep_visible(files: list, visible) -> tuple[list, str]:
 
 # dependencies, build output and caches: nobody means them unless they name them
 SKIP_DIRS = frozenset({".git", "node_modules", "__pycache__", ".venv", "venv", ".tox", "dist", "build"})
+
+
+def git_ignored(root: Path, pattern: str = "") -> frozenset[Path]:
+    """What .gitignore leaves out below `root`: files, and directories as a whole. Build output of any name is
+    in there, and one such directory can have more files than a search looks at. Asking for what is ignored, not
+    for what is tracked, keeps new files and repositories inside this one.
+
+    What `pattern` names itself is not left out. Nothing is if `root` is no repository, or is ignored as a whole:
+    then somebody has named it."""
+    try:
+        proc = subprocess.run(
+            ["git", "-c", "core.fsmonitor=false", "-C", str(root), "ls-files", "-z", "--others", "--ignored",  # fsmonitor: a program
+             "--exclude-standard", "--directory"], capture_output=True, timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return frozenset()
+    if proc.returncode != 0:
+        return frozenset()
+    names = {os.fsdecode(name).rstrip("/") for name in proc.stdout.split(b"\0")} - {"", "."}
+    last = pattern.rsplit("/", 1)[-1]
+    return frozenset(root / n for n in names if not f"{pattern}/".startswith(f"{n}/") and n.rsplit("/", 1)[-1] != last)
+
+
+def is_below(path: Path, places: frozenset[Path]) -> bool:
+    """Is it one of these, or in one of them?"""
+    return path in places or not places.isdisjoint(path.parents)
 
 
 def short_path(path: Path) -> str:
@@ -58,6 +84,7 @@ class Tool(ABC):
     name: str
     description: str
     parameters: dict  # JSON Schema for the function args
+    first_call: str = ""  # how to call it at once, for a tool that is loaded on demand: saves the step of loading it
     always_load: bool = False  # an MCP server's "alwaysLoad": sent even where tools are loaded on demand
 
     @abstractmethod

@@ -1,11 +1,10 @@
 // The first page of the panel: redesigned after Antigravity / Codex / Claude workspace start pages.
 import { t } from "../i18n.ts";
 import { useState } from "react";
-import { app, frontPage, NO_FILES, useApp } from "../store.ts";
+import { app, explain, frontPage, NO_FILES, readable, useApp } from "../store.ts";
 import { progress, type Session } from "../state.ts";
 import { lines, shorten } from "../tools.ts";
 import { Icon } from "./bits.tsx";
-import { address } from "./BrowserView.tsx";
 import { Count } from "./Diff.tsx";
 import { Kind } from "./FileName.tsx";
 
@@ -19,9 +18,9 @@ export function Home({ session }: { session: Session }) {
   return (
     <div className="content home">
       <div className="home-inner">
-        <form className="home-search" onSubmit={(e) => { e.preventDefault(); if (typed.trim()) app.browse(address(typed.trim())); }}>
+        <form className="home-search" onSubmit={(e) => { e.preventDefault(); if (typed.trim()) app.openAddress(typed.trim(), null).catch((error) => app.toast(explain(error))); }}>
           <Icon name="search" />
-          <input value={typed} aria-label={t`打开网址`} placeholder={t`输入网址，例如 localhost:3000`} spellCheck={false} autoComplete="off" onChange={(e) => setTyped(e.target.value)} />
+          <input value={typed} aria-label={t`打开网址`} placeholder={t`输入网址或文件路径，例如 localhost:3000`} spellCheck={false} autoComplete="off" onChange={(e) => setTyped(e.target.value)} />
         </form>
 
         <div className="home-tiles" aria-label={t`快速打开`}>
@@ -40,10 +39,10 @@ export function Home({ session }: { session: Session }) {
             <span className="tile-title">{t`终端`}</span>
             <small>{t`在对话的工作目录`}</small>
           </button>
-          <button type="button" className="home-tile" onClick={() => app.browse()} title={page?.url ?? t`打开网页，写批注`}>
+          <button type="button" className="home-tile" onClick={() => app.browse()} title={page ? readable(page.url) : t`打开网页，写批注`}>
             <Icon name="globe" />
             <span className="tile-title">{t`浏览器`}</span>
-            <small>{page ? page.title || page.url : t`打开网页，写批注`}</small>
+            <small>{page ? page.title || readable(page.url) : t`打开网页，写批注`}</small>
           </button>
         </div>
 

@@ -19,7 +19,7 @@ import shutil
 import signal
 import sys
 
-from . import attachments, checkpoints, outputs, searchsource
+from . import attachments, checkpoints, computer, outputs, searchsource
 from .agent import Agent
 from .background import BackgroundManager
 from .browser.manager import Browser
@@ -45,6 +45,8 @@ from .tools import ALL_TOOLS, BashTool
 from .tools.ask_user import AskUserTool, SuggestNextTool
 from .tools.background_bash import BackgroundBashTool
 from .tools.browser import Link, browser_tools
+from .tools.computer import ComputerTool
+from .tools.computer import Link as ComputerLink
 from .tools.git import GitTool
 from .tools.glob_tool import GlobTool
 from .tools.grep import GrepTool
@@ -199,7 +201,8 @@ def build(config: Config, session_id: str, server: Server | None = None, saved: 
     runner = InterruptibleRunner(runner or HostRunner())
     outside = InterruptibleRunner(outside) if outside is not None else None
     pending = {}
-    mcp_tools, servers = load_servers(os.getcwd(), pending=pending) if server is not None else load_servers(os.getcwd())
+    mcp_tools, servers = load_servers(os.getcwd(), pending=pending if server is not None else None,
+                                      pictures=attachments.folder(session_id))
     tools = [*ALL_TOOLS, *mcp_tools]
     # every command goes through the task list, so that the page shows its output as it comes,
     # and the user can stop it or move it to the background (background.py)
@@ -235,6 +238,15 @@ def build(config: Config, session_id: str, server: Server | None = None, saved: 
         pictures = attachments.folder(session_id)
         own_dirs.append(lambda: pictures)
         tools += browser_tools(permission.browser, pictures)
+    if config.computer:
+        if (reason := computer.problem()) is None:
+            permission.computer = ComputerLink()
+            atexit.register(permission.computer.helper.close)
+            shots = attachments.folder(session_id)
+            own_dirs.append(lambda: shots)
+            tools.append(ComputerTool(permission.computer, shots))
+        else:
+            say(f"The tool computer is not there: {reason}")
     if documents:
         tools.append(ReadDocumentTool())
     repo_map = index.repo_map() if config.repo_map else None
@@ -314,7 +326,7 @@ def build(config: Config, session_id: str, server: Server | None = None, saved: 
 def deferred_tools(tools) -> list[str]:
     """Load history, browser and non-resident MCP tools on demand."""
     return [t.name for t in tools if (t.name.startswith("mcp__") and not t.always_load)
-            or t.name.startswith(("browser_", "preview_")) or t.name == "history_search"]
+            or t.name.startswith(("browser_", "preview_")) or t.name in ("history_search", "computer")]
 
 
 def saved_memory(rec) -> dict:

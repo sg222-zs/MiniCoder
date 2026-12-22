@@ -1,12 +1,13 @@
 """tool_search: tools whose descriptions are sent only once the model asks for them (U6e).
 
 Every request carries the description of every tool, and an MCP server often brings dozens.
-So some tools are deferred: the system prompt names them in one line each, and their full
-description joins the requests after the model has found them here. This is what Claude Code,
-Codex and Copilot do; it needs nothing of the model or the service.
+So some tools are deferred: the requests have a placeholder for each, its name and one line,
+and the result of a search here has the full description. This is what Claude Code does; it
+needs nothing of the model or the service.
 
-Loading changes the list of tools, so that one request misses the cache; later ones hit it
-again. A tool that is loaded stays loaded for the rest of the conversation.
+The list of tools stands at the very beginning of a request. If it changed when a tool is
+loaded, the service would find nothing of the conversation in its cache. So the placeholders
+are there from the first request on and stay, see Agent._tool_schemas for the exceptions.
 """
 
 import json
@@ -26,6 +27,21 @@ def summary(tool: Tool, limit: int = 80) -> str:
     return first if len(first) <= limit else first[: limit - 3].rstrip() + "..."
 
 
+def placeholder(tool: Tool) -> dict:
+    """What stands for a deferred tool in the requests, before and after it is loaded."""
+    return {"type": "function", "function": {
+        "name": tool.name, "description": f"{summary(tool)} (Load first{', or call it at once: ' + tool.first_call if tool.first_call else ''}.)",
+        "parameters": {"type": "object", "properties": {}, "additionalProperties": True}}}
+
+
+def heading(name: str) -> str:
+    return f"## {name}\n"
+
+
+def described(tool: Tool) -> str:
+    return f"{heading(tool.name)}{tool.description}\nParameters: {json.dumps(tool.parameters, ensure_ascii=False)}"
+
+
 def loaded_in(text: str) -> list[str]:
     """The names a result of this tool says it has loaded: to load them again in a resumed conversation."""
     found = LOADED.match(text or "")
@@ -35,7 +51,7 @@ def loaded_in(text: str) -> list[str]:
 class ToolSearchTool(Tool):
     name = "tool_search"
     description = (
-        "Load tools listed under '# Tools to load', so that you can call them. Give their exact names as "
+        "Load tools that say 'Load first', so that you can call them. Give their exact names as "
         "'select:name1,name2', or keywords to search names and descriptions. Returns their descriptions and "
         "parameters; from then on they can be called like any other tool."
     )
@@ -81,7 +97,4 @@ class ToolSearchTool(Tool):
         parts = [f"Loaded: {', '.join(found)}. They can be called from now on."]
         if unknown:
             parts.append(f"Not found: {', '.join(unknown)}.")
-        for name in found:
-            tool = candidates[name]
-            parts.append(f"## {name}\n{tool.description}\nParameters: {json.dumps(tool.parameters, ensure_ascii=False)}")
-        return "\n\n".join(parts)
+        return "\n\n".join([*parts, *(described(candidates[name]) for name in found)])

@@ -24,6 +24,7 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from ..shell import kill_tree, spawn_shell
 from .chrome import BrowserError
@@ -49,7 +50,7 @@ class Server:
         self.url: str | None = None
         self.stopped = False  # by us
         self.lines: deque[str] = deque(maxlen=MAX_LOG)
-        taken = port is not None and _listens(port)
+        taken = port is not None and listens(port)
         if taken:
             raise BrowserError(f"port {port} is in use by another program. If that is the server you need, open http://localhost:{port} directly")
         self._found = threading.Event()
@@ -90,9 +91,8 @@ class Server:
                 raise BrowserError(f"the server has ended (exit code {self._process.returncode}):\n{self.tail(40)}")
             port = self.port
             if self.url is not None:
-                found = _ADDRESS.match(self.url)
-                port = int(found[1]) if found and found[1] else 443 if self.url.startswith("https") else 80
-            if port is not None and _listens(port):
+                port = port_of(self.url)
+            if port is not None and listens(port):
                 self.url = self.url or f"http://localhost:{port}/"
                 return
             time.sleep(0.1)
@@ -125,7 +125,11 @@ class Server:
         return {"command": self.command, "url": self.url, "running": self.running}
 
 
-def _listens(port: int) -> bool:
+def port_of(url: str) -> int:
+    return urlsplit(url).port or (443 if url.startswith("https") else 80)
+
+
+def listens(port: int) -> bool:
     for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
         with contextlib.suppress(OSError), socket.socket(family) as s:
             s.settimeout(0.5)

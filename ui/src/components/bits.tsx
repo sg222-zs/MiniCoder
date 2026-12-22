@@ -1,5 +1,5 @@
 import { t } from "../i18n.ts";
-import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import type { Attachment, Status } from "../protocol.ts";
 import { app } from "../store.ts";
 
@@ -74,6 +74,74 @@ export function Dialog({ onClose, children, ...props }: ComponentProps<"dialog">
   );
 }
 
+/** A picture in a window of its own over everything else. It first fits; the wheel and the buttons make it larger and smaller, dragging moves it. */
+export function Viewer({ src, name }: { src: string; name: string }) {
+  const [scale, setScale] = useState<number | null>(null), close = () => app.set({ viewing: null }); // null: it fits
+  const stage = useRef<HTMLDivElement>(null), img = useRef<HTMLImageElement>(null), held = useRef<{ x: number; y: number } | null>(null);
+  const [now, setNow] = useState(1); // its scale on the screen
+  const still = useRef<{ x: number; y: number; at: [number, number] } | null>(null); // the point of the picture that stays where it is
+  const zoom = (to: (now: number) => number, x?: number, y?: number) => {
+    const box = img.current!.getBoundingClientRect(), room = stage.current!.getBoundingClientRect();
+    x ??= room.left + room.width / 2;
+    y ??= room.top + room.height / 2;
+    const from = box.width / (img.current!.naturalWidth || box.width || 1) || 1;
+    still.current = { x: (x - box.left) / (box.width || 1), y: (y - box.top) / (box.height || 1), at: [x, y] };
+    setScale(Math.min(8, Math.max(0.1, to(from))));
+  };
+  useLayoutEffect(() => {
+    const box = img.current!.getBoundingClientRect(), point = still.current;
+    if (scale !== null && point) {
+      stage.current!.scrollLeft += box.left + point.x * box.width - point.at[0];
+      stage.current!.scrollTop += box.top + point.y * box.height - point.at[1];
+    }
+    setNow(scale ?? (box.width / (img.current!.naturalWidth || box.width || 1) || 1));
+  }, [scale]);
+  useEffect(() => {
+    const turned = (e: WheelEvent) => {
+      e.preventDefault(); // React listens passively, and then the page could scroll
+      zoom((s) => s * Math.exp(-Math.sign(e.deltaY) * Math.min(Math.abs(e.deltaY), 100) / 500), e.clientX, e.clientY);
+    };
+    stage.current!.addEventListener("wheel", turned, { passive: false });
+    return () => stage.current?.removeEventListener("wheel", turned);
+  }, []);
+  const size = scale === null ? undefined : { width: (img.current!.naturalWidth || 300) * scale };
+  return (
+    <Dialog className="viewer" aria-label={name || t`图片`} onClose={close} onClick={(e) => { if (e.target === e.currentTarget || (scale === null && e.target === stage.current)) close(); }}
+      onKeyDown={(e) => {
+        if (e.key === "+" || e.key === "=") zoom((s) => s * 1.25);
+        else if (e.key === "-") zoom((s) => s / 1.25);
+        else if (e.key === "0") setScale(null);
+      }}>
+      <header>
+        <span>{name}</span>
+        <button type="button" className="quiet" aria-label={t`缩小`} title={t`缩小`} onClick={() => zoom((s) => s / 1.25)}><Icon name="minimize" /></button>
+        <button type="button" className="quiet percent" title={t`原始大小`} onClick={() => zoom(() => 1)}>{Math.round(now * 100)}%</button>
+        <button type="button" className="quiet" aria-label={t`放大`} title={t`放大`} onClick={() => zoom((s) => s * 1.25)}><Icon name="plus" /></button>
+        <button type="button" className="quiet" aria-pressed={scale === null} onClick={() => setScale(null)}>{t`适合窗口`}</button>
+        <button type="button" className="quiet" data-first aria-label={t`关闭`} title={t`关闭`} onClick={close}><Icon name="close" /></button>
+      </header>
+      <div ref={stage} className="stage" onDoubleClick={(e) => (scale === null ? zoom(() => (now < 0.95 ? 1 : 2), e.clientX, e.clientY) : setScale(null))}
+        onPointerDown={(e) => { if (e.button === 0 && scale !== null) { held.current = { x: e.clientX, y: e.clientY }; e.currentTarget.setPointerCapture?.(e.pointerId); } }}
+        onPointerMove={(e) => {
+          if (!held.current) return;
+          e.currentTarget.scrollLeft -= e.clientX - held.current.x;
+          e.currentTarget.scrollTop -= e.clientY - held.current.y;
+          held.current = { x: e.clientX, y: e.clientY };
+        }}
+        onPointerUp={() => { held.current = null; }} onPointerCancel={() => { held.current = null; }}>
+        <img ref={img} src={src} alt={name} draggable={false} className={scale === null ? "" : "sized"} style={size}
+          onLoad={() => { const box = img.current!; if (scale === null) setNow(box.getBoundingClientRect().width / (box.naturalWidth || 1) || 1); }} />
+      </div>
+    </Dialog>
+  );
+}
+
+/** A picture that a click opens in the Viewer, or Enter */
+export function Zoomable({ src, name, ...props }: ComponentProps<"img"> & { src: string; name: string }) {
+  const show = () => app.set({ viewing: { src, name } });
+  return <img {...props} src={src} alt={name} title={t`点击放大查看`} tabIndex={0} onClick={show} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); show(); } }} />;
+}
+
 /** A button with a menu above or below it. Arrow keys move, Escape closes. */
 export function useMenu(open: boolean, close: () => void) {
   const ref = useRef<HTMLDivElement>(null);
@@ -131,8 +199,9 @@ function Picture({ session, file }: { session: string; file: Attachment }) {
     });
     return () => { here = false; };
   }, [key]);
+  const show = () => { if (img.current?.src) app.set({ viewing: { src: img.current.src, name: file.name } }); };
   return (
-    <button ref={button} type="button" className="picture" title={file.name} onClick={(e) => e.currentTarget.classList.toggle("large")}>
+    <button ref={button} type="button" className="picture" title={t`点击放大查看`} onClick={show}>
       <img ref={img} alt={file.name} /><span>{file.name}</span>
     </button>
   );

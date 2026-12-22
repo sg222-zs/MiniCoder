@@ -12,7 +12,8 @@ const SWITCHES: [Exclude<keyof SettingValues, "mode" | "max_context" | "efforts"
   ["web", "联网", "在后台读取公开网页，访问新网站时遵循权限设置"],
   ["browser", "浏览器", "用电脑上的 Chrome 或 Edge 打开和操作网页，适合检查你正在做的网站。登录状态和你平时的浏览器分开，外部网站先问你"],
   ["browser_check", "改完自动检查网页", "改了代码以后重新加载打开着的本机网页，有新的报错就让它接着修"],
-
+  ["computer", "操作桌面程序", "看到并操作电脑上的其他程序，在后台进行，不占用你的鼠标。每个程序第一次用都先问你。支持 Windows 和 Linux 的 X11 桌面"],
+  ["computer_guard", "操作时不让窗口抢到前面", "只有这台电脑关掉了 Windows 的前台保护时才起作用：操作期间临时打开它，做完就恢复，不写进系统设置。不开的话，你打的字可能进错窗口"],
   ["memory", "记住我的偏好", "记住你的习惯和要求，所有项目都会用上。项目自己的约定在项目设置里打开"],
   ["skills", "技能", "做法固定的任务按步骤来，比如 /commit 和 /init。也使用 ~/.minicoder/skills 和项目里的技能"],
   ["background", "后台命令", "长时间的命令放到后台，不占住对话"],
@@ -89,7 +90,7 @@ export function Settings() {
               <Choice label={t`浏览器打开方式`} value={values.browser_window ? "external" : "internal"} disabled={Boolean(fixed.browser_window)}
                 options={[["internal", t`内部打开`], ["external", t`外部打开`]]} onChoose={(mode) => save({ browser_window: mode === "external" })} />
             </Field>
-            {SWITCHES.filter(([name]) => !name.startsWith("browser_") || values.browser).map(([name, label, text]) => (
+            {SWITCHES.filter(([name]) => (!name.startsWith("browser_") || values.browser) && (name !== "computer_guard" || (values.computer && /Windows/.test(navigator.userAgent)))).map(([name, label, text]) => (
               <label key={name} className="switch">
                 <span>{t(label)}<small>{from(name) ?? t(text)}</small></span>
                 <input type="checkbox" role="switch" checked={Boolean(values[name])} disabled={Boolean(fixed[name])} onChange={(e) => save({ [name]: e.target.checked })} />

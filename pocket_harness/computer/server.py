@@ -1,0 +1,305 @@
+"""The process that has the desktop, see helper.py: nothing else imports this, since x11.py and win32.py each work on one system only."""
+
+import base64
+import hashlib
+import json
+import os
+import queue
+import sys
+import threading
+import time
+import zlib
+from concurrent.futures import ThreadPoolExecutor
+
+from . import ComputerError
+from .helper import find_program
+from .pictures import around, enlarged, news, png, replaced, ring
+
+if WINDOWS := sys.platform == "win32":
+    from .uia import Elements
+    from .win32 import Desktop
+else:
+    from .elements import Elements
+    from .x11 import Desktop
+
+IDLE = 40  # seconds without an action, then see rest()
+FORGET = 600  # and then park(): the conversation is over, or left alone
+OPENING = 12  # seconds for a program to show its window
+
+
+class Computer:
+    """The methods. x and y go from 0 to 1000 across and down the last picture of the window: models find a place much
+    better that way than in pixels (tried with deepseek-v4.1-flash: off by some 10 pixels, not by 100)."""
+
+    def __init__(self):
+        self.desktop = Desktop()
+        self._elements = None
+        self._pool = ThreadPoolExecutor(1)
+        self._shown: dict[int, tuple[int, int, bytes, bytes]] = {}  # window -> its last picture: width, height, a hash, and itself, packed
+        self._warned: set[int] = set()  # windows where the last action was held back, see _outdated()
+        self._views: dict[int, tuple[int, int, int, int]] = {}  # window -> what its last picture showed, from the window's corner
+
+    @property
+    def elements(self):
+        if self._elements is None:
+            self._elements = Elements()
+        return self._elements
+
+    def windows(self) -> dict:
+        return {"windows": [w._asdict() for w in self.desktop.windows()], "active": self.desktop.active()}
+
+    def above(self, pid: int) -> list[int]:
+        """For Windows: the processes that have started this one"""
+        return self.desktop.above(pid)
+
+    def look(self, window: int, x: int | None = None, y: int | None = None) -> dict:
+        """x, y: this place also enlarged."""
+        self.desktop.clicked = None
+        return self._seen(self.desktop.show(self.desktop.window(window)), self.desktop.windows(), (x, y) if x is not None and y is not None else None)
+
+    def _seen(self, window, before, closer=None) -> dict:
+        """What there is to see now. before: the windows there were, to tell which have opened. closer: a place to show enlarged.
+        Without it that is done with the place of a click that missed, and with what an action has changed."""
+        now = self.desktop.windows()
+        window = next((w for w in now if w.id == window.id), window)
+        new = [w._asdict() for w in now if w.id not in {b.id for b in before}]
+        if window not in now:
+            return {"window": window._asdict(), "closed": True, "new": new, "elements": []}
+        reading = self._names(window)
+        pixels, (left, top, width, height) = self.desktop.picture(window)
+        old, now_shown = self._shown.get(window.id), (width, height, hashlib.blake2b(pixels).digest())
+        same, part = old is not None and old[:3] == now_shown, None
+        if closer:
+            part = around(min(max(closer[0], 0), 1000) * width // 1000, min(max(closer[1], 0), 1000) * height // 1000, width, height)
+        elif old and not same and old[:2] == (width, height) and width * height > 600_000:
+            part = news(zlib.decompress(old[3]), pixels, width, height)
+        if not same:
+            self._shown[window.id] = *now_shown, zlib.compress(pixels, 1)
+        if self.desktop.clicked:
+            place = self.desktop.clicked[0] - left, self.desktop.clicked[1] - top
+            ring(pixels, width, height, *place)
+            part = around(*place, width, height) if same else part
+        near = {} if part is None else {
+            "near": base64.b64encode(enlarged(pixels, width, part)).decode(),
+            "near_at": [round(part[0] * 1000 / width), round((part[0] + part[2]) * 1000 / width), round(part[1] * 1000 / height), round((part[1] + part[3]) * 1000 / height)]}
+        self._views[window.id] = left - window.box[0], top - window.box[1], width, height
+        for e in (elements := reading()):
+            x, y, w, h = e.pop("box")
+            e["at"] = [round((x + w / 2 - left) * 1000 / width), round((y + h / 2 - top) * 1000 / height)]
+        return {"window": window._asdict(), "closed": False, "jumps": not self.desktop.keeps_front(), "same": same, "size": [width, height], "new": new, "elements": elements, "png": base64.b64encode(png(pixels, width, height)).decode(),
+                **near}
+
+    def _names(self, window):
+        """A function that gives the elements. On Windows they are read while we see to the picture: most of that time is the program's."""
+        def look() -> list[dict]:
+            try:
+                return self.elements.look(window)
+            except OSError:
+                return []  # no library for it
+
+        return self._pool.submit(look).result if WINDOWS else look
+
+    def _point(self, window, x, y) -> tuple[int, int]:
+        if window.id not in self._views:
+            raise ComputerError("x and y are places in the picture of the window, and there is none yet: action=look")
+        if not (0 <= x <= 1000 and 0 <= y <= 1000):
+            raise ComputerError("x and y go from 0 to 1000 across and down the window")
+        left, top, width, height = self._views[window.id]
+        return window.box[0] + left + min(round(x * width / 1000), width - 1), window.box[1] + top + min(round(y * height / 1000), height - 1)
+
+    def _place(self, window, ref) -> tuple[int, int] | None:
+        """The middle of an element. None if it is not in sight."""
+        node = self.elements.find(ref)
+        if node is None:
+            raise ComputerError(f"there is no element {ref}. Refs come from action=look")
+        box = self.elements.box(node)
+        if box is None:
+            return None
+        x, y = box[0] + box[2] // 2, box[1] + box[3] // 2
+        _, _, width, height = self.desktop.window(window.id).box
+        inside = window.box[0] <= x < window.box[0] + width and window.box[1] <= y < window.box[1] + height
+        return (x, y) if inside or self.desktop._popups(window) else None
+
+    def act(self, window: int, wait: int = 0, **step) -> dict:
+        d = self.desktop
+        before = d.windows()
+        target = d.show(d.window(window))
+        if self._outdated(target, step):
+            return {**self._seen(target, before), "outdated": True}
+        self._do(target, **step)
+        waited = {"waited": self._changes(target, wait)} if wait else {}
+        return {**self._seen(target, before), **waited}
+
+    def steps(self, window: int, steps: list[dict], takeover: bool = False) -> dict:
+        """Several actions, all planned from the last picture, and one picture at the end. It stops when that plan cannot hold any more: something
+        failed, or a window has opened or closed. Tells how far it got, and which steps nothing was to be seen of."""
+        d = self.desktop
+        before = d.windows()
+        target, known, done, unseen, why = d.show(d.window(window)), {w.id for w in before}, 0, [], ""
+        if self._outdated(target, steps[0]):
+            return {**self._seen(target, before), "outdated": True}
+        for step in steps:
+            wait = step.pop("wait", 0)
+            try:
+                if step["action"] == "wait":
+                    self._changes(target, step["count"])
+                else:
+                    self._do(target, **step, takeover=takeover)
+                    if not d.changed:
+                        unseen.append(done + 1)
+                    if wait:
+                        self._changes(target, wait)
+            except ComputerError as e:
+                why = str(e)
+                break
+            done += 1
+            if {w.id for w in d.windows()} != known:
+                why = "a window has opened or closed"
+                break
+        return {**self._seen(target, before), "done": done, "of": len(steps), "unseen": unseen, "why": why if done < len(steps) else ""}
+
+    def _outdated(self, window, step: dict) -> bool:
+        """Has the place that the model points at changed since the picture it knows? The user had a look at the window, and with that a menu has
+        closed: the click would go to what is behind it. Only once in a row, or what always moves, like a video, could never be clicked."""
+        old, d = self._shown.get(window.id), self.desktop
+        if step.get("x") is None or step.get("ref") or not old or window.id in self._warned:
+            self._warned.discard(window.id)
+            return False
+        x, y = self._point(window, step["x"], step["y"])
+        pixels, (left, top, width, height) = d.picture(window)
+        if old[:2] == (width, height) and not replaced(zlib.decompress(old[3]), pixels, width, height, x - left, y - top):
+            return False
+        d.clicked = None
+        self._warned.add(window.id)
+        return True
+
+    def _do(self, target, action: str, ref=None, x=None, y=None, to_x=None, to_y=None, text="", button="left", count=1, direction="down",
+            takeover=False, submit=False) -> None:
+        d = self.desktop
+        d.clicked = None
+        if WINDOWS and action == "click" and not (ref or takeover) and button == "left" and count == 1 and d.ignores(target):
+            ref = self.elements.at(*self._point(target, x, y), "press")  # it takes no click there, but what is at this place can be pressed by name
+        # what works by name needs no event at all
+        quiet = ref is not None and not takeover and (action == "click" and button == "left" and count == 1 or action == "type")
+        if not quiet and not (WINDOWS and action == "scroll"):
+            self._takes_events(target, takeover)
+        with d.acting(target, takeover):
+            if action == "click":
+                self._click(target, ref, x, y, button, count, quiet)
+            elif action == "type":
+                self._type(target, ref, x, y, text)
+                if submit:
+                    self._takes_events(target, takeover)
+                    d.key(target, "Return")
+            elif action == "key":
+                for chord in text.split():
+                    d.key(target, chord)
+            elif action == "scroll":
+                place = self._place(target, ref) if ref else self._point(target, x, y) if x is not None else None
+                left, top, width, height = target.box
+                place = place or (left + width // 2, top + height // 2)
+                if takeover or not d.ignores(target) or not ((ref := self.elements.at(*place, "scroll")) and self.elements.scroll(ref, direction, count)):
+                    d.scroll(target, *place, direction, count)
+            elif action == "hover":
+                d.hover(target, *(self._place(target, ref) if ref else self._point(target, x, y)) or (0, 0))
+            elif action == "drag":
+                d.drag(target, self._point(target, x, y), self._point(target, to_x, to_y))
+
+    def _takes_events(self, window, takeover: bool) -> None:
+        if not takeover and (toolkit := self.desktop.ignores(window)):
+            raise ComputerError(f"This window of {window.app} is made with {toolkit}, which only takes the real mouse and keyboard. "
+                                "Click and type on its refs, which works in the background, or use takeover=true")
+
+    def _click(self, window, ref, x, y, button, count, quiet) -> None:
+        d = self.desktop
+        if ref is None:
+            d.click(window, *self._point(window, x, y), button, count)
+            return
+        place = self._place(window, ref)
+        if quiet and self.elements.press(ref):
+            d.clicked = place
+            return
+        self._takes_events(window, d.takeover)
+        if place is None:
+            raise ComputerError(f"{ref} is not in sight: scroll to it first")
+        d.click(window, *place, button, count)
+
+    def _type(self, window, ref, x, y, text) -> None:
+        """With a place: into the field there, instead of what it holds."""
+        d = self.desktop
+        if ref is None and x is None:
+            d.write(window, text)
+            return
+        if WINDOWS and ref is None and not d.takeover:
+            ref = self.elements.at(*self._point(window, x, y), "type")
+        typed = WINDOWS and d.toolkit(window) and d.keeps_front()  # then letters are better: pages notice them, not always what is filled in by name
+        if ref is not None and not d.takeover and self.elements.find(ref) and not typed and self.elements.fill(ref, text):
+            return
+        self._click(window, ref, x, y, "left", 1, False)
+        time.sleep(0.05)
+        d.write(window, text, instead=not (ref and not d.takeover and self.elements.mark(ref)))
+
+    def wait(self, window: int, count: int = 15) -> dict:
+        """Until the window has changed and is still again, for an answer that comes bit by bit."""
+        d = self.desktop
+        d.clicked = None
+        before, target = d.windows(), d.show(d.window(window))
+        return {"waited": self._changes(target, count), **self._seen(target, before)}
+
+    def _changes(self, window, most: int) -> bool:
+        return self.desktop.settled(window, still=1.5, most=most, after_change=True)
+
+    def open(self, name: str) -> dict:
+        """A program of the menu: its window, if it has one, or it is started, behind what the user has in front."""
+        entry = find_program(name)
+        d = self.desktop
+        d.clicked = None
+        before, active = d.windows(), d.active()
+        if there := [w for w in before if d.of(w, entry)]:
+            return {**self._seen(d.show(there[-1]), before), "was_open": True}
+        known, end, new = {w.id for w in before}, time.monotonic() + OPENING, []
+        d.start(entry)
+        while not new and time.monotonic() < end:
+            time.sleep(0.02)
+            new = [w for w in d.windows() if w.id not in known]
+        if not new:
+            raise ComputerError(f"{entry['name']} was started, and no window came within {OPENING} seconds. action=apps shows what is open")
+        d.give_back(active)
+        d.loaded(new[-1], most=10, active=active)
+        new = [w for w in d.windows() if w.id not in known] or new
+        return self._seen(new[-1], before) | {"new": [w._asdict() for w in new[:-1]]}
+
+
+def serve() -> None:
+    answers = os.fdopen(os.dup(1), "w", encoding="utf-8")
+    os.dup2(2, 1)  # a library that prints must not end up in the answers
+    computer, lines = None, queue.Queue()
+
+    def read() -> None:
+        for line in sys.stdin:
+            lines.put(line)
+        lines.put("")
+
+    threading.Thread(target=read, daemon=True).start()
+    while True:
+        idle, line = 0, None
+        while line is None:
+            try:
+                line = lines.get(timeout=IDLE)
+            except queue.Empty:
+                idle += IDLE
+                if computer is not None:
+                    computer.desktop.rest() if idle < FORGET else computer.desktop.park()
+        if not line:
+            break
+        request = json.loads(line)
+        try:
+            computer = computer or Computer()
+            answer = {"result": getattr(computer, request.pop("method"))(**request)}
+        except ComputerError as e:
+            answer = {"error": str(e)}
+        except Exception as e:  # noqa: BLE001 -- the answer has to come, whatever it is
+            answer = {"error": f"{type(e).__name__}: {e}"}
+        print(json.dumps(answer), file=answers, flush=True)
+    if computer is not None:
+        computer.desktop.park()

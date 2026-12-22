@@ -7,7 +7,7 @@ const KINDS: Record<string, [string, string]> = {
   md: ["M↓", "blue"], js: ["JS", "yellow"], mjs: ["JS", "yellow"], jsx: ["JS", "yellow"], ts: ["TS", "blue"], tsx: ["TS", "blue"], py: ["PY", "green"],
   html: ["<>", "orange"], vue: ["V", "green"], css: ["#", "blue"], json: ["{}", "yellow"], yml: ["Y", "red"], yaml: ["Y", "red"], toml: ["T", "orange"],
   rs: ["RS", "orange"], go: ["GO", "blue"], java: ["J", "red"], c: ["C", "blue"], h: ["H", "blue"], cpp: ["C+", "blue"], sh: ["$", "green"], sql: ["SQL", "blue"],
-  pdf: ["PDF", "red"], docx: ["W", "blue"], xlsx: ["X", "green"], csv: ["CSV", "green"],
+  pdf: ["PDF", "red"], docx: ["W", "blue"], xlsx: ["X", "green"], pptx: ["P", "orange"], ipynb: ["NB", "orange"], csv: ["CSV", "green"],
 };
 
 /** What kind of file it is, at a glance */

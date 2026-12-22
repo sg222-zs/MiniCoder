@@ -1,4 +1,5 @@
-"""MCP over Streamable HTTP; calls are never replayed and timeouts are cancelled."""
+"""MCP over Streamable HTTP; calls are never replayed and timeouts are cancelled.
+Only connecting is tried again: remote servers now and then drop a connection as it is made."""
 
 import http.client
 import json
@@ -7,7 +8,8 @@ from urllib.parse import urlsplit
 
 from .mcp import CANCEL_TIMEOUT, INIT_TIMEOUT, PROTOCOL_VERSION, MCPClient, MCPError, log
 
-_RESPONSE_LIMIT = 4 * 1024 * 1024
+_RESPONSE_LIMIT = 8 * 1024 * 1024  # room for the largest picture (attachments.MAX_IMAGE) in base64
+CONNECT_AGAIN = (1, 3)  # seconds before the next try, if the connection breaks while a server is connected
 _RESERVED_HEADERS = {"accept", "content-type", "mcp-session-id", "mcp-protocol-version"}
 
 
@@ -37,16 +39,20 @@ class HTTPMCPClient(MCPClient):
         super().__init__(name, "")
 
     def _start(self):
-        with self._cond:
-            self._generation = object()
-            self._session_id = None
-            self._protocol_version = None
-            self._dead = None
-        try:
-            self._initialize()
-        except BaseException:
-            self.close()
-            raise
+        for pause in (*CONNECT_AGAIN, None):
+            with self._cond:
+                self._generation = object()
+                self._session_id = None
+                self._protocol_version = None
+                self._dead = None
+            try:
+                return self._initialize()
+            except BaseException as e:
+                self.close()
+                broken = isinstance(e, MCPError) and isinstance(e.__cause__, (OSError, http.client.HTTPException))
+                if pause is None or not broken or isinstance(e.__cause__, TimeoutError):  # that has been long enough
+                    raise
+            time.sleep(pause)
 
     def _request(self, method: str, params: dict, timeout: float) -> dict:
         with self._cond:
@@ -160,7 +166,7 @@ class HTTPMCPClient(MCPClient):
             self._dead = MCPError(f"MCP server {self.name!r} closed")
         if session is None:
             return
-        conn, path = self._connection(INIT_TIMEOUT)
+        conn, path = self._connection(CANCEL_TIMEOUT)
         try:
             conn.request("DELETE", path, headers=headers)
             with conn.getresponse():
@@ -174,7 +180,7 @@ class HTTPMCPClient(MCPClient):
 def _chunks(response, deadline):
     total = 0
     if response.length is not None and response.length > _RESPONSE_LIMIT:
-        raise MCPError("MCP HTTP response exceeds the 4 MiB limit")
+        raise MCPError("MCP HTTP response exceeds the 8 MiB limit")
     while not response.isclosed():
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -187,7 +193,7 @@ def _chunks(response, deadline):
             break
         total += len(chunk)
         if total > _RESPONSE_LIMIT:
-            raise MCPError("MCP HTTP response exceeds the 4 MiB limit")
+            raise MCPError("MCP HTTP response exceeds the 8 MiB limit")
         yield chunk
 
 

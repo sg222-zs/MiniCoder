@@ -3,7 +3,7 @@ import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, 
 import { parse, parseFileRef, type Alert, type Block, type Inline } from "../markdown.ts";
 import { renderMermaid } from "../mermaid.ts";
 import { app, type Prefs } from "../store.ts";
-import { Icon, useCopied, usePicture } from "./bits.tsx";
+import { Icon, useCopied, usePicture, Zoomable } from "./bits.tsx";
 import { Colored } from "./Colored.tsx";
 import { Diff } from "./Diff.tsx";
 import { FileLink, useFinder } from "./FileName.tsx";
@@ -218,7 +218,7 @@ function Name({ text }: { text: string }) {
 function Shown({ path, caption }: { path: string; caption: string }) {
   const url = usePicture(path);
   if (url === null) return <FileLink path={path}>{caption || path}</FileLink>;
-  return <span className="shown-picture">{url ? <img src={url} alt={caption} onClick={(e) => e.currentTarget.classList.toggle("full")} title={t`点一下放大或还原`} /> : <span className="working">{t`正在打开图片…`}</span>}{caption && <small>{caption}</small>}</span>;
+  return <span className="shown-picture">{url ? <Zoomable src={url} name={caption} /> : <span className="working">{t`正在打开图片…`}</span>}{caption && <small>{caption}</small>}</span>;
 }
 
 const SWATCHES: Record<Prefs["tint"], { dark: string; light: string }> = {
@@ -311,7 +311,7 @@ function Drawing({ text, source, language = "svg" }: { text: string; source?: st
     <Frame className={`drawing ${language === "mermaid" ? "mermaid" : "svg"}`} name={language} text={raw}
       actions={<button type="button" className="quiet" onClick={() => setCode(true)}>{t`看代码`}</button>}>
       <div className="canvas">
-        <img src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`} alt={t`示意图`} onClick={(e) => e.currentTarget.classList.toggle("full")} title={t`点一下放大或还原`} onError={() => setBroken(true)} />
+        <Zoomable src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`} name={t`示意图`} onError={() => setBroken(true)} />
       </div>
     </Frame>
   );
@@ -337,7 +337,7 @@ function DiffCode({ text, language }: { text: string; language: string }) {
 
 const COLLAPSE_LINES = 30;
 
-function Code({ text, language, extra }: { text: string; language: string; extra?: ReactNode }) {
+export function Code({ text, language, extra }: { text: string; language: string; extra?: ReactNode }) {
   const [wrap, setWrap] = useState(false), [collapsed, setCollapsed] = useState(false);
   const count = useMemo(() => (text ? text.split("\n").length : 0), [text]);
   const long = count > COLLAPSE_LINES;

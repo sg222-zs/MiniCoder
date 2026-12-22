@@ -15,7 +15,7 @@ from pathlib import Path
 
 from ..webpage import host_of, is_local
 from .chrome import BrowserError, Chrome
-from .servers import MAX_LOG, Servers
+from .servers import MAX_LOG, Servers, listens, port_of
 from .tab import Tab
 
 METHODS = ("open", "read", "act", "screenshot", "console", "check")
@@ -39,6 +39,7 @@ class Shelf:
         self.downloaded: list[str] = []  # where the files are that the user has downloaded, the latest last
         self.done = threading.Event()
         self.stopped = False  # the turn was stopped while it waited
+        self.ended: int | None = None  # the port of the server that the model has stopped itself
 
     def list(self) -> str:
         return "\n".join(f"{n}: {t._hide(t.url)[:200]}" for n, t in self.tabs.items())
@@ -198,16 +199,25 @@ class Browser:
             shelf.done.set()
 
     def _own_page(self, owner: str) -> Tab | None:
-        """A page of this computer, if one is open: the one in front, or any."""
+        """A page of this computer, if one is open: the one in front, or any. Not one whose server
+        the model has stopped: that it does not load is no error. After a crash it is one."""
         shelf = self._shelves.get(owner)
         tabs = sorted(shelf.tabs.values(), key=lambda t: t.number != shelf.front) if shelf is not None else []
-        return next((t for t in tabs if is_local(host_of(t.url))), None)
+        ended = shelf.ended if shelf is not None and shelf.ended and not listens(shelf.ended) else None
+        return next((t for t in tabs if is_local(host_of(t.url)) and (ended is None or port_of(t.url) != ended)), None)
 
     def _server(self, owner: str, method: str, arguments: dict) -> dict:
+        """What the model does with the server. The user's own buttons do not come through here."""
+        shelf = self._shelves.get(owner)
         if method == "start":
+            if shelf is not None:
+                shelf.ended = None  # if it does not start again, that is an error
             server = self.servers.start(owner, **arguments)
             return {**server.state(), "log": server.tail(15)}
         if method == "stop":
+            server = self.servers.get(owner)
+            if shelf is not None and server is not None and server.running and server.url:
+                shelf.ended = port_of(server.url)
             return {"stopped": self.servers.stop(owner)}
         server = self.servers.get(owner)
         if server is None:
@@ -282,6 +292,7 @@ class Browser:
         tab = Tab(self._chrome, target, session, self._changed, shelf.refs, lambda *args: self._window(owner, tab, *args))
         tab.context, tab.manual = context, shelf.manual
         tab.confirm = lambda reason: self._approve(owner, tab, reason)
+        tab.files = lambda: self._folder(owner)
         tab.number = number or next(shelf.numbers)
         shelf.tabs[tab.number] = tab
         if not popup:

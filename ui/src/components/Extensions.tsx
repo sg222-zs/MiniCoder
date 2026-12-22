@@ -5,14 +5,20 @@ import { useEffect, useState } from "react";
 import type { McpConfig, McpSpec, McpStatus, Skill, SkippedSkill } from "../protocol.ts";
 import { app, NEW, useApp } from "../store.ts";
 import { Icon } from "./bits.tsx";
+import { ImportSkills } from "./ImportSkills.tsx";
 import { SKILLS as BUILTIN } from "./Suggest.tsx";
 
-type Attempt = (action: () => Promise<void>) => Promise<void>;
+export type Attempt = (action: () => Promise<void>) => Promise<void>;
 
-/** Remote ones: nothing to install. token: what the user has to fill in before it works */
+/** Remote ones: nothing to install. token: what the user has to fill in before it works. The others need no
+ * account; each was tried with a real call (2026-12-22) */
 const RECOMMENDED: { name: string; text: string; spec: McpSpec; token?: string }[] = [
   { name: "deepwiki", text: "读公开 GitHub 仓库的文档和代码结构，免费，不用注册", spec: { url: "https://mcp.deepwiki.com/mcp" } },
   { name: "context7", text: "各种库和框架的最新文档，避免用过时的写法。可以不填 key", spec: { url: "https://mcp.context7.com/mcp" } },
+  { name: "exa", text: "搜索网页和读网页，免费额度有限，不用注册", spec: { url: "https://mcp.exa.ai/mcp" } },
+  { name: "microsoft-learn", text: "微软官方文档和示例代码：Windows、.NET、Azure、TypeScript 等，不用注册", spec: { url: "https://learn.microsoft.com/api/mcp" } },
+  { name: "huggingface", text: "查 Hugging Face 上的模型、数据集和论文，不用注册", spec: { url: "https://huggingface.co/mcp" } },
+  { name: "cloudflare-docs", text: "Cloudflare 官方文档：Workers、Pages、R2 等，不用注册", spec: { url: "https://docs.mcp.cloudflare.com/mcp" } },
   { name: "github", text: "GitHub 官方：issue、PR、代码搜索。要一个个人访问令牌", spec: { url: "https://api.githubcopilot.com/mcp/", headers: { Authorization: "Bearer " } }, token: "Authorization" },
 ];
 
@@ -209,7 +215,7 @@ function ServerForm({ form: start, onSave, onCancel }: { form: Form; onSave: (na
 const SOURCES: Record<Skill["source"], string> = { builtin: "内置", user: "你的", project: "项目" };
 
 export function Skills({ attempt, on }: { attempt: Attempt; on: boolean }) {
-  const project = useApp(() => app.project());
+  const project = useApp(() => app.project()), [importing, setImporting] = useState(false);
   const [found, setFound] = useState<Skill[] | null>(null), [skipped, setSkipped] = useState<SkippedSkill[]>([]);
   const load = () => void attempt(async () => {
     const where = project ? { project } : {};
@@ -236,8 +242,10 @@ export function Skills({ attempt, on }: { attempt: Attempt; on: boolean }) {
       {!on && <p className="status">{t`技能现在整体关着，在“行为”里打开。`}</p>}
       <div className="row actions">
         <button type="button" onClick={() => void create()}><Icon name="plus" />{t`新建技能`}</button>
+        <button type="button" className="quiet" aria-expanded={importing} onClick={() => setImporting(!importing)}>{t`导入技能`}</button>
         <small>{t`也读 ~/.minicoder/skills、~/.agents/skills，以及项目里的 .minicoder/skills、.agents/skills`}</small>
       </div>
+      {importing && <ImportSkills attempt={attempt} why={why} onClose={(busy) => { setImporting(false); if (busy !== undefined) { saved(busy); load(); } }} />}
       <ul className="skills">
         {found.map((skill) => (
           <li key={skill.name}>
@@ -274,7 +282,7 @@ export function Skills({ attempt, on }: { attempt: Attempt; on: boolean }) {
 }
 
 /** The folder of a SKILL.md, which is what the user named it */
-const folderOf = (path: string) => path.split(/[\\/]/).slice(-2, -1)[0] ?? path;
+export const folderOf = (path: string) => path.split(/[\\/]/).slice(-2, -1)[0] ?? path;
 
 const OWNERS: Record<Skill["source"], string> = { builtin: "内置的", user: "你自己的", project: "项目里的" };
 
@@ -282,6 +290,7 @@ const OWNERS: Record<Skill["source"], string> = { builtin: "内置的", user: "�
 function why(one: SkippedSkill): string {
   switch (one.reason) {
     case "unreadable": return t`读不出来：没有权限，或者不是 UTF-8 编码。`;
+    case "too_much": return t`文件太多或太大，超过 500 个或 20 MB。`;
     case "too_large": return t`文件太大，超过 256 KB。`;
     case "bad_name": return t`名字“${one.name ?? ""}”不合法：只能用小写字母、数字、.、- 和 _，以字母或数字开头。`;
     case "no_description": return t`缺少 description，模型不知道什么时候用它。`;

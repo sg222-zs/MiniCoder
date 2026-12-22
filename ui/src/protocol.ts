@@ -208,6 +208,11 @@ export interface ApprovalRequest {
   /** browser_act: where, and on what. Its arguments have only a ref */
   page?: string;
   element?: string;
+  /** computer: the program, its window. sensitive: it asks every time. takeover: with the user's own mouse */
+  app?: string;
+  window_title?: string;
+  sensitive?: boolean;
+  takeover?: boolean;
 }
 
 export type EventType = keyof Events;
@@ -342,7 +347,7 @@ export interface Worktree {
 export interface SettingValues {
   search?: string;
   mode: "review" | "auto";
-  web: boolean; memory: boolean; skills: boolean; background: boolean; code_search: boolean; browser: boolean; browser_check: boolean; browser_window: boolean;
+  web: boolean; memory: boolean; skills: boolean; background: boolean; code_search: boolean; browser: boolean; browser_check: boolean; browser_window: boolean; computer: boolean; computer_guard: boolean;
   /** tokens. Or what the model takes, if that is less */
   max_context: number;
   /** what was chosen last for a model, for the next conversation with it */
@@ -411,8 +416,13 @@ export interface Skill { name: string; description: string; source: "builtin" | 
 /** A SKILL.md that is not used, and why (U6f). shadowed: one of the same name from `by` wins */
 export interface SkippedSkill {
   path: string; source: Skill["source"]; name?: string; by?: Skill["source"]; by_path?: string;
-  reason: "unreadable" | "too_large" | "bad_name" | "no_description" | "outside_project" | "shadowed";
+  reason: "unreadable" | "too_large" | "bad_name" | "no_description" | "outside_project" | "shadowed" | "too_much";
 }
+
+/** What could be imported (pocket_harness/host/skillimport.py). text: all of its SKILL.md. path: of the copy.
+ * taken: there is one of this name. One of the user's own has to go first, a built-in one gives way */
+export interface FoundSkill { name: string; description: string; by_model: boolean; path: string; taken: "user" | "builtin" | null; text: string; files: { path: string; size: number }[] }
+export interface FoundSkills { look: string; skills: FoundSkill[]; skipped: SkippedSkill[] }
 
 /** What an engine has made of an MCP server. tokens: about what a tool's description costs in every request */
 export interface McpStatus {
@@ -436,7 +446,17 @@ export interface McpConfig {
 export interface Probe { endpoint: string; models: string[]; ms: number }
 
 /** A file of the project. Without text there is a problem */
-export interface Shown { path: string; name: string; size: number; text: string | null; problem: "large" | "binary" | null }
+export interface Shown {
+  path: string; name: string; size: number; text: string | null; problem: "large" | "binary" | "unreadable" | null;
+  /** why it is unreadable */
+  reason?: string;
+  /** what is in a PDF, a Word or a PowerPoint file. more: not all of it is here */
+  document?: { parts: { label: string; text?: string; markdown?: string; }[]; more: boolean };
+}
+
+/** Some rows of a table. next: where to go on, null at the end. stamp: of this version of the file. from: 0 if this is
+ * its beginning, also when the file has changed since the page before. wide: it has more columns than are here */
+export interface TablePage { rows: string[][]; next: number | null; from: number; stamp: string; sheets: string[]; sheet: string | null; wide: boolean }
 
 export interface Document { path: string; text: string }
 
@@ -472,12 +492,17 @@ export interface Methods {
   branch: [{ session_id: string }, string | null];
   project_branch: [{ project: string }, string | null];
   show_file: [{ session_id: string; path: string }, Shown];
+  read_table: [{ session_id: string; path: string; sheet?: string; at?: number; stamp?: string }, TablePage];
+  /** what was typed as an address: a file of the project, and its url if the browser shows it. null: neither, so it is on the web */
+  locate: [{ session_id: string; typed: string }, { file: string; url: string | null } | null];
   /** of the project, or by its name one that belongs to the conversation. A data: URL */
   show_picture: [{ session_id: string; path: string }, string];
   /** in the folder of the conversation, or of a project */
   find_files: [{ query: string; session_id?: string; project?: string }, string[]];
   /** on: send pictures, of a page with this size */
   browser_watch: [{ session_id: string; on: boolean; tab: number; width?: number; height?: number; scale?: number }, null];
+  /** how wide what is on the page is, in its own pixels */
+  browser_extent: [{ session_id: string; tab: number }, number];
   /** tab, to open an address: also 0, a new one, or none, where it is open already or a new one */
   browser_go: [{ session_id: string; action: "open" | "back" | "forward" | "reload" | "stop"; url?: string; tab?: number }, null];
   browser_show: [{ session_id: string; tab: number }, null];
@@ -513,6 +538,10 @@ export interface Methods {
   set_skill: [{ name: string; enabled: boolean }, { busy: number }];
   new_skill: [{ name: string }, { path: string }];
   delete_skill: [{ name: string }, { busy: number }];
+  /** of a GitHub repository. What is installed is what was shown: a copy, kept until the next look */
+  skills_online: [{ address: string }, FoundSkills];
+  install_skills: [{ look: string; names: string[] }, { busy: number }];
+  forget_skills: [object, null];
   /** answers once the server does, and its page is open */
   server_start: [{ session_id: string; name: string; agreed?: boolean }, { command: string; url: string | null; running: boolean }];
   server_log: [{ session_id: string }, string];

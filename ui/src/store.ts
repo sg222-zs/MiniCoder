@@ -45,7 +45,10 @@ export interface Prefs {
   sidebar: boolean;
   overview: boolean;
   /** pages in the browser are as wide as on a desktop, and made smaller */
-  desktopPage: boolean;
+  /** a page in the panel is as wide as the panel, or as on a desktop or a phone */
+  pageSize: "fit" | "desktop" | "phone";
+  /** the line that says that the model may not use the browser yet */
+  browserHint: boolean;
   /** of the text, in px */
   size: number;
   /** names of fonts on this computer. "": ours */
@@ -132,6 +135,8 @@ export interface State {
   back: string[];
   forward: string[];
   dialog: "settings" | null;
+  /** the picture that is shown large */
+  viewing: { src: string; name: string } | null;
   page: SettingsPage;
   /** ID of the provider whose form is open on the settings page, NEW, or null */
   editing: string | null;
@@ -152,11 +157,12 @@ export interface State {
   prefs: Prefs;
 }
 
-const PREFS: Prefs = { theme: "dark", steps: "grouped", notifyDone: true, sidebar: true, overview: true, desktopPage: false, size: 15, font: "", mono: "", fontStyle: "sans", contrast: "normal", language: "zh", tint: "graphite", sidebarWidth: WIDTHS.sidebarWidth.usual, panelWidth: WIDTHS.panelWidth.usual };
+const PREFS: Prefs = { theme: "dark", steps: "grouped", notifyDone: true, sidebar: true, overview: true, pageSize: "fit", browserHint: true, size: 15, font: "", mono: "", fontStyle: "sans", contrast: "normal", language: "zh", tint: "graphite", sidebarWidth: WIDTHS.sidebarWidth.usual, panelWidth: WIDTHS.panelWidth.usual };
 
 function storedPrefs(): Prefs {
   try {
-    return { ...PREFS, ...JSON.parse(localStorage.getItem("prefs") ?? "{}") };
+    const { desktopPage, ...stored } = JSON.parse(localStorage.getItem("prefs") ?? "{}"); // what it was called before
+    return { ...PREFS, ...(desktopPage && { pageSize: "desktop" }), ...stored };
   } catch {
     return PREFS;
   }
@@ -167,7 +173,7 @@ export class App {
     connection: { state: "connecting" }, cwd: null, listing: [], projects: null, settings: null,
     view: NEW, fresh: { project: null, worktree: false, mode: null, model: null, effort: null }, starting: false,
     sessions: {}, files: {}, scope: "all", drafts: {}, outbox: {}, stopping: {}, preparing: 0, dragging: false, seen: {},
-    panel: null, opened: [], unfolded: {}, blank: false, aside: false, stepsCollapsed: false, large: false, focus: null, fileTarget: null, back: [], forward: [], dialog: null, page: "models", editing: null, creating: null, project: null, branching: null, terminals: {}, rewind: null, confirm: null, notice: null, toast: null, prefs: storedPrefs(),
+    panel: null, opened: [], unfolded: {}, blank: false, aside: false, stepsCollapsed: false, large: false, focus: null, fileTarget: null, back: [], forward: [], dialog: null, viewing: null, page: "models", editing: null, creating: null, project: null, branching: null, terminals: {}, rewind: null, confirm: null, notice: null, toast: null, prefs: storedPrefs(),
   };
   readonly #listeners = new Set<() => void>();
   #scheduled = false;
@@ -426,6 +432,8 @@ export class App {
   }
 
   openFile(path: string, line?: number, endLine?: number): void {
+    // a PDF is a matter of its layout, which only the browser has. Without one there is at least the text
+    if (/\.pdf$/i.test(path)) return void this.openAddress(path, null).catch(() => this.openTab({ file: path }));
     this.openTab({ file: path });
     if (line && line > 0) {
       this.set({ fileTarget: { path, line, ...(endLine && endLine >= line ? { endLine } : {}), seq: (this.state.fileTarget?.seq ?? 0) + 1 } });
@@ -449,6 +457,16 @@ export class App {
     this.openTab("browser");
     this.set({ blank: false });
     if (url) this.transport.request("browser_go", { session_id: view, action: "open", url }).catch(this.#fail);
+  }
+
+  /** What was typed into an address field: a page of the web, or a file of the project. A file that the browser
+   * does not show opens in the panel. tab: as in browser_go, null: where it is open already, or a new one */
+  async openAddress(typed: string, tab: number | null): Promise<void> {
+    const { view } = this.state, found = await this.transport.request("locate", { session_id: view, typed });
+    if (found && !found.url) return this.openFile(found.file);
+    this.openTab("browser");
+    this.set({ blank: false });
+    await this.transport.request("browser_go", { session_id: view, action: "open", url: found?.url ?? address(typed), ...(tab !== null && { tab }) });
   }
 
   /** What is in sight of a page, for the message that is being written. */
@@ -1355,6 +1373,16 @@ export function explain(error: unknown): string {
   const text = error instanceof Error ? error.message : String(error);
   for (const [pattern, meaning] of [
     [/not connected/, "还没有连上后台，稍后再试。"],
+    [/no address of a GitHub repository/, "这不是 GitHub 仓库的地址，例如 https://github.com/anthropics/skills"],
+    [/GitHub has no such public repository/, "GitHub 上没有这个公开仓库或分支。私有仓库请先下载，再选文件夹导入。"],
+    [/GitHub could not be reached|GitHub answered with an error|the download is damaged/, "没能从 GitHub 下载，稍后再试。也可以先下载好，再选文件夹导入。"],
+    [/the repository is too large/, "这个仓库太大。请先下载，再选技能的文件夹导入。"],
+    [/there is no SKILL\.md in it/, "里面没有技能（SKILL.md）。"],
+    [/there are \d+ skills in it, more than/, "里面的技能太多，请指定其中一个的文件夹。"],
+    [/there are too many files in it/, "里面的文件太多，请直接选技能所在的文件夹。"],
+    [/there is a skill \S+ already/, "你已有同名的技能，先删除它才能导入。"],
+    [/look at the skills is over/, "这次查看已经过期，请重新查看。"],
+    [/unknown method/, "后台的版本比界面旧。重新启动程序，还不行就重新构建。"],
     [/is not in a git repository/, "这个文件夹不在 git 仓库里，不能用独立副本。"],
     [/has no commit yet/, "这个仓库还没有提交过，不能用独立副本。"],
     [/is not in the last commit/, "这个文件夹还没有提交进仓库，不能用独立副本。"],
@@ -1376,6 +1404,12 @@ export function explain(error: unknown): string {
     [/ERR_NAME_NOT_RESOLVED/, "找不到这个网址。"],
     [/ERR_INTERNET_DISCONNECTED|ERR_TIMED_OUT|ERR_CONNECTION/, "连接不上这个网站。"],
     [/must begin with http/, "网址要以 http:// 或 https:// 开头。"],
+    [/is outside of the project/, "这个文件在项目文件夹外面，这里打不开。"],
+    [/no such file/, "项目里没有这个文件。"],
+    [/protected by a password/, "这个文件有密码保护，这里打不开。"],
+    [/the file is larger than|unpacks to too much/, "文件太大，不在这里显示。"],
+    [/needs an extra package/, "读取这种文件需要安装 docs 依赖：pip install -e \".[docs]\""],
+    [/cannot read this (PDF|Excel|Word|PowerPoint)|damaged or encrypted/, "读不了这个文件，它可能已损坏。"],
     [/(\d+) tabs are open, and that is the limit/, "标签页已经到上限了，先关掉几个。"],
     [/there is no tab/, "这个标签页已经关掉了。"],
     [/is still running/, "它还在运行，先停下来。"],
@@ -1393,6 +1427,17 @@ function uploadProblem(name: string, error: unknown): string {
   if (/too large|TooLarge/.test(text)) return t`${name} 太大。`;
   if (/not a picture/.test(text)) return t`不支持 ${name}。可以添加图片、PDF、Word（.docx）、Excel（.xlsx）和文本文件。`;
   return t`${name} 没能上传，稍后再试。`;
+}
+
+const LOCAL = /^(localhost|127\.0\.0\.1|\[::1\]|[\w-]+\.localhost)(:\d+)?(\/|$)/i, PROJECT = "http://project-files.localhost/";
+
+/** "localhost:3000" is what people type */
+export const address = (typed: string) => (/^[a-z][a-z\d+.-]*:\/\//i.test(typed) ? typed : `${LOCAL.test(typed) ? "http" : "https"}://${typed}`);
+
+/** The address of a page for people: a file of the project goes by its path, see browser/project.py */
+export function readable(url: string): string {
+  if (!url.startsWith(PROJECT)) return url;
+  try { return decodeURIComponent(url.slice(PROJECT.length)); } catch { return url.slice(PROJECT.length); }
 }
 
 // -- for components ---------------------------------------------------------------------------

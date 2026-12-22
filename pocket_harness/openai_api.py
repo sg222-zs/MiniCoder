@@ -92,7 +92,7 @@ def chunks(response):
             if usage:
                 details = usage.get("prompt_tokens_details")
                 usage = Chunk(**{**usage, "prompt_tokens_details": Chunk(**details) if isinstance(details, dict) else None})
-            yield Chunk(usage=usage, choices=[Chunk(finish_reason=c.get("finish_reason"), delta=_delta(c.get("delta") or {}))
+            yield Chunk(usage=usage, model=event.get("model"), system_fingerprint=event.get("system_fingerprint"), choices=[Chunk(finish_reason=c.get("finish_reason"), delta=_delta(c.get("delta") or {}))
                                               for c in event.get("choices") or ()])
     finally:
         stream.close()

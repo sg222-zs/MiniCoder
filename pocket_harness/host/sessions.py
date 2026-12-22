@@ -37,6 +37,7 @@ import base64
 import contextlib
 import os
 import threading
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
@@ -62,9 +63,11 @@ from ..skills import SkillLoader
 from . import branches, files, mcp_config, projects, providers, settings, worktrees
 from .changes import revert, session_changes
 from .engine import Engine, coalesce, effort_of, service_of, set_effort, set_service
+from .skillimport import Import
 
 PROTOCOL_VERSION = 3
 MAX_IDLE = 4  # processes that wait although nobody looks; each takes about 30 MB
+PROBE_AGAIN = 600  # seconds until a service that did not say which search it has is asked again
 FORWARDED = {"check_version", "finish_task", "user_message", "withdraw_message", "send_now", "remember", "approval_response", "question_response", "question_hold", "interrupt", "set_plan_mode", "set_mode", "set_model", "undo", "undo_turn", "stop_task", "to_background", "side_question", "rewind", "set_effort", "compact"}
 
 
@@ -85,7 +88,9 @@ class Host:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._chosen: dict[str, str] = {}  # session ID -> provider, if the user has chosen one for it
         self._probing: dict[str, asyncio.Task] = {}  # host and model -> finding out which search it has
+        self._probed: dict[str, float] = {}  # host and model -> when that ended, see PROBE_AGAIN
         self._command = command
+        self._import = Import()  # skills that the user is looking at
         self._closing: dict[str, asyncio.Task] = {}
 
     def ring(self) -> None:
@@ -238,6 +243,13 @@ class Host:
 
     async def show_file(self, session_id, path) -> dict:
         return await asyncio.to_thread(files.show, self.engine(session_id).cwd, path)
+
+    async def read_table(self, session_id, path, sheet=None, at=0, stamp=None) -> dict:
+        return await asyncio.to_thread(files.table, self.engine(session_id).cwd, path, sheet, at, stamp)
+
+    async def locate(self, session_id, typed) -> dict | None:
+        """The file of the project that is meant by what was typed as an address."""
+        return await asyncio.to_thread(files.locate, self.engine(session_id).cwd, typed)
 
     async def show_picture(self, session_id, path) -> str:
         """As a data: URL."""
@@ -503,6 +515,7 @@ class Host:
             if (service := self.service(made["id"])) and service["key"]:
                 if key:
                     await asyncio.to_thread(searchsource.forget, service["endpoint"], service["model"])
+                    self._probed.pop(self._probing_key(service), None)
                 self._search_source(service, probe=True)
         if copied:
             await asyncio.to_thread(providers.hide_environment, True)
@@ -519,7 +532,9 @@ class Host:
             return None
         found = searchsource.recall(service["endpoint"], service["model"])
         if found is None and probe:
-            self._probe_search(service)
+            ended = self._probed.get(self._probing_key(service))
+            if ended is None or time.monotonic() - ended >= PROBE_AGAIN:
+                self._probe_search(service)
         return found
 
     def _probing_key(self, service: dict) -> str:
@@ -540,11 +555,13 @@ class Host:
 
         async def find_out():
             try:
-                await asyncio.to_thread(searchsource.probe, service["endpoint"], service["protocol"], service["auth"],
-                                        service["key"], service["model"])
+                found = await asyncio.to_thread(searchsource.probe, service["endpoint"], service["protocol"],
+                                                service["auth"], service["key"], service["model"])
             finally:
                 self._probing.pop(name, None)
-            await self.renew()
+                self._probed[name] = time.monotonic()  # before renew(), which would ask again
+            if found is not None:
+                await self.renew()
 
         task = self._probing[name] = loop.create_task(find_out())
         return task
@@ -701,6 +718,24 @@ class Host:
         await self.renew()
         return {"path": path}
 
+    async def skills_in_folder(self, path) -> dict:
+        """What could be imported, for the user to read. The shell asks, after its own dialog: the page names no folder."""
+        return await asyncio.to_thread(self._import.look_in_folder, path)
+
+    async def skills_online(self, address) -> dict:
+        return await asyncio.to_thread(self._import.look_on_github, address)
+
+    async def install_skills(self, look, names) -> dict:
+        """Those that the user has read and chosen. One that was off under this name before is on."""
+        done = await asyncio.to_thread(self._import.install, look, names)
+        off = settings.read()["disabled_skills"]
+        if left := set(off) & set(done):
+            await asyncio.to_thread(settings.save, {"disabled_skills": [n for n in off if n not in left]})
+        return {"busy": (await self.renew())["busy"]}
+
+    async def forget_skills(self) -> None:
+        await asyncio.to_thread(self._import.forget)
+
     async def delete_skill(self, name) -> dict:
         """Only one of the user's own: the built-in ones can be turned off, and a project's belong to it."""
         def delete() -> None:
@@ -770,14 +805,15 @@ class Client:
             "mcp_config": host.mcp_config, "save_mcp_server": host.save_mcp_server, "change_mcp_server": host.change_mcp_server,
             "remove_mcp_server": host.remove_mcp_server, "paste_mcp": host.paste_mcp, "agree_project_mcp": host.agree_project_mcp,
             "set_skill": host.set_skill, "new_skill": host.new_skill, "delete_skill": host.delete_skill,
+            "skills_online": host.skills_online, "install_skills": host.install_skills, "forget_skills": host.forget_skills,
             "project_preview": host.project_preview, "rename_session": host.rename_session, "pin_session": host.pin_session,
             "archive_session": host.archive_session, "delete_preview": host.delete_preview, "delete_session": host.delete_session,
             "changes": host.changes, "revert_file": host.revert_file, "worktree": host.worktree, "remove_worktree": host.remove_worktree,
-            "branch": host.branch, "show_file": host.show_file, "show_picture": host.show_picture, "find_files": self._find_files, "list_folder": self._list_folder, "task_log": self._task_log, "project_branch": self._project_branch,
+            "branch": host.branch, "show_file": host.show_file, "show_picture": host.show_picture, "locate": host.locate, "read_table": host.read_table, "find_files": self._find_files, "list_folder": self._list_folder, "task_log": self._task_log, "project_branch": self._project_branch,
             "settings": host.settings, "save_settings": host.save_settings, "rules": host.rules, "remove_rule": host.remove_rule,
             "activate_provider": host.activate_provider, "test_provider": host.test_provider, "refresh_models": host.refresh_models,
             "restore_environment": host.restore_environment, "detect_search": host.detect_search,
-            "browser_watch": self._browser_watch, "browser_go": self._browser_go, "browser_dialog": self._browser_dialog,
+            "browser_watch": self._browser_watch, "browser_go": self._browser_go, "browser_dialog": self._browser_dialog, "browser_extent": self._browser_extent,
             "browser_copy": self._browser_copy, "browser_close": self._browser_close, "browser_forget": self._browser_forget,
             "browser_pick": self._browser_pick, "browser_show": self._browser_show, "browser_reveal": self._browser_reveal, "browser_control": self._browser_control, "browser_continue": self._browser_continue, "browser_picture": self._browser_picture, "skills": self._skills, "skipped_skills": self._skipped_skills, "server_options": self._server_options, "server_start": self._server_start,
             "server_log": self._server_log, "server_stop": self._server_stop,
@@ -785,6 +821,7 @@ class Client:
             # no port, so no HTTP for what is large
             "upload": self._upload, "picture": self._picture,
             # folders are chosen in the system's own dialog
+            "skills_in_folder": host.skills_in_folder,
             "attach_draft": self._attach_draft, "attach_file": self._attach_file, "add_project": self._add_project, "check_folder": self._check_folder, "set_keys": host.set_keys,
             "project_settings": self._project_settings, "save_project": self._save_project,
             "fork_preview": host.fork_preview, "fork_session": host.fork_session,
@@ -985,6 +1022,10 @@ class Client:
         """What is in sight of the page, or a part of it: a JPEG in base64."""
         self._host.engine(session_id)
         return await asyncio.to_thread(lambda: self._host.browser.tab(session_id, tab).picture(x, y, width, height))
+
+    async def _browser_extent(self, session_id, tab=None) -> int:
+        self._host.engine(session_id)
+        return await asyncio.to_thread(lambda: self._host.browser.tab(session_id, tab).extent())
 
     async def _browser_dialog(self, session_id, accept, text="", tab=None) -> None:
         self._host.engine(session_id)

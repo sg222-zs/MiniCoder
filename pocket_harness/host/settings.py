@@ -31,7 +31,7 @@ SWITCHES = {
     "web": "MINICODER_WEB", "memory": "MINICODER_MEMORY", "skills": "MINICODER_SKILLS",
     "background": "MINICODER_BACKGROUND", "code_search": "MINICODER_CODE_SEARCH",
     "browser": "MINICODER_BROWSER", "browser_check": "MINICODER_BROWSER_CHECK", "browser_window": "MINICODER_BROWSER_WINDOW",
-    "suggest_next": "MINICODER_SUGGEST_NEXT",
+    "suggest_next": "MINICODER_SUGGEST_NEXT", "computer": "MINICODER_COMPUTER", "computer_guard": "MINICODER_COMPUTER_GUARD",
 }
 VARIABLES = {
     "search": "MINICODER_SEARCH", "mode": "MINICODER_MODE", "max_context": "MINICODER_MAX_CONTEXT",

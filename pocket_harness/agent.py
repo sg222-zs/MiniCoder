@@ -38,7 +38,7 @@ from .tools.edit import digest
 from .tools.git import LOOKS as GIT_LOOKS
 from .tools.load_skill import LoadSkillTool
 from .tools.todo import TodoWriteTool
-from .tools.tool_search import ToolSearchTool, loaded_in, summary
+from .tools.tool_search import ToolSearchTool, described, heading, loaded_in, placeholder
 
 BUDGET_OK = "Task budget: enough left."
 BUDGET_LOW = "Task budget: over 60% used. Prefer finishing and checking over further exploration."
@@ -98,6 +98,8 @@ class Agent:
         # tools whose descriptions join the requests only once loaded, see tools/tool_search.py (U6e)
         self.deferred = {t.name for t in self.tools if t.name in set(deferred)}
         self.loaded: list[str] = []  # of those, the ones loaded, in that order
+        self._placed = frozenset(self.deferred)  # those with a placeholder. Not what an MCP server brings later
+        self._whole: set[str] = set()  # those whose description is in the list of tools after all
         self._loading = threading.Lock()  # calls of one reply run in parallel
         self.mcp_pending = {name: threading.Event() for name in connecting}
         if self.deferred or connecting:
@@ -117,7 +119,7 @@ class Agent:
         self._system = system_prompt(
             self.tools, repo_map=repo_map, skills=skills.catalog() if skills is not None else None,
             project_doc=project_doc, window=window, searching=getattr(llm, "server_search", None) is not None,
-            deferred="\n".join(f"- {t.name}: {summary(t)}" for t in self.tools if t.name in self.deferred) or None,
+            deferred=bool(self.deferred),
         )
         if connecting:
             self._system += "\nRemote MCP servers: use tool_search with a server name to discover tools and wait if needed: " + ", ".join(connecting)
@@ -241,18 +243,25 @@ class Agent:
                     self._checkpoint()
 
     def _tool_schemas(self) -> list[dict]:
-        """Those that are loaded come last, in the order they were loaded: what was sent before stays as it was."""
-        return [*(t.schema() for t in self.tools if t.name not in self.deferred),
-                *(self._tool_by_name[name].schema() for name in self.loaded)]
+        """The same in every request, whatever is loaded, since the service's cache begins with it. Two exceptions:
+        a tool whose description the conversation has lost, see compress(), and what an MCP server brings after
+        the first request: that comes last, once it is loaded."""
+        return [*(placeholder(t) if t.name in self.deferred and t.name not in self._whole else t.schema()
+                  for t in self.tools if t.name not in self.deferred or t.name in self._placed),
+                *(self._tool_by_name[name].schema() for name in self.loaded if name not in self._placed)]
 
-    def load(self, names) -> None:
-        """Deferred tools join the requests from now on."""
+    def load(self, names, whole: bool = False) -> None:
+        """Deferred tools can be called from now on. whole: put what the conversation does not say about them into the list of tools."""
         with self._loading:
             new = [n for n in dict.fromkeys(names) if n in self.deferred and n not in self.loaded]
-            if not new:
-                return
-            self.loaded += new
-            self.context.overhead = request_overhead(self._system, self._tool_schemas())
+            if new:
+                self.loaded += new
+                self._describe_again(new if whole else ())
+                self.context.overhead = request_overhead(self._system, self._tool_schemas())
+
+    def _describe_again(self, names) -> None:
+        said = "\n".join(m["content"] for m in self.messages if m.get("role") == "tool" and isinstance(m.get("content"), str))
+        self._whole.update(n for n in names if heading(n) not in said)
 
     def restore_loaded(self) -> None:
         """In a resumed conversation, what was loaded in it: called, or said loaded by tool_search."""
@@ -261,7 +270,7 @@ class Agent:
             names += [c["function"]["name"] for c in m.get("tool_calls") or ()]
             if m.get("role") == "tool":
                 names += loaded_in(m.get("content") if isinstance(m.get("content"), str) else "")
-        self.load(names)
+        self.load(names, whole=True)
 
     def chat(self, user_input: str, on_token=None, on_tool=None, on_reasoning=None, attachments=(), message_id=None) -> str:
         """Process one user message. May involve multiple LLM/tool rounds.
@@ -386,6 +395,9 @@ class Agent:
         try:
             emit("compact_started")
             changed = self.context.maybe_compress(self.messages, self.llm, self._full_messages()[0], self._tool_schemas(), force)
+            if changed:  # with it went what the service has in its cache, so now the list of tools may change
+                self._describe_again(self.loaded)
+                self.context.overhead = request_overhead(self._system, self._tool_schemas())
             status = "done" if changed else "nothing"
             return changed
         except Exception as e:
@@ -989,19 +1001,27 @@ class Agent:
             return f"Error: unknown tool '{tc.name}'"
         if tc.problem:
             return f"Error: bad arguments for {tc.name}: not valid JSON ({tc.problem}). Nothing has run. Send the call again."
-        if tc.name in self.deferred:
-            self.load([tc.name])  # called without tool_search: it is in the history now, so it must be in the requests
+        about = ""
+        if tc.name in self.deferred and tc.name not in self.loaded:  # called without tool_search: it hears now what it has missed
+            self.load([tc.name])
+            about = f"\n\n{described(tool)}"
+            if missing := [n for n in tool.parameters.get("required") or () if n not in tc.arguments]:
+                return f"Error: {tc.name} has not run, it needs {', '.join(missing)}.{about}"
         # validate arguments first so a TypeError raised *inside* the tool isn't
         # mislabelled as a bad-arguments error from the caller
         try:
             inspect.signature(tool.execute).bind(**tc.arguments)
         except TypeError as e:
-            return f"Error: bad arguments for {tc.name}: {e}"
+            return f"Error: bad arguments for {tc.name}: {e}{about}"
         # a tool that blows up gets reported back as text, never kills the loop
         try:
-            return tool.execute(**tc.arguments)
+            result = tool.execute(**tc.arguments)
         except Exception as e:  # noqa: BLE001
-            return f"Error executing {tc.name}: {e}"
+            return f"Error executing {tc.name}: {e}{about}"
+        if not about:
+            return result
+        return ToolResult(result + about, getattr(result, "attachments", ()), tool_status(tc.name, result),
+                          error_kind=getattr(result, "error_kind", None), shown=str(result))  # the user need not read it
 
     def _exec_tools(self, tool_calls, on_tool=None, *, record=False) -> list[str]:
         """Run the calls of one reply and return their results in order, see execution.py."""
