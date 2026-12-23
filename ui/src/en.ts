@@ -506,6 +506,7 @@ export const EN: Record<string, string> = {
   "工作过程": "How it got there",
   "工作了 {0}": "Worked for {0}",
   "正在思考…": "Thinking…",
+  "正在执行…": "Working…",
   "正在停止…": "Stopping…",
   "复制消息": "Copy message",
   "撤销到这里": "Undo to here",

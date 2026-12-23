@@ -360,6 +360,7 @@ summary::-webkit-details-marker { display: none; }
   opacity: .8;
   rotate: -45deg; transition: rotate .15s var(--ease);
 }
+.thinking > summary { line-height: 1.5; } /* as high as .steps, which takes its place with the first call */
 .steps[open] > summary::before, .thinking[open] > summary::before { rotate: 45deg; translate: 0 -1.5px; }
 .tool .mark { flex: none; width: 1em; text-align: center; }
 .mark[data-status=error], .mark[data-status=denied] { color: var(--bad); }
@@ -1039,7 +1040,7 @@ dialog[open]::backdrop { animation: appear .2s ease-out; }
 .job-output .command { display: flex; align-items: flex-start; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
 .job-output .command code { flex: 1; min-width: 0; color: var(--accent); white-space: pre-wrap; overflow-wrap: anywhere; font-size: .8125rem; }
 .job-output pre.output { flex: 1; min-height: 0; margin: 0; padding: 10px 14px; overflow: auto; font-size: .75rem; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
-.tool summary .job-link { display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; font-size: .75rem; }
+.job-link { display: inline-flex; flex: none; align-items: center; gap: 4px; margin-block: -6px; padding: 1px 6px; font-size: .75rem; } /* it comes and goes with a command: the line stays as high as it is */
 .jobs .job code { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .jobs .job small { color: var(--dim); white-space: nowrap; }
 .jobs .job[data-running] .icon { color: var(--accent); }
@@ -1301,8 +1302,9 @@ dialog[open]::backdrop { animation: appear .2s ease-out; }
 @media (prefers-reduced-motion: reduce) {
   .step-dots.spinning i { animation: none; opacity: .9; }
 }
-.thinking-live { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
-.thinking-live > span:first-child { flex: none; }
+/* one height, whatever it says and in whatever font */
+.live-line { display: flex; align-items: center; gap: 8px; height: 22px; min-width: 0; line-height: 22px; white-space: nowrap; }
+.live-line > span:first-child { flex: none; }
 .thinking-preview { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dim); font-size: .8rem; opacity: .82; }
 .thinking-live .elapsed { flex: none; color: var(--dim); font-size: .76rem; font-variant-numeric: tabular-nums; opacity: .85; }
 

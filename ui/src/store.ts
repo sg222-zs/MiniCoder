@@ -394,7 +394,11 @@ export class App {
     for (const e of events) {
       if (["tool_finished", "turn_finished", "undo_finished", "turn_undone", "rewound", "file_reverted", "ready"].includes(e.type)) files = true;
       if (["turn_finished", "compact_finished", "engine_stopped", "turn_started", "ready"].includes(e.type)) stopped = true;
-      if (!live) continue;
+      if (!live) { // the first message of a new conversation may have begun its turn by now
+        const began = e.type === "turn_started" ? e.message_id : e.type === "message_added" ? e.id : undefined;
+        if (began) this.#arrived(id, began);
+        continue;
+      }
       if (e.type === "turn_started" || e.type === "message_added") {
         // logs of old versions have no ID: then it is the one that was sent first
         const which = e.type === "turn_started" ? e.message_id : e.id;

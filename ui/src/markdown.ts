@@ -76,8 +76,16 @@ function read(lines: string[], from = 0): (Part & { line: number })[] {
 /** parse() for a text that grows: only its end is read again. What is written there but not
  * finished, like **bold, already looks as it will, or the lines would jump when it is closed. */
 export function reader(): (text: string) => Part[] {
-  let before = "", found: ReturnType<typeof read> = [];
+  let before = "", found: ReturnType<typeof read> = [], words: Known = new Map();
   return (text) => {
+    known = { old: words, now: words = new Map() };
+    try {
+      return grown(text);
+    } finally {
+      known = null;
+    }
+  };
+  function grown(text: string): Part[] {
     // the last block may still join the one before it: "2" becomes "2. second". A <details> may take in many
     const kept = text.startsWith(before) && !/<details>/i.test(text) ? found.slice(0, -2) : [];
     found = [...kept, ...read(text.split("\n"), found[kept.length] && kept.length ? found[kept.length]!.line : 0)];
@@ -86,7 +94,7 @@ export function reader(): (text: string) => Part[] {
     if (!last || last.block.type === "code" || last.block.type === "math") return found;
     const source = mended(last.source);
     return source === last.source ? found : [...found.slice(0, -1), ...parse(source)];
-  };
+  }
 }
 
 /** The text of an unfinished block, with what it leaves open closed or not shown yet. */
@@ -101,6 +109,7 @@ export function mended(source: string): string {
   else {
     const words = rest.replace(/`[^`]*`/g, "");
     if (words.split("**").length % 2 === 0) rest = /\*\*\s*$/.test(rest) ? rest.replace(/\*+\s*$/, "") : `${rest.replace(/\*$/, "").trimEnd()}**`;
+    else rest = rest.replace(/(\s)\*$/, "$1"); // the first half of **
   }
   return source.slice(0, end) + rest;
 }
@@ -288,7 +297,19 @@ const WORD = /[A-Za-z0-9]/;
 
 const PICTURE = /^(?![a-z][a-z\d+.-]+:).+\.(png|jpe?g|gif|webp|svg)$/i;
 
+type Known = Map<string, Inline[]>;
+/** While a growing text is read: the lines it had before. The same words give the same array, so that
+ * of a long list only the item that changed is drawn again. */
+let known: { old: Known; now: Known } | null = null;
+
 export function inline(text: string): Inline[] {
+  if (!known) return readInline(text);
+  const found = known.now.get(text) ?? known.old.get(text) ?? readInline(text);
+  known.now.set(text, found);
+  return found;
+}
+
+function readInline(text: string): Inline[] {
   const out: Inline[] = [];
   let before = ""; // the character before text
   while (text) {

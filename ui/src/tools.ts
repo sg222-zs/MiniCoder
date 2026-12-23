@@ -118,12 +118,13 @@ export type Segment = { type: "item"; item: Item } | { type: "steps"; key: numbe
 export const isQuietTool = (item: Item): boolean => item.kind === "tool" && item.name === "todo_write";
 
 /** Neighbouring calls, with the thoughts between them, become one line. */
-export function segments(items: Item[]): Segment[] {
+/** few: how many calls make a group */
+export function segments(items: Item[], few = 2): Segment[] {
   const out: Segment[] = [];
   let steps: Item[] = [];
   const flush = () => {
     const tools = steps.filter((i): i is Tool => i.kind === "tool");
-    if (tools.length > 1) out.push({ type: "steps", key: steps[0]!.key, items: steps, tools });
+    if (tools.length >= few) out.push({ type: "steps", key: steps[0]!.key, items: steps, tools });
     else out.push(...steps.map((item) => ({ type: "item", item }) as const));
     steps = [];
   };

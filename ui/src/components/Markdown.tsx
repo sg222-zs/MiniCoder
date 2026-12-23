@@ -147,7 +147,9 @@ const ALERTS: Record<Alert, () => string> = {
   note: () => t`说明`, tip: () => t`提示`, important: () => t`重要`, warning: () => t`警告`, caution: () => t`小心`,
 };
 
-const inlines = (children: Inline[]) => children.map((c, i) => <InlineView key={i} node={c} />);
+/** The same array is not drawn again, see inline() */
+const Words = memo(({ nodes }: { nodes: Inline[] }) => nodes.map((c, i) => <InlineView key={i} node={c} />));
+const inlines = (nodes: Inline[]) => <Words nodes={nodes} />;
 
 function InlineView({ node }: { node: Inline }): ReactNode {
   if (typeof node === "string") return node;

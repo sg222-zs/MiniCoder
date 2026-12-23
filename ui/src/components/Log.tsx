@@ -216,7 +216,7 @@ const TurnView = memo(({ turn, running, compacting, stopping, waiting, focus, re
     ? worksteps(turn.items, answer) : null;
   const turnSteps = !running && turn.steps?.length ? turn.steps : null;
   const shown = worked ? worked.rest : turn.items;
-  const list = steps === "all" ? shown.map((item) => ({ type: "item", item }) as const) : segments(shown);
+  const list = steps === "all" ? shown.map((item) => ({ type: "item", item }) as const) : segments(shown, running ? 1 : 2); // or the lines would close up at the second call
   const row = (s: Segment | { type: "item"; item: Item }, busy: boolean) => (s.type === "item"
     ? s.item.kind === "added" ? <AddedView key={s.item.key} turn={turn} added={s.item} running={running} {...about} /> : <ItemView key={s.item.key} item={s.item} live={busy} {...about} />
     : (
@@ -246,9 +246,9 @@ const TurnView = memo(({ turn, running, compacting, stopping, waiting, focus, re
         </div>
       )}
       {list.map((s, i) => row(s, running && i === list.length - 1))}
-      {stopping && (running || compacting) ? <p className="status working">{t`正在停止…`}</p>
-        : compacting ? <p className="status working">{t`正在压缩对话，可能要一两分钟…`}</p>
-        : running && !waiting && !turn.items.some((i) => i.kind === "tool" && i.status === "running") && <ThinkingStatus retry={retry} items={turn.items} />}
+      {stopping && (running || compacting) ? <p className="status working live-line"><span>{t`正在停止…`}</span></p>
+        : compacting ? <p className="status working live-line"><span>{t`正在压缩对话，可能要一两分钟…`}</span></p>
+        : running && <ThinkingStatus retry={retry} items={turn.items} waiting={waiting} />}
       {!running && turn.user && <After turn={turn} id={about.id} cwd={about.cwd} last={last} known={known} undo={undo} />}
     </section>
   );
@@ -257,12 +257,15 @@ const TurnView = memo(({ turn, running, compacting, stopping, waiting, focus, re
 const THINKING_SILENT_S = 8; // seconds without new reasoning tokens before treating the stream as waiting
 const TEXT_SILENT_S = 5; // seconds without new answer tokens before showing a waiting indicator
 
-function ThinkingStatus({ retry, items }: { retry: LlmRetry | null; items: Item[] }) {
+/** The last line of a turn that runs. It keeps its place when it has nothing to say: if it came and went
+ * with every call, the whole conversation would go up and down with it. waiting: for the user */
+function ThinkingStatus({ retry, items, waiting }: { retry: LlmRetry | null; items: Item[]; waiting: boolean }) {
   const last = items.at(-1);
   const thinking = last?.kind === "thinking" ? last : null;
   const streamingText = last?.kind === "text" ? last : null;
   const contentLen = thinking?.text.length ?? streamingText?.text.length ?? 0;
-  const phase = `${items.length}:${retry?.attempt ?? 0}:${retry?.reason ?? ""}:${last?.kind ?? ""}`;
+  const calling = items.some((i) => i.kind === "tool" && i.status === "running");
+  const phase = `${calling}:${items.length}:${retry?.attempt ?? 0}:${retry?.reason ?? ""}:${last?.kind ?? ""}`;
   const stateRef = useRef({ phase: "", contentLen: -1, startedAt: 0, activeAt: 0 });
   const now = Date.now();
   if (stateRef.current.phase !== phase) {
@@ -292,11 +295,12 @@ function ThinkingStatus({ retry, items }: { retry: LlmRetry | null; items: Item[
     preview = thinking.text.trim().split(/\r?\n/).findLast((line) => line.trim())?.trim().slice(0, 72) ?? "";
     note = silent >= THINKING_SILENT_S ? t`已等待 ${silent} 秒` : elapsed >= 3 ? t`已思考 ${elapsed} 秒` : "";
   } else {
-    if (streamingText && silent < TEXT_SILENT_S) return null;
+    if (waiting || (streamingText && !calling && silent < TEXT_SILENT_S)) return <p className="status live-line" aria-hidden="true" />;
+    if (calling) label = t`正在执行…`;
     if (silent >= 3) note = t`已等待 ${silent} 秒`;
   }
   return (
-    <p className="status working thinking-live">
+    <p className="status working live-line thinking-live">
       <span>{label}</span>
       {preview && <span className="thinking-preview">{preview}</span>}
       {note && <small className="elapsed">{note}</small>}
@@ -473,12 +477,13 @@ function worksteps(items: Item[], answer: number): { before: Item[]; rest: Item[
   return { before: items.slice(0, answer).filter((i) => !loud(i)), rest: [...items.slice(answer), ...items.slice(0, answer).filter(loud)] };
 }
 
-function StepsLine({ tools, busy, focus, cwd, names }: { tools: Tool[]; busy: boolean; focus?: string } & About) {
+function StepsLine({ tools, busy, focus, id, cwd, names }: { tools: Tool[]; busy: boolean; focus?: string } & About) {
   const now = busy ? tools.findLast((t) => t.status === "running") : undefined;
   return (
     <>
       <span className={busy ? "words working" : "words"}>{busy && focus ? focus : summary(tools)}</span>
       {now && <span className="what">{verb(now.name)} {what(now.arguments, cwd, names)}</span>}
+      {busy && <JobLink tool={now ?? tools.at(-1)!} id={id} />}
       {now?.review?.decision === "running" && <ReviewMark review={now.review} />}
     </>
   );
@@ -553,6 +558,18 @@ function Remembered({ memory, id }: { memory: Memory; id: string }) {
 
 const MARKS = { running: ["•", "运行中"], ok: ["✓", "完成"], error: ["✕", "失败"], denied: ["⊘", "权限拦截"], interrupted: ["–", "已中断"] } as const;
 
+/** A command: while it runs, and once it went to the background, its output is in a tab of the panel */
+function JobLink({ tool: { name, status, result, arguments: args }, id }: { tool: Tool; id: string }) {
+  const command = name === "bash" ? String(args.command ?? "") : "";
+  const running = useApp((s) => (command && status === "running" ? s.sessions[id]?.tasks.find((x) => x.foreground && x.command === command)?.id : undefined));
+  const job = running ?? (command ? /(?:Started background task|to the background as task) (bg_\d+)/.exec(result)?.[1] : undefined);
+  if (!job) return null;
+  return (
+    <button type="button" className="quiet job-link" title={t`在右侧打开这条命令的输出`}
+      onClick={(e) => { e.preventDefault(); app.openTab({ job, command }); }}><Icon name="terminal" />{t`输出`}</button>
+  );
+}
+
 export function ToolView({ tool, id, cwd, names }: { tool: Tool } & About) {
   const { status, name, result } = tool, failKind = failureKind(tool);
   const mark = failKind === "sandbox" || failKind === "workspace_busy" ? "⊘" : MARKS[status][0];
@@ -560,10 +577,6 @@ export function ToolView({ tool, id, cwd, names }: { tool: Tool } & About) {
   const isEdit = name === "edit_file" && status === "ok", counts = edited(tool);
   const path = typeof tool.arguments.file_path === "string" && !names[tool.arguments.file_path.split(/[\\/]/).pop()!] ? tool.arguments.file_path : null;
   const from = Number(tool.arguments.offset) || 1, to = tool.arguments.limit ? from + Number(tool.arguments.limit) - 1 : null;
-  // a command: while it runs, and once it went to the background, its output is in a tab of the panel
-  const command = name === "bash" ? String(tool.arguments.command ?? "") : "";
-  const running = useApp((s) => (command && status === "running" ? s.sessions[id]?.tasks.find((x) => x.foreground && x.command === command)?.id : undefined));
-  const job = running ?? (command ? /(?:Started background task|to the background as task) (bg_\d+)/.exec(result)?.[1] : undefined);
   return (
     <Fold
       className="tool"
@@ -575,8 +588,7 @@ export function ToolView({ tool, id, cwd, names }: { tool: Tool } & About) {
             : <span className="what">{name === "todo_write" ? "" : what(tool.arguments, cwd, names).replace(/\s+/g, " ")}</span>}
           {tool.review && <ReviewMark review={tool.review} />}
           {(failKind === "sandbox" || failKind === "permission" || failKind === "workspace_busy") && <span className="fail-tag" data-kind={failKind}>{label}</span>}
-          {job && <button type="button" className="quiet job-link" title={t`在右侧打开这条命令的输出`}
-            onClick={(e) => { e.preventDefault(); app.openTab({ job, command }); }}><Icon name="terminal" />{t`输出`}</button>}
+          <JobLink tool={tool} id={id} />
           <span className="time">{status === "denied" || status === "interrupted" ? (failKind === "permission" || failKind === "workspace_busy" ? "" : label) : duration(tool.duration_ms)}</span>
         </>
       }
