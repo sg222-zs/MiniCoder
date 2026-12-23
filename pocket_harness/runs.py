@@ -173,6 +173,9 @@ def summary(data):
     return {k: copy.copy(data[k]) for k in fields if k in data}
 
 
+WRITERS = Path.home() / ".minicoder" / "writers"
+
+
 class WorkspaceWriter:
     """Nonblocking advisory lock. The OS drops it even when an engine crashes."""
 
@@ -180,7 +183,7 @@ class WorkspaceWriter:
         root = Path(cwd).resolve()
         root = next((p for p in (root, *root.parents) if (p / ".git").exists()), root)
         key = hashlib.sha256(os.fsencode(os.path.normcase(str(root)))).hexdigest()
-        self.path = (directory or Path.home() / ".minicoder" / "writers") / key
+        self.path = (directory or WRITERS) / key
         self.file = None
 
     def __enter__(self):
