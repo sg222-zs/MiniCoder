@@ -74,10 +74,14 @@ class ToolSearchTool(Tool):
         for name, tool in agent._tool_by_name.copy().items():
             if name.startswith("mcp__") and name.split("__", 2)[1] in agent.mcp_pending:
                 candidates[name] = tool
+        # those that need no loading. A model that looks for one gets told so, or it would go on looking
+        ready = {name: tool for name, tool in agent._tool_by_name.copy().items() if name not in candidates and name != self.name}
         if query.lower().startswith("select:"):
             wanted = [n.strip() for n in query[7:].split(",") if n.strip()]
             found = [n for n in wanted if n in candidates]
             unknown = [n for n in wanted if n not in candidates]
+            have = [n for n in unknown if n in ready]
+            unknown = [n for n in unknown if n not in ready]
         else:
             terms = [t for t in re.split(r"[\s,]+", query.lower()) if t]
             scored = []
@@ -87,15 +91,23 @@ class ToolSearchTool(Tool):
                 if score:
                     scored.append((-score, name))
             found, unknown = [name for _, name in sorted(scored)[:MAX_RESULTS]], []
+            have = [] if found else [name for name in ready if any(len(term) > 2 and term in name.lower() for term in terms)]
+        at_once = f"Needs no loading, call it directly: {', '.join(have)}." if have else ""
+        if not found and have and not unknown:
+            return at_once
         if not found:
             pending = [name for name, done in agent.mcp_pending.items() if not done.is_set()]
             if pending:
                 return "No match yet. To wait for one connecting MCP server, search its name: " + ", ".join(pending)
             names = ", ".join(sorted(candidates)) or "none"
+            if have:
+                return f"{at_once} Not found: {', '.join(unknown)}. Tools to load: {names}"
             return f"Error: no tool matches {query!r}" + (f" (unknown: {', '.join(unknown)})" if unknown else "") + f". Tools to load: {names}"
         known = [n for n in found if n in agent.loaded and n not in agent.not_described([n])]
         agent.load(found)
         parts = [f"Loaded: {', '.join(found)}. They can be called from now on."]
+        if at_once:
+            parts.append(at_once)
         if unknown:
             parts.append(f"Not found: {', '.join(unknown)}.")
         if known:

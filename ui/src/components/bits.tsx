@@ -1,7 +1,9 @@
 import { t } from "../i18n.ts";
 import { useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
+import type { Added } from "../files.ts";
 import type { Attachment, Status } from "../protocol.ts";
 import { app } from "../store.ts";
+import { Kind } from "./FileName.tsx";
 
 const PATHS = {
   plus: "M8 3v10M3 8h10", search: "M7 12A5 5 0 1 0 7 2a5 5 0 0 0 0 10ZM10.8 10.8 14 14", close: "m4 4 8 8M12 4l-8 8",
@@ -184,7 +186,29 @@ export function Files({ session, files }: { session: string; files: Attachment[]
 }
 
 function Chip({ file: { name, read } }: { file: Attachment }) {
-  return <span className="file">{name}{read && <small title={t(READ[read][1])}>{t(READ[read][0])}</small>}</span>;
+  return <FileCard name={name} note={read && t(READ[read][0])} hint={read && t(READ[read][1])} />;
+}
+
+const extension = (name: string) => /[^.]\.([A-Za-z0-9]{1,5})$/.exec(name)?.[1] ?? "";
+const size = (bytes: number) => (bytes < 1024 ? `${bytes} B` : bytes < 1 << 20 ? `${Math.round(bytes / 1024)} KB` : `${(bytes / (1 << 20)).toFixed(1)} MB`);
+
+/** A file that goes with a message, as a page with its name and its kind. The kind is said once, below the name; the title has it all */
+function FileCard({ name, note, hint, children }: { name: string; note?: string; hint?: string; children?: ReactNode }) {
+  const kind = extension(name), stem = kind ? name.slice(0, -kind.length - 1) : name;
+  return (
+    <span className="file" title={hint ? `${name}\n${hint}` : name}>
+      <Kind path={name} />
+      <span className="about"><strong>{stem}</strong><small>{[kind.toUpperCase() || t`文件`, note].filter(Boolean).join(" · ")}</small></span>
+      {children}
+    </span>
+  );
+}
+
+/** The same before it is sent. A picture is shown as itself */
+export function AddedFile({ file, onRemove }: { file: Added; onRemove?: () => void }) {
+  const remove = onRemove && <button type="button" className="remove" aria-label={t`移除 ${file.name}`} title={t`移除 ${file.name}`} onClick={onRemove}><Icon name="close" /></button>;
+  if (file.preview) return <span className="thumb" title={file.name}><Zoomable src={file.preview} name={file.name} />{remove}</span>;
+  return <FileCard name={file.name} note={file.size === undefined ? undefined : size(file.size)}>{remove}</FileCard>;
 }
 
 const pictures = new Map<string, Promise<string>>();

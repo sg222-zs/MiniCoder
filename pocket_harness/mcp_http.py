@@ -1,14 +1,17 @@
 """MCP over Streamable HTTP; calls are never replayed and timeouts are cancelled.
 Only connecting is tried again: remote servers now and then drop a connection as it is made."""
 
+import contextlib
 import http.client
 import json
+import select
 import time
 from urllib.parse import urlsplit
 
 from .mcp import CANCEL_TIMEOUT, INIT_TIMEOUT, PROTOCOL_VERSION, MCPClient, MCPError, log
 
 _RESPONSE_LIMIT = 8 * 1024 * 1024  # room for the largest picture (attachments.MAX_IMAGE) in base64
+IDLE = 60  # seconds an open connection is kept for the next request. A new one over TLS costs up to a second
 CONNECT_AGAIN = (1, 3)  # seconds before the next try, if the connection breaks while a server is connected
 _RESERVED_HEADERS = {"accept", "content-type", "mcp-session-id", "mcp-protocol-version"}
 
@@ -36,6 +39,7 @@ class HTTPMCPClient(MCPClient):
         )):
             raise MCPError("MCP headers must map strings to strings")
         self._headers = {k: v for k, v in (headers or {}).items() if k.lower() not in _RESERVED_HEADERS}
+        self._idle: list[tuple[float, http.client.HTTPConnection]] = []  # (since when, connection)
         super().__init__(name, "")
 
     def _start(self):
@@ -92,9 +96,41 @@ class HTTPMCPClient(MCPClient):
         path = self._url.path or "/"
         if self._url.query:
             path += "?" + self._url.query
-        conn = connection(self._url.hostname, self._url.port, timeout=timeout)
-        conn.response_class = _Response
+        conn = self._kept()
+        if conn is None:
+            conn = connection(self._url.hostname, self._url.port, timeout=timeout)
+            conn.response_class = _Response
+        else:
+            conn.timeout = timeout
+            conn.sock.settimeout(timeout)
         return conn, path
+
+    def _kept(self) -> http.client.HTTPConnection | None:
+        """An open connection of an earlier request. Only one that the server has not closed meanwhile:
+        a call that fails on it is not sent again, since nobody knows whether it was carried out."""
+        while True:
+            with self._cond:
+                if not self._idle:
+                    return None
+                since, conn = self._idle.pop()
+            with contextlib.suppress(OSError, ValueError):
+                if time.monotonic() - since < IDLE and not select.select([conn.sock], [], [], 0)[0]:
+                    return conn  # to read there is only the end, or what nobody asked for
+            conn.close()
+
+    def _keep(self, conn: http.client.HTTPConnection, response: _Response, generation) -> bool:
+        """Keep it for the next request, if the answer has been read to its end."""
+        with contextlib.suppress(OSError, ValueError, http.client.HTTPException):
+            if not response.isclosed():  # the end of a stream comes right behind the reply, or much later
+                response._socket.settimeout(0.05)
+                while not response.isclosed() and response.read1(4096):
+                    pass
+            if response.isclosed() and conn.sock is not None:
+                with self._cond:
+                    if generation is self._generation and len(self._idle) < 4:
+                        self._idle.append((time.monotonic(), conn))
+                        return True
+        return False
 
     def _post(self, msg: dict, timeout: float, generation):
         with self._cond:
@@ -103,12 +139,13 @@ class HTTPMCPClient(MCPClient):
             headers = self._http_headers()
         conn, path = self._connection(timeout)
         deadline = time.monotonic() + timeout
-        request_sent = False
+        request_sent = kept = False
         try:
             conn.request("POST", path, body=json.dumps(msg).encode("utf-8"), headers=headers)
             request_sent = True
             with conn.getresponse() as response:
                 if "id" not in msg and response.status == 202:
+                    kept = self._keep(conn, response, generation)
                     return {}
                 if response.status != 200:
                     why = "it wants a login or a token, which it has not been given" if response.status in (401, 403) else "it answered with an error"
@@ -129,6 +166,7 @@ class HTTPMCPClient(MCPClient):
                                 if session is not None and (not session or not all("!" <= ch <= "~" for ch in session)):
                                     raise MCPError("MCP HTTP response has an invalid session ID")
                                 self._session_id = session
+                        kept = self._keep(conn, response, generation)
                         return reply
                 raise MCPError("MCP HTTP response ended without a matching reply")
         except (MCPError, OSError, ValueError, http.client.HTTPException) as e:
@@ -156,7 +194,8 @@ class HTTPMCPClient(MCPClient):
                 raise
             raise failure from e
         finally:
-            conn.close()
+            if not kept:
+                conn.close()
 
     def close(self):
         with self._cond:
@@ -165,9 +204,13 @@ class HTTPMCPClient(MCPClient):
             self._session_id = None
             self._protocol_version = None
             self._dead = MCPError(f"MCP server {self.name!r} closed")
-        if session is None:
+        conn, path = self._connection(CANCEL_TIMEOUT) if session is not None else (None, "")
+        with self._cond:
+            idle, self._idle = self._idle, []
+        for _, other in idle:
+            other.close()
+        if conn is None:
             return
-        conn, path = self._connection(CANCEL_TIMEOUT)
         try:
             conn.request("DELETE", path, headers=headers)
             with conn.getresponse():

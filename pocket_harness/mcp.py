@@ -31,6 +31,7 @@ from pathlib import Path
 
 from . import __version__, trust
 from .attachments import MAX_IMAGE, ToolResult, image_suffix, store
+from .outputs import tight
 from .tools.base import Tool
 
 log = logging.getLogger(__name__)
@@ -142,7 +143,7 @@ class MCPClient:
         """Run one remote tool. Returns its text, with its pictures as attachments."""
         result = self._request("tools/call", {"name": tool_name, "arguments": arguments}, self.call_timeout)
         parts = [_read_part(part, tool_name) for part in result.get("content") or []]
-        text = "\n".join(said for said, _ in parts)
+        text = "\n".join(tight(said) for said, _ in parts)
         pictures = [picture for _, picture in parts if picture is not None]
         if result.get("isError"):
             if not pictures:
@@ -151,7 +152,7 @@ class MCPClient:
         if pictures:
             return ToolResult(text, pictures)
         if not text and "structuredContent" in result:
-            return json.dumps(result["structuredContent"], ensure_ascii=False)
+            return json.dumps(result["structuredContent"], ensure_ascii=False, separators=(",", ":"))
         return text or "(no output)"
 
     def close(self):

@@ -8,6 +8,8 @@ parts. So a test run of ten minutes does not have to be repeated to see its midd
 
 import atexit
 import itertools
+import json
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -36,6 +38,29 @@ def fit(text: str, limit: int | None = None) -> str:
     except OSError:
         return shorten(text, limit)
     return shorten(text, limit, f"All of it is in {path}: search it with grep, or read a part with read_file")
+
+
+def tight(text: str) -> str:
+    """JSON without its indentation, and with \\u4e2d as the character that it is: the same data, often in
+    half of the tokens. Anything else stays as it is."""
+    if text[:1] not in "[{" or not ("\n" in text or "\\u" in text or '": ' in text):
+        return text
+    try:
+        json.loads(text)
+    except (ValueError, RecursionError):
+        return text
+    return _JSON.sub(lambda m: _readable(m[1]) if m[1] else "", text)
+
+
+_JSON = re.compile(r'("(?:[^"\\]|\\.)*")|\s+')
+
+
+def _readable(string: str) -> str:
+    """Only what cannot be mistaken: no quotes, backslashes, control characters or halves of a pair."""
+    def one(m) -> str:
+        char = chr(int(m[2], 16))
+        return m[1] + char if len(m[1]) % 2 == 0 and char.isprintable() and char not in '"\\' and not "\ud800" <= char <= "\udfff" else m[0]
+    return re.sub(r"(\\*)\\u([0-9a-fA-F]{4})", one, string) if "\\u" in string else string
 
 
 def _save(text: str) -> Path:

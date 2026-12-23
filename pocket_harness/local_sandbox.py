@@ -200,7 +200,7 @@ class LocalSandbox:
     ) -> tuple[subprocess.Popen, Callable[[], None]]:
         # without --die-with-parent: "parent" means the thread that starts it,
         # and a worker thread ends long before a background task does
-        proc = subprocess.Popen(
+        proc = _Contained(
             self.argv(command, cwd), stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
             env=self.env(), start_new_session=True,
         )
@@ -270,6 +270,19 @@ class LocalSandbox:
             if not self._replaced(path) and not any(Path(path).is_relative_to(p) for p in hidden):
                 hide(path)
         return argv
+
+
+class _Contained(subprocess.Popen):
+    """A command in the sandbox. What it leaves running, like the server of `(npm start &)`, ends with it:
+    every command has a network of its own, so nothing could reach it any more, and it stayed until the
+    computer was turned off."""
+
+    def wait(self, timeout=None):
+        ended_before = self.returncode is not None  # later its number may belong to another process
+        code = super().wait(timeout)
+        if not ended_before:
+            kill_tree(self)
+        return code
 
 
 def _open_sockets() -> list[str]:

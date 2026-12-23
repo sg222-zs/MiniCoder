@@ -4,8 +4,8 @@ import { apart } from "../diff.ts";
 import type { Arguments, Change, Decision, Memory, PluginParts } from "../protocol.ts";
 import { app, NO_FILES, useApp, type Prefs } from "../store.ts";
 import type { AddedMessage, Item, LlmRetry, Session, Tool, Turn } from "../state.ts";
-import { act, ago, alwaysLabel, changed, describe, duration, edited, failureKind, finder, isQuietTool, onDesktop, segments, short, shorten, spent, summary, verb, what, type Counted, type Segment } from "../tools.ts";
-import { Files, Fold, Icon, useCopied } from "./bits.tsx";
+import { act, ago, alwaysLabel, changed, describe, duration, edited, failureKind, finder, isQuietTool, onDesktop, segments, short, shorten, spent, summary, verb, what, withoutPage, type Counted, type Segment } from "../tools.ts";
+import { AddedFile, Files, Fold, Icon, useCopied } from "./bits.tsx";
 import { Ansi } from "./Colored.tsx";
 import { Count, Diff } from "./Diff.tsx";
 import { FileLink, Finder, Kind } from "./FileName.tsx";
@@ -16,6 +16,28 @@ import { StepsList, TurnStepsToggle } from "./StepsCard.tsx";
 
 /** What the lines of one conversation need to know about it */
 interface About { id: string; cwd: string; names: Record<string, string> }
+
+const AT_ONCE = 6_000, PER_FRAME = 20_000; // characters
+
+/** How many turns at the beginning are not drawn yet. A long conversation takes a fifth of a second to lay out:
+ * its end is there at once, and the rest is put above it, frame by frame. */
+function useUndrawn(id: string, turns: Turn[]): number {
+  const before = (from: number, room: number) => {
+    let at = from;
+    while (at > 0 && room > 0) room -= turns[--at]!.items.reduce((n, i) => n + ("text" in i && i.kind !== "thinking" ? i.text.length : 200), 200);
+    return at;
+  };
+  const [state, setState] = useState({ id: "", undrawn: 0 });
+  // turns that come later are drawn as they come. The first ones may arrive after the conversation was opened
+  const undrawn = state.id === id && turns.length ? state.undrawn : before(turns.length, AT_ONCE);
+  useEffect(() => {
+    if (!turns.length || (state.id === id && !undrawn)) return;
+    if (document.hidden) return setState({ id, undrawn: 0 }); // no frames then
+    const frame = requestAnimationFrame(() => setState({ id, undrawn: before(undrawn, PER_FRAME) }));
+    return () => cancelAnimationFrame(frame);
+  }, [id, undrawn, !turns.length, state.id]);
+  return undrawn;
+}
 
 export function Log({ session }: { session: Session }) {
   const { id, cwd, names, turns, stream } = session;
@@ -33,6 +55,12 @@ export function Log({ session }: { session: Session }) {
   const count = turns.length, undoable = turns.findLastIndex((t) => t.undo);
   const from = useApp((s) => s.projects?.flatMap((p) => [...p.sessions, ...p.archived]).find((x) => x.id === id)?.forked_from);
   const forkedAfter = useMemo(() => from ? lastCopied(turns, from.messages) : -1, [turns, from?.messages]);
+  const undrawn = useUndrawn(id, turns), height = useRef(0);
+  useLayoutEffect(() => { // what was put above must not move what is read
+    const s = scroll.current!;
+    if (!pinned.current && height.current) s.scrollTop += s.scrollHeight - height.current;
+    height.current = undrawn ? s.scrollHeight : 0;
+  }, [undrawn]);
   const newest = useApp((s) => s.outbox[id]?.at(-1)?.id);
   useLayoutEffect(() => {
     if (!newest || !scroll.current) return;
@@ -89,7 +117,8 @@ export function Log({ session }: { session: Session }) {
     >
       <Finder value={find}>
         <div className="log" ref={content} role="log" aria-label={t`对话`}>
-          {turns.map((turn, i) => {
+          {turns.slice(undrawn).map((turn, n) => {
+            const i = n + undrawn;
             const isLast = i === count - 1;
             const liveFocus = session.running && isLast ? (session.focus || session.todos.find((x) => x.status === "in_progress")?.content || "") : "";
             return (
@@ -115,7 +144,7 @@ export function Log({ session }: { session: Session }) {
         </button>
       </div>
     )}
-    <Places scroll={scroll} turns={turns} />
+    <Places scroll={scroll} turns={turns} undrawn={undrawn} />
     </>
   );
 }
@@ -123,7 +152,7 @@ export function Log({ session }: { session: Session }) {
 const MANY = 24; // places: more of them could not be told apart
 
 /** A dot for every message of the user, to go back to it */
-function Places({ scroll, turns }: { scroll: React.RefObject<HTMLDivElement | null>; turns: Turn[] }) {
+function Places({ scroll, turns, undrawn }: { scroll: React.RefObject<HTMLDivElement | null>; turns: Turn[]; undrawn: number }) {
   const [here, setHere] = useState(0);
   const asked = turns.flatMap(({ user }, i) => (user ? [{ i, text: apart(user.text).text || (user.text ? t`批注` : t`附件`) }] : [])).slice(-MANY);
   const sections = () => [...scroll.current!.querySelectorAll<HTMLElement>(".log > section")];
@@ -132,18 +161,18 @@ function Places({ scroll, turns }: { scroll: React.RefObject<HTMLDivElement | nu
     const look = () => {
       const top = box.getBoundingClientRect().top + box.clientHeight / 3;
       const end = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
-      setHere(end ? turns.length - 1 : Math.max(0, sections().findLastIndex((s) => s.getBoundingClientRect().top <= top)));
+      setHere(end ? turns.length - 1 : Math.max(0, undrawn + sections().findLastIndex((s) => s.getBoundingClientRect().top <= top)));
     };
     look();
     box.addEventListener("scroll", look, { passive: true });
     return () => box.removeEventListener("scroll", look);
-  }, [turns.length]);
+  }, [turns.length, undrawn]);
   if (asked.length < 2) return null;
   return (
     <nav className="places" aria-label={t`对话里的位置`}>
       {asked.map(({ i, text }) => (
         <button key={i} type="button" aria-current={i === here || undefined} aria-label={t`到：${text.slice(0, 60)}`} title={text.slice(0, 200)} data-tip={text.slice(0, 40)}
-          onClick={() => sections()[i]?.scrollIntoView({ behavior: "smooth", block: "start" })} />
+          onClick={() => sections()[i - undrawn]?.scrollIntoView({ behavior: "smooth", block: "start" })} />
       ))}
     </nav>
   );
@@ -189,7 +218,7 @@ const TurnView = memo(({ turn, running, compacting, stopping, waiting, focus, re
   const shown = worked ? worked.rest : turn.items;
   const list = steps === "all" ? shown.map((item) => ({ type: "item", item }) as const) : segments(shown);
   const row = (s: Segment | { type: "item"; item: Item }, busy: boolean) => (s.type === "item"
-    ? s.item.kind === "added" ? <AddedView key={s.item.key} turn={turn} added={s.item} running={running} {...about} /> : <ItemView key={s.item.key} item={s.item} {...about} />
+    ? s.item.kind === "added" ? <AddedView key={s.item.key} turn={turn} added={s.item} running={running} {...about} /> : <ItemView key={s.item.key} item={s.item} live={busy} {...about} />
     : (
       <Fold key={s.key} className="steps" summary={<StepsLine tools={s.tools} busy={busy} focus={busy ? focus : ""} {...about} />}>
         {() => <div className="body">{s.items.map((item) => item.kind !== "added" && <ItemView key={item.key} item={item} {...about} />)}</div>}
@@ -198,11 +227,7 @@ const TurnView = memo(({ turn, running, compacting, stopping, waiting, focus, re
   return (
     <section>
       {turn.user && (
-        <div className="user">
-          <Files session={about.id} files={turn.user.attachments} />
-          <Remarks remarks={remarks} />
-          {text && <span>{text}</span>}
-        </div>
+        <Message session={about.id} files={turn.user.attachments} remarks={remarks} text={text} />
       )}
       {turn.user && !running && <Below turn={turn} id={about.id} />}
       {(worked || turnSteps) && (
@@ -316,6 +341,46 @@ function Below({ turn, id, added }: { turn: Turn; id: string; added?: AddedMessa
   );
 }
 
+/** What the user sent: the files above, the words in a bubble */
+function Message({ session, files, remarks, text, added }: { session: string; files: AddedMessage["attachments"]; remarks: string[]; text: string; added?: boolean }) {
+  return (
+    <>
+      {files.length > 0 && <div className="sent"><Files session={session} files={files} /></div>}
+      {(remarks.length > 0 || text) && (
+        <div className={added ? "user added" : "user"}>
+          <Remarks remarks={remarks} />
+          {text && <Said text={text} />}
+        </div>
+      )}
+    </>
+  );
+}
+
+const MANY_LINES = 11; // folded to 8, see .said. A line or two more are not worth a button
+
+/** The words of the user. Long ones, mostly pasted, are folded: they would push the answer out of sight */
+function Said({ text }: { text: string }) {
+  const words = useRef<HTMLSpanElement>(null), [long, setLong] = useState(false), [open, setOpen] = useState(false);
+  useLayoutEffect(() => {
+    const el = words.current!, look = () => setLong(el.scrollHeight > MANY_LINES * parseFloat(getComputedStyle(el).lineHeight));
+    look();
+    const watch = new ResizeObserver(look); // the window may become narrower
+    watch.observe(el);
+    return () => watch.disconnect();
+  }, [text]);
+  return (
+    <>
+      <span ref={words} className={long && !open ? "said folded" : "said"}>{text}</span>
+      {long && (
+        <button type="button" className="quiet unfold" aria-expanded={open} onClick={(e) => {
+          if (open) e.currentTarget.closest(".user")!.scrollIntoView({ block: "nearest" });
+          setOpen(!open);
+        }}>{open ? t`收起` : t`展开全文`}<Icon name="chevron" /></button>
+      )}
+    </>
+  );
+}
+
 function Remarks({ remarks }: { remarks: string[] }) {
   if (!remarks.length) return null;
   return <Fold className="remarks" summary={<><Icon name="comment" />{t`${remarks.length} 条批注`}</>}>{() => <ul>{remarks.map((r, i) => <li key={i}>{r}</li>)}</ul>}</Fold>;
@@ -326,11 +391,7 @@ function AddedView({ turn, added, running, ...about }: { turn: Turn; added: Adde
   const { remarks, text } = useMemo(() => apart(added.text), [added.text]);
   return (
     <>
-      <div className="user added">
-        <Files session={about.id} files={added.attachments} />
-        <Remarks remarks={remarks} />
-        {text && <span>{text}</span>}
-      </div>
+      <Message session={about.id} files={added.attachments} remarks={remarks} text={text} added />
       {!running && <Below turn={turn} id={about.id} added={added} />}
     </>
   );
@@ -345,10 +406,8 @@ export function Waiting({ id, running }: { id: string; running: boolean }) {
     <section className="waiting" aria-label={t`等待发送的消息`}>
       {queued.map((q) => (
         <div key={q.id} className="queued" aria-busy={!q.sent || Boolean(q.taking)}>
-          <div className="user">
-            {q.draft.files.length > 0 && <small>{t`${q.draft.files.length} 个附件`}</small>}
-            {q.draft.text && <span>{q.draft.text}</span>}
-          </div>
+          {q.draft.files.length > 0 && <div className="sent"><div className="files">{q.draft.files.map((file, i) => <AddedFile key={i} file={file} />)}</div></div>}
+          {q.draft.text && <div className="user"><Said text={q.draft.text} /></div>}
           <div className="below">
             <small>{running && (q.followUp || q.draft.task) ? t`下一轮执行` : running ? t`做完当前这一步就会看到` : t`等待发送`}</small>
             {running && <button type="button" className="quiet" title={t`停掉这一轮，马上处理排队的消息。正在运行的命令会被停止`} disabled={!q.sent} onClick={() => app.sendNow(id)}><Icon name="send" />{t`立即发送`}</button>}
@@ -427,9 +486,9 @@ function StepsLine({ tools, busy, focus, cwd, names }: { tools: Tool[]; busy: bo
 
 const OUTCOME: Record<Decision | "interrupted", string> = { once: "已允许", always: "已允许", deny: "已拒绝", interrupted: "已中断" };
 
-const ItemView = memo(({ item, ...about }: { item: Exclude<Item, AddedMessage> } & About) => {
+const ItemView = memo(({ item, live = false, ...about }: { item: Exclude<Item, AddedMessage>; live?: boolean } & About) => {
   switch (item.kind) {
-    case "text": return <Markdown text={item.text} />;
+    case "text": return <Markdown text={item.text} live={live} />;
     case "tool": return <ToolView tool={item} {...about} />;
     case "thinking":
       return <Fold className="tool thinking" summary={<span className="words">{t`思考过程`}</span>}>{() => <div className="body">{item.text}</div>}</Fold>;
@@ -443,7 +502,7 @@ const ItemView = memo(({ item, ...about }: { item: Exclude<Item, AddedMessage> }
         case "retry": return <p className="status">{t`验收未通过，继续处理`} · {item.text}</p>;
         case "compacted":
           return <p className="status"><Icon name="compact" />{item.summary ? t` 更早的对话已写成摘要，上下文从 ${short(item.before)} 降到 ${short(item.after)} token。` : t` 已清掉旧的工具结果，上下文从 ${short(item.before)} 降到 ${short(item.after)} token。`}</p>;
-        case "error": return <p className="status bad">{t`出错了：${item.text}`}</p>;
+        case "error": return <p className="status bad">{t`出错了：${withoutPage(item.text)}`}</p>;
         case "images_hidden":
           return (
             <p className="status">
@@ -473,7 +532,7 @@ const ItemView = memo(({ item, ...about }: { item: Exclude<Item, AddedMessage> }
           return <Remembered memory={item.memory} id={about.id} />;
       }
   }
-}, (a, b) => a.item === b.item && a.id === b.id && a.names === b.names);
+}, (a, b) => a.item === b.item && a.live === b.live && a.id === b.id && a.names === b.names);
 
 /** "Remembered: ...", which can be deleted right there (U7) */
 function Remembered({ memory, id }: { memory: Memory; id: string }) {

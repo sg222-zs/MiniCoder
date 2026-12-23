@@ -2,9 +2,6 @@
 // The shell runs in the desktop shell (desktop/src/pty.rs), in the folder where the conversation works.
 import { t } from "../i18n.ts";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { FitAddon } from "@xterm/addon-fit";
-import { Terminal as XTerm } from "@xterm/xterm";
-import "@xterm/xterm/css/xterm.css";
 import { app, explain, useApp } from "../store.ts";
 import type { Task } from "../protocol.ts";
 import type { Command, Session, Tool } from "../state.ts";
@@ -32,37 +29,42 @@ export function TerminalView({ session }: { session: Session }) {
   const term = useApp((s) => s.terminals[session.id]), box = useRef<HTMLDivElement>(null);
   const ended = term?.ended ?? false;
   useEffect(() => {
-    const view = withStyles(() => {
-      const made = new XTerm({
-        cursorBlink: true, fontSize: 13, scrollback: 5000, allowProposedApi: false,
-        fontFamily: getComputedStyle(document.documentElement).getPropertyValue("--mono") || "monospace",
-        theme: { background: colour("--bg", "#16181d"), foreground: colour("--text", "#e6e6e6"), cursor: colour("--accent", "#8ab4ff") },
+    let open = true, close = () => {};
+    void import("../xterm.ts").then(({ FitAddon, XTerm }) => {
+      if (!open) return;
+      const view = withStyles(() => {
+        const made = new XTerm({
+          cursorBlink: true, fontSize: 13, scrollback: 5000, allowProposedApi: false,
+          fontFamily: getComputedStyle(document.documentElement).getPropertyValue("--mono") || "monospace",
+          theme: { background: colour("--bg", "#16181d"), foreground: colour("--text", "#e6e6e6"), cursor: colour("--accent", "#8ab4ff") },
+        });
+        made.open(box.current!);
+        return made;
       });
-      made.open(box.current!);
-      return made;
+      const fit = new FitAddon();
+      view.loadAddon(fit);
+      fit.fit();
+      const { said, stop } = app.watchTerminal(session.id, (bytes) => {
+        if (bytes) view.write(bytes);
+        else view.write(`\r\n\x1b[2m${t`[已结束]`}\x1b[0m\r\n`);
+      });
+      for (const bytes of said) view.write(bytes);
+      void app.startTerminal(session.id, view.cols, view.rows);
+      const typed = view.onData((data) => app.typeInTerminal(session.id, data));
+      const resized = view.onResize(({ cols, rows }) => app.resizeTerminal(session.id, cols, rows));
+      const seen = new ResizeObserver(() => { if (box.current?.offsetWidth) fit.fit(); });
+      seen.observe(box.current!);
+      view.focus();
+      close = () => {
+        seen.disconnect();
+        typed.dispose();
+        resized.dispose();
+        stop();
+        view.dispose();
+        forgetStyles();
+      };
     });
-    const fit = new FitAddon();
-    view.loadAddon(fit);
-    fit.fit();
-    const { said, stop } = app.watchTerminal(session.id, (bytes) => {
-      if (bytes) view.write(bytes);
-      else view.write(`\r\n\x1b[2m${t`[已结束]`}\x1b[0m\r\n`);
-    });
-    for (const bytes of said) view.write(bytes);
-    void app.startTerminal(session.id, view.cols, view.rows);
-    const typed = view.onData((data) => app.typeInTerminal(session.id, data));
-    const resized = view.onResize(({ cols, rows }) => app.resizeTerminal(session.id, cols, rows));
-    const seen = new ResizeObserver(() => { if (box.current?.offsetWidth) fit.fit(); });
-    seen.observe(box.current!);
-    view.focus();
-    return () => {
-      seen.disconnect();
-      typed.dispose();
-      resized.dispose();
-      stop();
-      view.dispose();
-      forgetStyles();
-    };
+    return () => { open = false; close(); };
   }, [session.id, ended]);
   return (
     <div className="content terminal">
@@ -75,7 +77,7 @@ export function TerminalView({ session }: { session: Session }) {
       </div>
       {term?.problem && <p className="status bad">{t`终端没能打开：${term.problem}`}</p>}
       <p className="hint">{t`这里输入的命令由你自己运行，不受 Pocket Harness 的沙箱和撤销保护。`}</p>
-      <div className="screen" ref={box} />
+      <div className="screen"><div ref={box} /></div>
       <Jobs session={session} />
     </div>
   );

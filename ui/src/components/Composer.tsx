@@ -5,7 +5,7 @@ import type { Choice, Usage } from "../protocol.ts";
 import { app, frontPage, isEmpty, NEW, NOTHING, useApp, useSession } from "../store.ts";
 import { short } from "../tools.ts";
 import type { Session } from "../state.ts";
-import { Icon, useMenu, Zoomable, type IconName } from "./bits.tsx";
+import { AddedFile, Icon, useMenu, Zoomable, type IconName } from "./bits.tsx";
 import { ModelMenu, ModeMenu } from "./Choosers.tsx";
 import { Suggestions, useSuggestions } from "./Suggest.tsx";
 
@@ -146,22 +146,20 @@ export function Composer({ children }: { children?: ReactNode }) {
         {(draft.files.length > 0 || draft.comments.length > 0 || draft.marks.length > 0) && (
           <div className="added" aria-label={t`附件`}>
             {draft.files.map((file, i) => (
-              <div key={i} className={file.preview ? "has-img" : undefined} title={file.name}>
-                {file.preview ? <Zoomable src={file.preview} name={file.name} /> : <span>{file.name}</span>}
-                <button type="button" aria-label={t`移除 ${file.name}`} onClick={() => app.edit(view, { files: draft.files.filter((f) => f !== file) })}><Icon name="close" /></button>
-              </div>
+              <AddedFile key={i} file={file} onRemove={() => app.edit(view, { files: draft.files.filter((f) => f !== file) })} />
             ))}
             {draft.marks.map((mark, i) => (
-              <div key={`mark ${i}`} title={`${mark.selector}\n${mark.said}`}>
-                {mark.picture && <Zoomable src={`data:image/jpeg;base64,${mark.picture}`} name={mark.said} />}
-                <span><Icon name="pin" /> {mark.said}</span>
-                <button type="button" aria-label={t`移除批注 ${mark.said}`} onClick={() => app.edit(view, { marks: draft.marks.filter((m) => m !== mark) })}><Icon name="close" /></button>
+              <div key={`mark ${i}`} className="file" title={`${mark.selector}\n${mark.said}`}>
+                {mark.picture ? <Zoomable src={`data:image/jpeg;base64,${mark.picture}`} name={mark.said} /> : <span className="tile"><Icon name="pin" /></span>}
+                <span className="about"><strong>{mark.said}</strong><small>{t`网页批注`}</small></span>
+                <button type="button" className="remove" aria-label={t`移除批注 ${mark.said}`} onClick={() => app.edit(view, { marks: draft.marks.filter((m) => m !== mark) })}><Icon name="close" /></button>
               </div>
             ))}
             {draft.comments.length > 0 && (
-              <div>
-                <span><Icon name="comment" /> {t`${draft.comments.length} 条评论`}</span>
-                <button type="button" aria-label={t`移除全部评论`} onClick={() => app.edit(view, { comments: [] })}><Icon name="close" /></button>
+              <div className="file">
+                <span className="tile"><Icon name="comment" /></span>
+                <span className="about"><strong>{t`${draft.comments.length} 条评论`}</strong><small>{t`对改动的评论`}</small></span>
+                <button type="button" className="remove" aria-label={t`移除全部评论`} onClick={() => app.edit(view, { comments: [] })}><Icon name="close" /></button>
               </div>
             )}
           </div>

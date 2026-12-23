@@ -38,10 +38,13 @@ MAX_STALE = 256
 BY_USER = 2.0  # seconds after a click or a key of the user in which a new page counts as their wish
 MAX_HEIGHT = 5000  # of a page in the panel: one as wide as a desktop is made much smaller in a narrow panel, and has to fill it
 PACE = 0.033  # seconds between two pictures. 60 a second would cost twice the work
+STILL = 1.2  # seconds without new text, after which a page of the web counts as finished, whatever it still loads
+EMPTY = 10  # seconds to wait for a page that shows nothing yet
 QUIET = 0.35  # seconds without a request, after which a page counts as finished
 ACTIONS = ("click", "type", "press", "select", "hover", "scroll", "back", "forward", "reload", "wait", "resize", "upload")
 NEEDS_REF = ("click", "type", "select", "hover", "upload")
 NEEDS_TEXT = ("type", "press", "select", "wait", "resize", "upload")
+LONGEST_PAUSE = 30  # seconds
 WAIT = 20.0  # seconds, the longest that wait waits
 # width, height, pixels per point, touch. Common sizes, not those of one device
 DEVICES = {"mobile": (390, 844, 3.0, True), "tablet": (820, 1180, 2.0, True)}
@@ -481,7 +484,7 @@ class Tab:
 
     # -- what the tools ask for -----------------------------------------------------------
 
-    def open(self, url: str, anywhere: bool = False) -> dict:
+    def open(self, url: str, anywhere: bool = False, wait: float = 0) -> dict:
         host = host_of(url)
         if host is None:
             raise BrowserError("the address must begin with http:// or https://")
@@ -493,18 +496,23 @@ class Tab:
             self._loading = True
             self._last = time.monotonic()
             self.status = 0
+            cursor = self._sequence
             self._acting = True
             try:
                 problem = self._chrome.call("Page.navigate", self.session, timeout=30, url=self._to_open(url)).get("errorText")
                 # with a note, that says it: another site, a download
                 if problem and not self._notes and not (problem == "net::ERR_HTTP_RESPONSE_CODE_FAILURE" and self.status):
                     raise BrowserError(f"{url} could not be opened ({problem}): {_why(problem, is_local(host))}")
-                self._settle(3 if self.background else 15)
+                self._settle(3 if self.background else 15, opened=url)
+                self._pause(wait)
             finally:
                 self._acting, self._acted_at = False, time.monotonic()
             lines = self._read()
             self._judge(lines)
-            return self._result(lines)
+            result = self._result(lines)
+            if is_local(host_of(self.url)):  # what the model works on: it would ask for the console next
+                result["errors"] = self._hide(list(dict.fromkeys(f"{source}: {msg}" for seq, source, msg in list(self._errors) if seq > cursor))[:6])
+            return result
 
     def _judge(self, lines: list[str]) -> None:
         """A note on what is wrong with a page that has come, so that the model does not take an error page for
@@ -546,7 +554,7 @@ class Tab:
         code = "ambiguous_ref" if len(matches) > 1 else "stale_ref"
         raise BrowserError(f"{code}: there is no {ref} safely usable here. {self.snapshot} {str(nearby)[:900]}")
 
-    def act(self, action, ref=None, text=None, host=None, submit=False, snapshot_id=None, wait_for=None, timeout_ms=5000):
+    def act(self, action, ref=None, text=None, host=None, submit=False, snapshot_id=None, wait_for=None, timeout_ms=5000, wait: float = 0):
         if submit and action != "type":
             raise BrowserError("submit requires type")
         if action not in ACTIONS or action in NEEDS_REF and not ref:
@@ -610,6 +618,9 @@ class Tab:
                     now = self._wait_for(wait_for, timeout_ms, url, after_action=action != "wait")
                 else:
                     self._settle(6)
+                if wait:
+                    self._pause(wait)
+                    now = None
             finally:
                 self._acting, self._acted_at = False, time.monotonic()
                 self._accept = False
@@ -929,14 +940,44 @@ class Tab:
             self.title = title
             self._changed()
 
-    def _settle(self, longest: float) -> None:
-        """Until the page has loaded and is quiet, or it takes too long: some never are."""
-        end = time.monotonic() + longest
+    def _settle(self, longest: float, opened: str = "") -> None:
+        """Until the page has loaded and is quiet, or it takes too long: some never are.
+        opened: the address of a new page. One of the web is done when its text is: advertisements load on and on."""
+        begun = time.monotonic()
+        end, text, since, looked = begun + longest, 0, begun, begun
+        web = bool(opened) and not is_local(host_of(opened))
+        if web:
+            end = begun + max(longest, EMPTY)
         time.sleep(0.08)  # what an action sets off begins a little later
         while time.monotonic() < end and not self.crashed:
             if not self._loading and not self._requests and time.monotonic() - self._last > QUIET:
                 return
+            now = time.monotonic()
+            if web and now - looked > 0.4:
+                looked, found = now, self._text_length()
+                if found != text:
+                    text, since = found, now
+                elif text > 200 and now - since > STILL:
+                    return
+                if text > 200 and now > begun + longest:
+                    return  # it still grows, but there is something to read
             time.sleep(0.04)
+
+    def _pause(self, seconds: float) -> None:
+        """Let it run: an animation, a countdown, a test of the page by itself."""
+        end = time.monotonic() + min(seconds, LONGEST_PAUSE)
+        while time.monotonic() < end and not self.crashed:
+            time.sleep(0.05)
+
+    def _text_length(self) -> int:
+        """0 as well while the page is being read, and its text may end anywhere."""
+        try:
+            said = self._chrome.call("Runtime.evaluate", self.session, timeout=2, returnByValue=True,
+                                     expression="document.readyState === 'loading' || !document.body ? 0 : document.body.innerText.length")
+        except BrowserError:
+            return 0
+        found = said.get("result", {}).get("value")
+        return found if isinstance(found, int) else 0
 
     # -- the page as text ------------------------------------------------------------------
 

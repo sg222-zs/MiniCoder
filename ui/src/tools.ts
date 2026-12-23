@@ -242,3 +242,11 @@ export function finder(paths: Iterable<string>): (text: string) => string | null
 export function short(tokens: number): string {
   return tokens < 1000 ? `${tokens}` : tokens < 1_000_000 ? `${Math.round(tokens / 1000)}k` : `${(tokens / 1_000_000).toFixed(1)}M`;
 }
+
+/** What a service said, without the source of the page that a proxy in between answered with: only its title */
+export function withoutPage(text: string): string {
+  const at = text.search(/<!doctype html|<html[\s>]/i);
+  if (at < 0) return text;
+  const title = /<title[^>]*>([^<]*)<\/title>/i.exec(text.slice(at))?.[1]?.trim() ?? "";
+  return `${text.slice(0, at)}${title}`.replace(/[\s:-]+$/, "").trim() || text.slice(0, 200);
+}

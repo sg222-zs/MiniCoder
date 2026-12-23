@@ -142,10 +142,16 @@ function Controls() {
 
 function Heading({ session }: { session: Session }) {
   useApp((s) => s.projects); // the title comes from there
-  const project = useApp((s) => s.projects?.find((p) => p.path === session.project)?.name) ?? session.project.split(/[\\/]/).pop();
+  const project = useApp((s) => s.projects?.find((p) => p.path === session.project)), title = app.title(session.id);
   return (
     <div className="where">
-      <span title={session.cwd}>{project}</span><i>/</i><h1 title={app.title(session.id)}>{app.title(session.id)}</h1>
+      <button type="button" className="quiet" disabled={!project} title={project ? `${session.cwd}\n${t`点击打开项目设置`}` : session.cwd} onClick={() => void app.openProject(session.project)}>
+        <span>{project?.name ?? session.project.split(/[\\/]/).pop()}</span>
+      </button>
+      <i aria-hidden="true">/</i>
+      <h1>
+        <button type="button" className="quiet" disabled={!app.saved(session.id)} title={app.saved(session.id) ? `${title}\n${t`点击重命名`}` : title} onClick={() => void app.renameSession(session.id)}><span>{title}</span></button>
+      </h1>
     </div>
   );
 }
@@ -183,14 +189,8 @@ function NewChat() {
   const settings = useApp((s) => s.settings), pending = useApp((s) => Boolean(s.outbox[NEW]));
   if (pending) return <Conversation session={undefined} />;
   return (
-    <>
-      <div className="fresh">
-        <Mark />
-        <h1>{t`今天想做点什么？`}</h1>
-        <div className="ideas">
-          {IDEAS.map(([icon, name, text]) => <button key={name} type="button" onClick={() => { app.edit(NEW, { text: t(text) }); app.focusField(); }}><Icon name={icon} /><span>{t(name)}</span></button>)}
-        </div>
-      </div>
+    <div className="welcome">
+      <h1><Mark />{t`今天想做点什么？`}</h1>
       <div className="bottom">
         <Notices />
         {settings && !settings.providers.some((p) => p.key) && (
@@ -198,7 +198,10 @@ function NewChat() {
         )}
         <Composer><Place /></Composer>
       </div>
-    </>
+      <div className="ideas">
+        {IDEAS.map(([icon, name, text]) => <button key={name} type="button" onClick={() => { app.edit(NEW, { text: t(text) }); app.focusField(); }}><Icon name={icon} /><span>{t(name)}</span></button>)}
+      </div>
+    </div>
   );
 }
 

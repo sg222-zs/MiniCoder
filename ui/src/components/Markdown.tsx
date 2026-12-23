@@ -1,7 +1,8 @@
 import { t } from "../i18n.ts";
 import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent, type ReactNode } from "react";
-import { parse, parseFileRef, type Alert, type Block, type Inline } from "../markdown.ts";
+import { parse, parseFileRef, reader, type Alert, type Block, type Inline } from "../markdown.ts";
 import { renderMermaid } from "../mermaid.ts";
+import { useSmooth } from "../smooth.ts";
 import { app, type Prefs } from "../store.ts";
 import { Icon, useCopied, usePicture, Zoomable } from "./bits.tsx";
 import { Colored } from "./Colored.tsx";
@@ -22,9 +23,11 @@ function plain(nodes: Inline[]): string {
   }).join("");
 }
 
-/** While a reply streams in, only its last block has a new `source`, so only that one is drawn again. */
-export function Markdown({ text }: { text: string }) {
-  const parsed = useMemo(() => parse(text), [text]);
+/** While a reply streams in, only its last block has a new `source`, so only that one is drawn again.
+ * live: it does stream in, and is shown at an even pace */
+export function Markdown({ text, live = false }: { text: string; live?: boolean }) {
+  const shown = useSmooth(text, live), growing = live || shown !== text, grow = useRef<ReturnType<typeof reader>>(null);
+  const parsed = useMemo(() => (growing ? (grow.current ??= reader())(shown) : parse(shown)), [shown, growing]);
   const notes = useMemo(() => {
     const map = new Map<string, string>();
     for (const { block } of parsed) {

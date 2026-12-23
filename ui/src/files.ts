@@ -9,6 +9,7 @@ export interface Added {
   name: string;
   /** a small picture of it, as a data: URL */
   preview?: string;
+  size?: number;
   /** its content, or the number under which the desktop shell knows it */
   from: { blob: Blob } | { dropped: number } | { sent: Attachment; fromParent?: boolean };
 }

@@ -54,17 +54,55 @@ const SUMMARY_LINE = /^ {0,3}<summary>(.*?)<\/summary>\s*$/i;
 const interrupts = (line: string) => [HEADING, RULE, QUOTE, FENCE, ITEM, FOOTNOTE, DISPLAY, DETAILS_OPEN].some((p) => p.test(line));
 const indent = (line: string) => line.length - line.trimStart().length;
 
+export interface Part { source: string; block: Block }
+
 /** The top-level blocks with the text each was made from. A reply that grows
  * changes only its last block, and the others need not be drawn again. */
-export function parse(text: string): { source: string; block: Block }[] {
-  const lines = text.split("\n"), found = [];
-  for (let at = 0; at < lines.length;) {
+export function parse(text: string): Part[] {
+  return read(text.split("\n")).map(({ source, block }) => ({ source, block }));
+}
+
+function read(lines: string[], from = 0): (Part & { line: number })[] {
+  const found = [];
+  for (let at = from; at < lines.length;) {
     if (!lines[at]!.trim()) { at++; continue; }
     const [block, end] = next(lines, at);
-    found.push({ source: lines.slice(at, end).join("\n"), block });
+    found.push({ source: lines.slice(at, end).join("\n"), block, line: at });
     at = end;
   }
   return found;
+}
+
+/** parse() for a text that grows: only its end is read again. What is written there but not
+ * finished, like **bold, already looks as it will, or the lines would jump when it is closed. */
+export function reader(): (text: string) => Part[] {
+  let before = "", found: ReturnType<typeof read> = [];
+  return (text) => {
+    // the last block may still join the one before it: "2" becomes "2. second". A <details> may take in many
+    const kept = text.startsWith(before) && !/<details>/i.test(text) ? found.slice(0, -2) : [];
+    found = [...kept, ...read(text.split("\n"), found[kept.length] && kept.length ? found[kept.length]!.line : 0)];
+    before = text;
+    const last = found.at(-1);
+    if (!last || last.block.type === "code" || last.block.type === "math") return found;
+    const source = mended(last.source);
+    return source === last.source ? found : [...found.slice(0, -1), ...parse(source)];
+  };
+}
+
+/** The text of an unfinished block, with what it leaves open closed or not shown yet. */
+export function mended(source: string): string {
+  const end = source.lastIndexOf("\n") + 1, line = source.slice(end);
+  // the head of a table is one only with the line below it
+  if (/^\s*\|[^\n]*(\n[\s|:-]*)?$/.test(source)) return "";
+  if (/^\s*([-*+]|\d{1,9}[.)]|#{1,6}|>)?\s*$/.test(line)) return source.slice(0, end); // a mark without its words
+  let rest = line.replace(/!?\[([^[\]\n]*)(\](\([^()\s]*)?)?$/, "$1"); // a link without its address
+  const ticks = rest.split("`").length - 1;
+  if (ticks % 2) rest = rest.endsWith("`") ? rest.replace(/`+$/, "") : `${rest}\``;
+  else {
+    const words = rest.replace(/`[^`]*`/g, "");
+    if (words.split("**").length % 2 === 0) rest = /\*\*\s*$/.test(rest) ? rest.replace(/\*+\s*$/, "") : `${rest.replace(/\*$/, "").trimEnd()}**`;
+  }
+  return source.slice(0, end) + rest;
 }
 
 const blocks = (lines: string[]) => parse(lines.join("\n")).map((b) => b.block);

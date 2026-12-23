@@ -31,11 +31,14 @@ import zlib
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
+from xml.etree import ElementTree
 
 from . import __version__
+from .outputs import tight
 
 MAX_BYTES = 3_000_000
 MAX_REDIRECTS = 5
+MAX_ABOUT = 300  # characters of the description of an entry of a feed
 STEP_TIMEOUT = 10  # seconds for one connect or read
 DEADLINE = 30  # seconds for one request; a server that drips bytes resets the other limit
 USER_AGENT = f"Mozilla/5.0 (compatible; PocketHarness/{__version__})"
@@ -238,7 +241,52 @@ def page_text(page: Page) -> tuple[str, str]:
     if not html and not (kind.startswith("text/") or re.search(r"[/+](json|xml|javascript|yaml|toml)$", kind)):
         raise FetchError(f"the address returns {kind}, not text")
     text = _decode(page, html)
-    return extract(text, page.url) if html else ("", text)
+    if html:
+        return extract(text, page.url)
+    if kind.endswith("json"):
+        return "", tight(text)
+    return (feed(text) if "xml" in kind or text.lstrip()[:5] == "<?xml" else None) or ("", text)
+
+
+def feed(xml: str) -> tuple[str, str] | None:
+    """Title and entries of an RSS or Atom feed, or None if it is none. As it comes, more than half of it is
+    markup, and the description often says the headline again."""
+    if "<!ENTITY" in xml or not re.search(r"<(rss|feed|rdf:RDF)[\s>]", xml[:2000]):
+        return None  # entities can blow up, and no feed needs its own
+    try:
+        root = ElementTree.fromstring(xml.strip())
+    except ElementTree.ParseError:
+        return None  # cut off or broken: as it is
+
+    def name(e) -> str:
+        return e.tag.rpartition("}")[2] if isinstance(e.tag, str) else ""
+
+    def said(e, *names: str) -> str:
+        for wanted in names:
+            for child in e:
+                if name(child) == wanted and (text := "".join(child.itertext()).strip()):
+                    return " ".join((extract(text)[1] if "<" in text or "&" in text else text).split())
+        return ""
+
+    def link(e) -> str:
+        links = [c for c in e if name(c) == "link"]
+        found = next((c for c in links if c.get("rel", "alternate") == "alternate"), None)
+        return ((found.text or "").strip() or found.get("href", "")) if found is not None else ""
+
+    entries = []
+    for e in root.iter():
+        if name(e) not in ("item", "entry"):
+            continue
+        title, about = said(e, "title"), said(e, "description", "summary", "content")
+        facts = " · ".join(filter(None, [said(e, "pubDate", "published", "updated", "date"), said(e, "source")]))
+        plain = re.sub(r"\]\([^)]*\)|\[", "", about)
+        if title and plain.startswith(title):
+            about = ""
+        about = about if len(about) <= MAX_ABOUT else about[:MAX_ABOUT].rstrip() + "..."
+        head = f"[{title or 'untitled'}]({link(e)})" if link(e) else title
+        entries.append(f"- {head}" + (f" · {facts}" if facts else "") + (f"\n  {about}" if about else ""))
+    channel = next((c for c in root if name(c) == "channel"), root)
+    return (said(channel, "title"), "\n".join(entries)) if entries else None
 
 
 def _decode(page: Page, html: bool) -> str:

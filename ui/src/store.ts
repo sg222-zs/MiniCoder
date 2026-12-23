@@ -948,7 +948,7 @@ export class App {
       if (this.draft(key).files.length >= MAX_FILES) { refuse(t`一条消息最多带 ${MAX_FILES} 个文件。`); break; }
       if (file.size > MAX_BYTES) { refuse(t`${file.name} 太大，文件不能超过 50 MB。`); continue; }
       try {
-        const added = file.picture ? await shrink(file.name, await file.read()) : { name: file.name, from: file.from };
+        const added = file.picture ? await shrink(file.name, await file.read()) : { name: file.name, size: file.size, from: file.from };
         this.edit(key, { files: [...this.draft(key).files, added] });
       } catch {
         refuse(t`打不开图片 ${file.name}，格式可能不受支持。`);
