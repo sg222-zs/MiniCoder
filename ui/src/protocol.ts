@@ -216,6 +216,9 @@ export interface ApprovalRequest {
   /** browser_act: where, and on what. Its arguments have only a ref */
   page?: string;
   element?: string;
+  /** pocket_harness: what would be installed, or switched */
+  extension?: { kind: "plugins" | "skills" | "servers"; parts: PluginParts[]; source: string };
+  setting?: { name: string; value: boolean };
   /** computer: the program, its window. sensitive: it asks every time. takeover: with the user's own mouse */
   app?: string;
   window_title?: string;

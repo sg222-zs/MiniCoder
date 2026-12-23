@@ -470,11 +470,14 @@ function takeBack(s: Session, left: { text: number; thinking: number }): void {
 
 const same = (a: Arguments, b: Arguments) => JSON.stringify(a) === JSON.stringify(b);
 
+/** what models also write, see pocket_harness/tools/todo.py */
+const TODO_WORDS: Record<string, TodoStatus> = { completed: "done", complete: "done", todo: "pending", cancelled: "skipped", canceled: "skipped", blocked: "failed" };
 const TODO_STATUSES = new Set<string>(["pending", "in_progress", "done", "skipped", "failed"]);
 
 function todos({ tasks }: Arguments): Todo[] {
   return Array.isArray(tasks)
-    ? tasks.filter((t): t is Todo => typeof t?.content === "string" && typeof t?.status === "string" && TODO_STATUSES.has(t.status))
+    ? tasks.map((t) => (Object.hasOwn(TODO_WORDS, t?.status) ? { ...t, status: TODO_WORDS[t.status] } : t))
+      .filter((t): t is Todo => typeof t?.content === "string" && typeof t?.status === "string" && TODO_STATUSES.has(t.status))
     : [];
 }
 

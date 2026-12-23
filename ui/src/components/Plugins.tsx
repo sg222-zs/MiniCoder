@@ -22,14 +22,15 @@ function counts(p: PluginParts): string {
 }
 
 /** What it would do here. The commands first: they are what a user has to trust */
-function Parts({ plugin }: { plugin: PluginParts }) {
+export function Parts({ plugin }: { plugin: PluginParts }) {
   const runs = [...plugin.hooks.map((h) => ({ when: `${t(EVENTS[h.event] ?? h.event)}${h.matcher ? `（${h.matcher}）` : ""}`, what: h.runs })),
     ...plugin.servers.map((s) => ({ when: s.remote ? t`连接远程服务器 ${s.name}` : t`启动服务器 ${s.name}`, what: s.runs }))];
   return (
     <div className="read parts">
       {runs.length > 0 && (
         <section>
-          <h4 className="warn">{t`会在你的电脑上运行，不受沙箱限制`}</h4>
+          {plugin.hooks.length > 0 || plugin.servers.some((s) => !s.remote) ? <h4 className="warn">{t`会在你的电脑上运行，不受沙箱限制`}</h4>
+            : <h4>{t`会连接远程服务器，不在你的电脑上运行程序`}</h4>}
           <ul>{runs.map((r, i) => <li key={i}><small>{r.when}</small><code>{r.what}</code></li>)}</ul>
         </section>
       )}

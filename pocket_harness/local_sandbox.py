@@ -224,6 +224,14 @@ class LocalSandbox:
 
     # -- the boundary ------------------------------------------------------------------
 
+    def hides(self, command: str) -> list[str]:
+        """The places a command names that are hidden from it. They look empty, and a model took that for the
+        truth: it had just installed something there, and searched for it again and again."""
+        said = command.replace("$HOME/", "~/").replace("${HOME}/", "~/").replace(f"{Path.home()}/", "~/")
+        shown = [s for s in self.readable if s.startswith("~/")]
+        said = re.sub("|".join(re.escape(s) for s in shown) or r"\Z.", "", said)
+        return [c for c in CREDENTIALS if re.search(re.escape(c) + r"(?![\w-])", said)]
+
     def _replaced(self, path: str) -> bool:
         """Does the sandbox have something else of its own there?"""
         return not self.boundary.inside(path) and any(

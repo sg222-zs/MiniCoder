@@ -12,6 +12,7 @@ export function shorten(path: string, cwd: string): string {
 /** the one argument that says it */
 export function what(args: Arguments, cwd: string, names: Record<string, string>): string {
   if (typeof args.action === "string" && isDesktop(args)) return onDesktop(args);
+  if (typeof args.action === "string" && args.action in HARNESS) return `${t(HARNESS[args.action]!)} ${args.source ?? args.name ?? ""}`.trim();
   if (typeof args.action === "string") return args.action in SERVER ? `${t(SERVER[args.action]!)} ${args.command ?? ""}`.trim() : act(args);
   if (Array.isArray(args.questions)) {
     const labels = args.questions
@@ -26,6 +27,7 @@ export function what(args: Arguments, cwd: string, names: Record<string, string>
   return names[value.split(/[\\/]/).pop()!] ?? shorten(value, cwd);
 }
 
+const HARNESS: Record<string, string> = { about: "看有哪些功能", install: "安装", set: "开关" };
 const SERVER: Record<string, string> = { start: "启动", log: "看日志", stop: "停止" };
 const ACTS: Record<string, string> = {
   click: "点击", type: "输入", press: "按键", select: "选择", hover: "移到", scroll: "滚动", back: "后退", forward: "前进", reload: "重新加载",
@@ -72,7 +74,7 @@ const WORDS: Record<string, (n: number) => string> = {
   read: (n) => t`看了 ${n} 个文件`, search: (n) => t`搜索 ${n} 次`, edit: (n) => t`改了 ${n} 个文件`,
   bash: (n) => t`运行 ${n} 条命令`, web_fetch: (n) => t`打开 ${n} 个网页`, web_search: (n) => t`联网搜索 ${n} 次`,
   browser: (n) => t`操作浏览器 ${n} 次`, computer: (n) => t`操作桌面程序 ${n} 次`, agent: (n) => t`派出 ${n} 个子任务`, todo_write: () => t`更新计划`, load_skill: (n) => t`加载 ${n} 个技能`,
-  ask_user: (n) => t`确认问题 ${n} 次`, suggest_next: () => t`准备后续建议`,
+  ask_user: (n) => t`确认问题 ${n} 次`, suggest_next: () => t`准备后续建议`, pocket_harness: () => t`查看或设置程序功能`,
 };
 
 const SANDBOX_ERR = /\[This ran in the (?:MXC )?sandbox\.|^Error: sandbox:|Access is denied|UnauthorizedAccessException|访问被拒绝|Errno 11001|No such host is known|NewConnectionError|Read-only file system|EROFS/i;
@@ -187,7 +189,7 @@ const VERBS: Record<string, string> = {
   read_file: "查看", read_document: "阅读", grep: "搜索", glob: "查找", search_code: "检索代码", edit_file: "修改", write_file: "写入", delete_file: "删除",
   bash: "运行", git: "Git 操作", web_fetch: "打开网页", web_search: "联网搜索", agent: "子任务", todo_write: "更新计划", load_skill: "使用技能",
   browser_open: "浏览器打开", browser_read: "读取页面", browser_act: "操作页面", browser_screenshot: "页面截图", browser_console: "查看控制台", preview_server: "本地服务", computer: "桌面程序",
-  ask_user: "询问确认", suggest_next: "后续建议",
+  ask_user: "询问确认", suggest_next: "后续建议", pocket_harness: "程序功能",
 };
 export const verb = (name: string) => t(VERBS[name] ?? name);
 

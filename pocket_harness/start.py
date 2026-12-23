@@ -52,6 +52,8 @@ from .tools.computer import Link as ComputerLink
 from .tools.git import GitTool
 from .tools.glob_tool import GlobTool
 from .tools.grep import GrepTool
+from .tools.harness import HarnessTool
+from .tools.harness import Link as HarnessLink
 from .tools.history import HistorySearch
 from .tools.load_skill import LoadSkillTool
 from .tools.read import ReadFileTool
@@ -204,8 +206,7 @@ def build(config: Config, session_id: str, server: Server | None = None, saved: 
     outside = InterruptibleRunner(outside) if outside is not None else None
     pending = {}
     extra = plugins.active()
-    if extra:
-        own_dirs.append(lambda: plugins.FOLDER)  # the model is sent to the files of a skill
+    own_dirs.append(lambda: plugins.FOLDER)  # the model is sent to the files of a skill
     mcp_tools, servers = load_servers(os.getcwd(), pending=pending if server is not None else None,
                                       pictures=attachments.folder(session_id), plugins=extra)
     tools = [*ALL_TOOLS, *mcp_tools]
@@ -232,6 +233,9 @@ def build(config: Config, session_id: str, server: Server | None = None, saved: 
         tools.append(GitTool(os.getcwd()))
     if server and os.getenv("MINICODER_HOST_HISTORY") == "1":
         tools.append(HistorySearch(server.history_search))
+    if server and os.getenv("MINICODER_HOST_HARNESS") == "1":
+        permission.harness = HarnessLink(lambda method, arguments: server.browse(method, arguments, kind="harness"))
+        tools.append(HarnessTool(permission.harness))
     if config.browser:
         if server is not None and os.getenv("MINICODER_HOST_BROWSER"):
             call = server.browse  # the Host has the browser, and the user sees it in a panel
@@ -307,6 +311,7 @@ def build(config: Config, session_id: str, server: Server | None = None, saved: 
         return made
 
     agent.new_executor = executor
+    permission.only_reads = lambda name: getattr(agent._tool_by_name.get(name), "read_only", False)
     permission.team = lambda: agent.agent_tool is not None and (agent.agent_tool.swarming or agent.executor_llm is not None)
     if config.executor_model:
         agent.executor_llm = executor(config.executor_model, effort=config.effort)
@@ -323,7 +328,7 @@ def build(config: Config, session_id: str, server: Server | None = None, saved: 
     # once, so that it does not say "I remember nothing" when it does, or the other way round
     agent.memory_status = memory.status() if memory is not None else (
         "Memory across conversations is off for this project: nothing of earlier conversations is known here, and "
-        "nothing of this one is kept. The user can turn it on in the project settings.")
+        "nothing of this one is kept. The user can turn it on in the project settings, or you, if they want it: pocket_harness, action set, project_memory.")
     forget_old()
     agent.turns = Turns(session_id, os.getcwd())
     if config.browser and config.browser_check:
@@ -348,7 +353,7 @@ def build(config: Config, session_id: str, server: Server | None = None, saved: 
 def deferred_tools(tools) -> list[str]:
     """Load history, browser and non-resident MCP tools on demand."""
     return [t.name for t in tools if (t.name.startswith("mcp__") and not t.always_load)
-            or t.name.startswith(("browser_", "preview_")) or t.name in ("history_search", "computer")]
+            or t.name.startswith(("browser_", "preview_")) or t.name in ("history_search", "computer", "pocket_harness")]
 
 
 def saved_memory(rec) -> dict:
@@ -418,7 +423,7 @@ def web_tools(config: Config, server=None, llm=None) -> list:
         return [WebFetchTool()]
     if server and config.search == "tavily" and os.getenv("MINICODER_HOST_SEARCH") == "1":
         def remote(query, count):
-            reply = server.browse("tavily", {"query": query, "count": count}, search=True)
+            reply = server.browse("tavily", {"query": query, "count": count}, kind="search")
             return [Hit(**row) for row in reply["hits"]]
         return [WebFetchTool(), WebSearchTool(remote)]
     try:

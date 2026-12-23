@@ -39,6 +39,7 @@ from .tools.base import Tool, quote_untrusted
 from .tools.bash import BashTool
 from .tools.edit import digest
 from .tools.git import LOOKS as GIT_LOOKS
+from .tools.harness import HarnessTool
 from .tools.load_skill import LoadSkillTool
 from .tools.todo import TodoWriteTool
 from .tools.tool_search import ToolSearchTool, described, heading, loaded_in, placeholder
@@ -173,7 +174,7 @@ class Agent:
         for t in self.tools:
             if isinstance(t, AgentTool):
                 t._parent_agent = self
-            elif isinstance(t, (AskUserTool, SuggestNextTool)):
+            elif isinstance(t, (AskUserTool, SuggestNextTool, HarnessTool)):
                 t._agent = self
 
         # every command runs through it when there is one, also without run_in_background
@@ -279,9 +280,13 @@ class Agent:
                 self._describe_again(new if whole else ())
                 self.context.overhead = request_overhead(self._system, self._tool_schemas())
 
-    def _describe_again(self, names) -> None:
+    def not_described(self, names) -> list[str]:
+        """Those whose description is nowhere in the conversation (any more)."""
         said = "\n".join(m["content"] for m in self.messages if m.get("role") == "tool" and isinstance(m.get("content"), str))
-        self._whole.update(n for n in names if heading(n) not in said)
+        return [n for n in names if heading(n) not in said]
+
+    def _describe_again(self, names) -> None:
+        self._whole.update(self.not_described(names))
 
     def restore_loaded(self) -> None:
         """In a resumed conversation, what was loaded in it: called, or said loaded by tool_search."""
@@ -644,6 +649,7 @@ class Agent:
         self._sent_on = 0
         added = []
         if self.hooks is not None and not self.is_worker and "pin_change" not in turn_start and not self._skip_hooks():
+            self.hooks.refresh()
             added.append("" if self.messages else self.hooks.run_start())
             refused, about = self.hooks.run_prompt(typed_text(turn_start))
             if refused:  # nothing of the message gets to the model, now or later
@@ -1075,7 +1081,7 @@ class Agent:
         if self.plan_mode and tc.name not in Permission.CHANGES_NOTHING:
             if tc.name == "bash" and self.permission is not None and self.permission.reviewer is not None and not self.permission.unattended:
                 return self.permission.check_plan_command(tc.arguments, self.review_history)
-            if not (tc.name == "agent" and AgentTool.only_research(tc.arguments)):
+            if not (tc.name == "agent" and AgentTool.only_research(tc.arguments)) and not (tc.name == "pocket_harness" and tc.arguments.get("action") == "about"):
                 return (
                     "Plan mode is on, so this call was refused: plan mode is "
                     "read-only. Do not retry it. Keep investigating with the "

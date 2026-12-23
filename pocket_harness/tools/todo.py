@@ -16,6 +16,8 @@ from typing import ClassVar
 from .base import Tool
 
 _VALID_STATUS = ("pending", "in_progress", "done", "skipped", "failed")
+# as other programs call them, see also TODO_WORDS in ui/src/state.ts
+_WORDS = {"completed": "done", "complete": "done", "todo": "pending", "cancelled": "skipped", "canceled": "skipped", "blocked": "failed"}
 _SETTLED_STATUS = ("done", "skipped")
 
 
@@ -81,7 +83,7 @@ class TodoWriteTool(Tool):
             content = t.get("content") if isinstance(t, dict) else None
             if not isinstance(content, str) or not content.strip():
                 return f"Error: task {i} needs a non-empty 'content' string"
-            status = t.get("status")
+            status = _WORDS.get(str(t.get("status")), t.get("status"))
             if status not in _VALID_STATUS:
                 valid = ", ".join(_VALID_STATUS)
                 return f"Error: task {i} has invalid status {status!r} (use {valid})"

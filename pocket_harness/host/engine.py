@@ -51,7 +51,7 @@ LAUNCH = "import sys; sys.path[:] = [p for p in sys.path if p]; from pocket_harn
 def engine_env(settings: dict[str, str] | None = None) -> dict[str, str]:
     # rules that somebody wrote down should hold without a switch, but 0 turns them off
     env = {"MINICODER_PROJECT_DOC": "1", **os.environ, **(settings or {}), "MINICODER_AUTOSAVE": "1", "MINICODER_UPLOADS": "1",
-           "MINICODER_HOST_BROWSER": "1", "MINICODER_HOST_HISTORY": "1"}
+           "MINICODER_HOST_BROWSER": "1", "MINICODER_HOST_HISTORY": "1", "MINICODER_HOST_HARNESS": "1"}
     # The host is the only process allowed to sign a desktop Tavily request.
     key = env.pop("TAVILY_API_KEY", None)
     env["MINICODER_HOST_SEARCH"] = "1" if key and env.get("MINICODER_SEARCH") == "tavily" else "0"
@@ -67,7 +67,8 @@ class Engine:
                  settings: Callable[[], dict[str, str]] = dict, on_change: Callable[[], None] = lambda: None,
                  model: Callable[[str], str | None] = lambda saved: None,
                  browser: Callable[[str, dict], Awaitable[dict]] | None = None,
-                 executor: Callable[[], dict | None] = lambda: None):
+                 executor: Callable[[], dict | None] = lambda: None,
+                 harness: Callable[[str, dict], Awaitable[dict]] | None = None):
         # isolated: this is the Python of the desktop program, and what the user has for
         # another one, in PYTHONPATH say, is not for it
         isolated = ["-I"] if sys.flags.isolated else []
@@ -78,6 +79,8 @@ class Engine:
         self._used_settings: dict[str, str] = {}  # those that it has been given
         self._model = model  # (the one a saved conversation had) -> another one, if its service does not have that
         self._browser = browser  # (method, arguments) -> result, for the tools of the child
+        self._harness = harness  # the same for the tool pocket_harness, see sessions.py
+        self._stale: bool | None = None  # it was busy when the settings changed: renew(force) when the turn is over
         self._executor = executor  # () -> the command that gives the child its second model, or None
         self._browsing: set[asyncio.Task] = set()
         self.provider: str | None = None  # where the model comes from, see providers.py
@@ -196,7 +199,7 @@ class Engine:
         async for line in _lines(proc.stdout):
             with contextlib.suppress(ValueError):
                 event = json.loads(line)
-                if event["type"] in ("browser_request", "search_request", "history_request"):  # for us, not for the log
+                if event["type"] in ("browser_request", "search_request", "history_request", "harness_request"):  # for us, not for the log
                     task = asyncio.create_task(self._browse(proc, event))
                     self._browsing.add(task)
                     task.add_done_callback(self._browsing.discard)
@@ -223,6 +226,10 @@ class Engine:
                 reply["result"] = {"rows": rows}
             elif self.task and self.task["status"] == "running" and self.task["settings"]["unattended"]:
                 raise BrowserError("Browser and search unavailable during unattended tasks")
+            elif event.get("type") == "harness_request":
+                if self._harness is None:
+                    raise BrowserError("this can only be done in the desktop program")
+                reply["result"] = await self._harness(event["method"], event["arguments"])
             elif event.get("type") == "search_request":
                 if not self._search_enabled or event.get("method") != "tavily":
                     raise BrowserError("Search is not enabled for this task")
@@ -268,18 +275,29 @@ class Engine:
         async with self._lock:
             await self._stop()
 
+    def _renew_if_stale(self) -> None:
+        """What was changed while it was busy holds from the next message on, not only when it is opened again."""
+        if self._stale is not None and self.running and not (self.tasks or self.busy):
+            force, self._stale = self._stale, None
+            task = asyncio.create_task(self.renew(force))
+            self._browsing.add(task)
+            task.add_done_callback(self._browsing.discard)
+
     def up_to_date(self) -> None:
         """The child has been told of the new settings, so renew() need not start it again."""
         self._used_settings = self._settings()
 
     async def renew(self, force: bool = False) -> bool:
         """Start again if the settings are not those the child was given, or if something else
-        is different (force). The conversation goes on. False: not now, since it is busy."""
+        is different (force). The conversation goes on. False: not now, since it is busy. Then it
+        does so when the turn is over and nothing runs in the background."""
         if self._proc is None or (not force and self._settings() == self._used_settings):
             return True
         async with self._renewal:
             if self.tasks or self.busy:
+                self._stale = force or bool(self._stale)
                 return False
+            self._stale = None
             await self.close()
             await self.start()
             return True
@@ -355,8 +373,11 @@ class Engine:
             save_history(self.session_id, [self.log[-1]])
         elif kind == "session_saved":
             self.tasks = event.get("tasks", 0)
+            self._renew_if_stale()  # not at turn_finished: the turn has to be saved first
         elif kind == "tasks_changed":
             self.tasks = sum(t["status"] == "running" for t in event["tasks"])
+            if not self._in_turn:
+                self._renew_if_stale()
             # those that have ended stay readable: the page keeps listing them (until the engine ends)
             self.task_logs |= {t["id"]: t["log"] for t in event["tasks"] if t.get("log")}
         elif kind == "engine_stopped":

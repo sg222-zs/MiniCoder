@@ -98,6 +98,9 @@ class MxcSandbox(LocalSandbox):
     expected_output = "mxc-ready"
     probe = "Write-Output 'mxc-ready'"
 
+    def hides(self, command: str) -> list[str]:
+        return []  # there a place is refused, not empty
+
     def __init__(self, workspace, protected, program):
         super().__init__(workspace, protected)
         self.boundary._create_git_placeholder = False

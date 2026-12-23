@@ -93,8 +93,11 @@ class ToolSearchTool(Tool):
                 return "No match yet. To wait for one connecting MCP server, search its name: " + ", ".join(pending)
             names = ", ".join(sorted(candidates)) or "none"
             return f"Error: no tool matches {query!r}" + (f" (unknown: {', '.join(unknown)})" if unknown else "") + f". Tools to load: {names}"
+        known = [n for n in found if n in agent.loaded and n not in agent.not_described([n])]
         agent.load(found)
         parts = [f"Loaded: {', '.join(found)}. They can be called from now on."]
         if unknown:
             parts.append(f"Not found: {', '.join(unknown)}.")
-        return "\n\n".join([*parts, *(described(candidates[name]) for name in found)])
+        if known:
+            parts.append(f"Described above already: {', '.join(known)}.")
+        return "\n\n".join([*parts, *(described(candidates[name]) for name in found if name not in known)])

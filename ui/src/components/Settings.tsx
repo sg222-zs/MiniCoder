@@ -8,7 +8,7 @@ import { McpServers, Skills } from "./Extensions.tsx";
 import { Plugins } from "./Plugins.tsx";
 import { Providers } from "./Providers.tsx";
 
-const SWITCHES: [Exclude<keyof SettingValues, "mode" | "max_context" | "efforts" | "disabled_skills" | "disabled_plugins" | "ask_mode" | "ask_timeout">, string, string][] = [
+export const SWITCHES: [Exclude<keyof SettingValues, "mode" | "max_context" | "efforts" | "disabled_skills" | "disabled_plugins" | "ask_mode" | "ask_timeout">, string, string][] = [
   ["suggest_next", "完成后显示后续建议", "任务完成且有明确下一步时，在输入框上方显示快捷操作卡片（Ctrl+Enter 一键继续）"],
   ["web", "联网", "在后台读取公开网页，访问新网站时遵循权限设置"],
   ["browser", "浏览器", "用电脑上的 Chrome 或 Edge 打开和操作网页，适合检查你正在做的网站。登录状态和你平时的浏览器分开，外部网站先问你"],

@@ -98,6 +98,7 @@ class InterruptibleRunner:
         self.spawn = inner.spawn  # background tasks outlive an interrupt, so they are not tracked
         self.name = getattr(inner, "name", "")
         self.description_note = getattr(inner, "description_note", "")
+        self.hides = getattr(inner, "hides", lambda command: [])
         self._running: dict[int, Callable[[], None]] = {}
         self._stopped = False
 

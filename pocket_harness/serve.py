@@ -665,15 +665,14 @@ class Server:
             self.events.emit("question_resolved", request_id=request_id, status=status, answers=answers)
 
     def history_search(self, query, limit):
-        return self.browse("history_search", {"query": query, "limit": limit}, history=True)["rows"]
+        return self.browse("history_search", {"query": query, "limit": limit}, kind="history")["rows"]
 
-    def browse(self, method: str, arguments: dict, *, search=False, history=False):
-        """Let the client do something in its browser."""
+    def browse(self, method: str, arguments: dict, kind: str = "browser"):
+        """Let the client do something: in its browser, or kind: search, history, or harness, see tools/harness.py."""
         request_id = f"browser_{next(self._approval_ids)}"
         answer = self._browsing[request_id] = queue.SimpleQueue()
         try:
-            kind = "history_request" if history else "search_request" if search else "browser_request"
-            self.events.emit(kind, request_id=request_id, method=method, arguments=arguments)
+            self.events.emit(f"{kind}_request", request_id=request_id, method=method, arguments=arguments)
             # the user may take a while to log in
             end = time.monotonic() + (HAND_OVER + 60 if arguments.get("action") == "handoff" else BROWSER_TIMEOUT)
             while time.monotonic() < end and not self._eof:

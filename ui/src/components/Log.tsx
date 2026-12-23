@@ -1,7 +1,7 @@
 import { t } from "../i18n.ts";
 import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { apart } from "../diff.ts";
-import type { Arguments, Change, Decision, Memory } from "../protocol.ts";
+import type { Arguments, Change, Decision, Memory, PluginParts } from "../protocol.ts";
 import { app, NO_FILES, useApp, type Prefs } from "../store.ts";
 import type { AddedMessage, Item, LlmRetry, Session, Tool, Turn } from "../state.ts";
 import { act, ago, alwaysLabel, changed, describe, duration, edited, failureKind, finder, isQuietTool, onDesktop, segments, short, shorten, spent, summary, verb, what, type Counted, type Segment } from "../tools.ts";
@@ -10,6 +10,8 @@ import { Ansi } from "./Colored.tsx";
 import { Count, Diff } from "./Diff.tsx";
 import { FileLink, Finder, Kind } from "./FileName.tsx";
 import { Markdown } from "./Markdown.tsx";
+import { Parts } from "./Plugins.tsx";
+import { SWITCHES } from "./Settings.tsx";
 import { StepsList, TurnStepsToggle } from "./StepsCard.tsx";
 
 /** What the lines of one conversation need to know about it */
@@ -559,7 +561,11 @@ export function Approvals({ session }: { session: Session }) {
   if (!request) return null;
   const { name, preview, outside, leaves_sandbox: leaves, always = name, blocked } = request, args = request.arguments;
   const file = typeof args.file_path === "string" ? what({ file_path: args.file_path }, cwd, names) : "";
-  const title = name === "load_skill" ? t`这个技能是项目自带的，第一次使用或内容有变化。看过后可以用吗？`
+  const { extension, setting } = request;
+  const feature = setting && (SWITCHES.find(([key]) => key === setting.name) ?? ["", "这个项目的对话共享记忆", "这个项目的对话记住的事，以后的对话都知道"]);
+  const title = extension ? (extension.kind === "plugins" ? t`要安装插件 ${named(extension.parts)}，可以吗？` : extension.kind === "skills" ? t`要安装技能 ${named(extension.parts)}，可以吗？` : t`要添加 MCP 服务器 ${named(extension.parts)}，可以吗？`)
+    : feature ? (setting!.value ? t`要打开“${t(feature[1])}”，可以吗？` : t`要关掉“${t(feature[1])}”，可以吗？`)
+    : name === "load_skill" ? t`这个技能是项目自带的，第一次使用或内容有变化。看过后可以用吗？`
     : name === "delete_file" ? t`要删除 ${file}，可以吗？`
     : preview ? t`要修改 ${file}，可以吗？`
     : name === "preview_server" ? t`要在沙箱外启动这个本地服务，可以吗？`
@@ -572,11 +578,11 @@ export function Approvals({ session }: { session: Session }) {
     : outside ? t`${name} 要访问工作目录以外的文件，可以吗？` : t`要使用 ${name}，可以吗？`;
   const warning = blocked ? t`自动审查连续拦下了几次操作，所以请你来决定。理由：${blocked}` : leaves ? t`它可以联网，也可以改动工作目录以外的文件` : outside && preview ? t`这个文件在工作目录以外`
     : name === "computer" ? (request.takeover ? t`只有这一步会移动你的鼠标，做完放回原处` : request.sensitive ? t`这个程序能运行命令或看到密码，所以每一步都会问你` : "") : "";
-  const hint = name === "computer" && !warning ? t`它在后台操作，不动你的鼠标。窗口里的内容会发给模型` : "";
+  const hint = extension ? t`来自 ${extension.source.trim().startsWith("{") ? t`对话里的配置` : extension.source}。装好以后所有对话都能用，在设置里可以关掉或删除` : feature ? t(feature[2]) : name === "computer" && !warning ? t`它在后台操作，不动你的鼠标。窗口里的内容会发给模型` : "";
   return (
     <ApprovalCard
       key={request.request_id} requestId={request.request_id} more={approvals.length - 1} subtask={!request.linked}
-      leaves={Boolean(leaves)} lasts={name === "computer" && !request.sensitive} says={name === "computer" ? desktopStep(request) : ""} {...{ hint, title, warning, preview, args, always, id }}
+      leaves={Boolean(leaves)} lasts={name === "computer" && !request.sensitive} says={name === "computer" ? desktopStep(request) : ""} parts={extension?.parts} plain={Boolean(feature)} {...{ hint, title, warning, preview, args, always, id }}
     />
   );
 }
@@ -585,7 +591,11 @@ export function Approvals({ session }: { session: Session }) {
 const desktopStep = (request: { arguments: Arguments; element?: string; window_title?: string }) =>
   [request.window_title, onDesktop(request.arguments, request.element)].filter(Boolean).join("\n");
 
-function ApprovalCard({ title, preview, args, always, id, requestId, more, subtask, warning, hint, leaves, lasts, says }: {
+const named = (parts: PluginParts[]) => parts.map((p) => p.title + (p.version && ` ${p.version}`)).join(t`、`);
+
+/** plain: the title and the hint say it all */
+function ApprovalCard({ title, preview, args, always, id, requestId, more, subtask, warning, hint, leaves, lasts, says, parts, plain }: {
+  parts?: PluginParts[]; plain: boolean;
   title: string; preview: string; args: Arguments; always: string | null; id: string; requestId: string;
   more: number; subtask: boolean; warning: string; hint: string; leaves: boolean; lasts: boolean; says: string;
 }) {
@@ -600,9 +610,10 @@ function ApprovalCard({ title, preview, args, always, id, requestId, more, subta
       </p>
       {warning && <p className="warning">{warning}</p>}
       {hint && <p><small>{hint}</small></p>}
-      {preview ? <Diff text={preview} /> : <pre>{leaves ? `$ ${String(args.command)}` : says || describe(args)}</pre>}
+      {parts ? parts.map((p) => <Fragment key={p.name}>{p.description && <p>{p.description}</p>}<Parts plugin={p} /></Fragment>)
+        : plain ? null : preview ? <Diff text={preview} /> : <pre>{leaves ? `$ ${String(args.command)}` : says || describe(args)}</pre>}
       <div className="row">
-        <button type="button" className="main" disabled={answered} onClick={decide("once")}>{lasts ? t`本次对话允许` : t`允许一次`}</button>
+        <button type="button" className="main" disabled={answered} onClick={decide("once")}>{lasts ? t`本次对话允许` : parts ? t`安装` : plain ? t`同意` : t`允许一次`}</button>
         {always && (
           <button type="button" disabled={answered} title={t`以后所有会话都不再询问。添加规则：${always}`} onClick={decide("always")}>{alwaysLabel(always)}</button>
         )}

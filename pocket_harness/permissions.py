@@ -70,6 +70,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from . import trust
+from .memory import looks_secret
 from .review import Verdict
 from .sandbox import SandboxError
 from .tools.git import LOOKS as GIT_LOOKS
@@ -96,7 +97,7 @@ _INTERPRETERS = frozenset(["bash", "sh", "zsh", "fish", "env", "sudo", "xargs", 
 MAX_WALK = 200_000  # files looked at to find those a deny rule protects
 _OTHER_TOOLS = frozenset({"search_code", "load_skill", "todo_write", "web_search", "web_fetch", "bash", "agent",
                           "browser_open", "browser_read", "browser_act", "browser_screenshot", "browser_console", "preview_server",
-                          "computer"})
+                          "computer", "pocket_harness"})
 # their rules name hosts. One that stops web_fetch also stops the browser
 _HOST_TOOLS = frozenset({"web_fetch", "browser_open", "browser_act"})
 
@@ -215,6 +216,8 @@ class Permission:
         self.skills = None  # skills.SkillLoader: which of them come with the project
         self.browser = None  # tools.browser.Link: where the page is that browser_act is about
         self.computer = None  # tools.computer.Link: which program a window belongs to
+        self.harness = None  # tools.harness.Link: what would be installed or switched on
+        self.only_reads = lambda tool_name: False  # does the MCP server say so of this tool? See start.py
         self.reviewer = None  # review.Reviewer, who decides in auto mode instead of the user
         # on_review(tool_name, arguments, verdict): None when it begins, then the Verdict
         self.on_review = None
@@ -245,7 +248,7 @@ class Permission:
     def _needs_no_question(self, tool_name: str, arguments: dict) -> bool:
         """The default of the current mode, for a call that no rule covers."""
         if tool_name in self.READ_ONLY:
-            return not self.outside(tool_name, arguments) and not _holds_secrets(tool_name, arguments)
+            return not _holds_secrets(tool_name, arguments) and (not self.outside(tool_name, arguments) or self._readable_in_sandbox(tool_name, arguments))
         if tool_name == "bash":
             # the sandbox lets a command write in the working directory, so permanent deletions
             # (and high-risk commands in review mode) are still judged: by the user, in auto mode by the reviewer
@@ -263,10 +266,14 @@ class Permission:
             return self.mode == "auto" and self.workspace is not None and not git_destructive(args)
         if tool_name == "browser_act" and _is_safe_browser_act(arguments):
             return True  # navigation/view actions change nothing on the site; handoff gives it to the user
+        if tool_name in ("web_fetch", "browser_open") and self.mode == "auto" and _is_safe_public_fetch(arguments.get("url")):
+            return True  # clean public GET without long/sensitive query parameters
         if tool_name in ("browser_open", "browser_act"):
             return is_local(self._host(tool_name, arguments))  # the user's own projects
-        if tool_name == "web_fetch" and self.mode == "auto" and _is_safe_public_fetch(arguments.get("url")):
-            return True  # clean public GET without long/sensitive query parameters
+        if tool_name.startswith("mcp__") and self.mode == "auto" and self.only_reads(tool_name):
+            # the user has added this server. That the tool only reads is what the server says, so not if it would carry much, or a secret
+            text = json.dumps(arguments, ensure_ascii=False)
+            return len(text) <= 1500 and not looks_secret(text)
         if tool_name in FILE_WRITERS:
             return self.mode in ("review", "auto") and self.workspace is not None and not self.outside(tool_name, arguments) \
                 and not self._is_control_file(tool_name, arguments)
@@ -274,6 +281,17 @@ class Permission:
             from .tools.agent import AgentTool  # the tools import this module
             return self.mode == "auto" or self.team() or AgentTool.only_research(arguments)
         return False
+
+    def _readable_in_sandbox(self, tool_name: str, arguments: dict) -> bool:
+        """In auto mode: what `cat` reads in the sandbox without a review needs none here either. All of 14 such reviews
+        said yes. Not where keys and logins are, nor a folder with such a place in it."""
+        from .local_sandbox import CREDENTIALS  # it imports this module
+
+        path = _path_of(tool_name, arguments)
+        if self.mode != "auto" or not self.sandboxed or self.unattended or path is None:
+            return False
+        path = _resolve(path)
+        return not any(path.is_relative_to(place) or place.is_relative_to(path) for place in (_resolve(Path(c).expanduser()) for c in CREDENTIALS))
 
     def _is_control_file(self, tool_name: str, arguments: dict) -> bool:
         path = _path_of(tool_name, arguments)
@@ -326,6 +344,8 @@ class Permission:
             return refusal
         if tool_name == "computer":
             return self._desktop(arguments)
+        if tool_name == "pocket_harness":  # always the user's to decide, but there may be nothing to decide
+            return self._ask_user(tool_name, arguments) if self.harness is not None and self.harness.about(arguments) else None
         if self._stopped_by("ask", tool_name, arguments) is None:
             if self._needs_no_question(tool_name, arguments):
                 return None
@@ -467,13 +487,13 @@ class Permission:
         Returns None for anything risky, destructive, or sensitive so it is always reviewed."""
         if self.mode != "auto" or self.unattended:
             return None
-        if tool_name == "web_fetch":
+        if tool_name in ("web_fetch", "browser_open"):
             url = arguments.get("url")
             if not _is_cacheable_fetch(url):
                 return None
             host = host_of(url)
-            return ("web_fetch", host) if host else None
-        if tool_name == "bash":
+            return (tool_name, host) if host else None
+        if tool_name in ("bash", "preview_server"):
             command = arguments.get("command")
             if not isinstance(command, str) or not command.strip():
                 return None
@@ -481,7 +501,7 @@ class Permission:
                 return None
             if ".env" in command.lower() or ".git" in command.lower():
                 return None
-            outside = bool(arguments.get("outside_sandbox"))
+            outside = "server" if tool_name == "preview_server" else bool(arguments.get("outside_sandbox"))
             core = self._normalize_dev_command(command)
             if core is not None:
                 return ("bash_dev", outside, core)
@@ -625,6 +645,8 @@ class Permission:
             return {"skill": str(skill.path)}
         if tool_name == "computer" and self.computer is not None:
             return self.computer.about(arguments)
+        if tool_name == "pocket_harness" and self.harness is not None:
+            return self.harness.about(arguments)
         return self.browser.about(arguments) if tool_name == "browser_act" and self.browser is not None else {}
 
     def outside(self, tool_name: str, arguments: dict) -> bool:
@@ -834,6 +856,8 @@ class Permission:
             # the whole command, not its beginning: "cat a.txt" must not turn
             # into permission for "cat a.txt ~/.ssh/id_rsa"
             return None if not command or _SHELL_SYNTAX.search(command) else f"bash:={command}"
+        if tool_name == "pocket_harness":
+            return None  # each time it is something else
         if tool_name == "computer":
             app = self.computer.app(arguments) if self.computer is not None else None
             return f"computer:{app}" if app and not self.computer.sensitive(app) and not arguments.get("takeover") else None

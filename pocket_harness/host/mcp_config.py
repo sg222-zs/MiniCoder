@@ -124,8 +124,8 @@ def remove(name: str) -> None:
     _write(servers)
 
 
-def paste(text: str) -> list[str]:
-    """Add what was pasted. Returns the names. Nothing is added if one of them is wrong, or taken."""
+def parse(text: str) -> dict[str, dict]:
+    """The servers in what was pasted, checked, and with new names. Raises ValueError."""
     try:
         data = json.loads(text)
     except ValueError as e:
@@ -138,7 +138,17 @@ def paste(text: str) -> list[str]:
     checked = {name: check(name, spec) for name, spec in data.items()}
     if taken := sorted(checked.keys() & servers.keys()):
         raise ValueError(f"there are servers with these names already: {', '.join(taken)}")
-    _write({**servers, **checked})
+    return checked
+
+
+def add(servers: dict[str, dict]) -> None:
+    _write({**mcp.read_config(mcp.CONFIG_FILE), **servers})
+
+
+def paste(text: str) -> list[str]:
+    """Add what was pasted. Returns the names. Nothing is added if one of them is wrong, or taken."""
+    checked = parse(text)
+    add(checked)
     return list(checked)
 
 

@@ -196,6 +196,12 @@ class BrowserActTool(_BrowserTool):
     }
 
     def _run(self, **arguments) -> str:
+        # what other programs call it. Models know those too, and what they mean is clear
+        for name in ("key", "keys", "size", "value", "option", "direction"):
+            if isinstance(arguments.get(name), str) and "text" not in arguments:
+                arguments["text"] = arguments.pop(name)
+        if arguments.get("action") == "wait" and not arguments.get("text") and not arguments.get("wait_for"):
+            arguments["wait_for"] = {"network_idle": True}
         if arguments.get("action") == "fill":
             return self._fill(arguments)
         if arguments.get("fields"):

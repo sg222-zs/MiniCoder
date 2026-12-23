@@ -57,9 +57,19 @@ class Hooks:
         self.hooks = {event: list((more or {}).get(event, ())) for event in EVENTS}
         self.hooks["PreToolUse"][:0], self.hooks["PostToolUse"][:0] = pre, post
         self.session_id = session_id
+        self._file: tuple[Path, tuple | None] | None = None  # the user's own, as it was when it was read, see refresh()
         self.on_problem = None  # (text) -> None, for the user: a hook that fails does nothing, and nobody would notice
         self._failed: set[str] = set()  # those that the user has heard of
         self._before: dict[str, str] = {}  # call -> what hooks have said before it without refusing it
+
+    def refresh(self) -> None:
+        """At the beginning of a turn: what the user, or the model for them, has changed in hooks.json holds at once."""
+        if self._file is None or _signature(self._file[0]) == self._file[1]:
+            return
+        fresh = load_hooks(self._file[0])
+        for event, hooks in self.hooks.items():
+            hooks[:] = [*fresh.hooks[event], *(h for h in hooks if "env" in h)]  # those of plugins have one, see plugins.py
+        self._file = fresh._file
 
     def __bool__(self):
         return any(self.hooks.values())
@@ -199,6 +209,7 @@ def _answer(event: str, stdout: str, dialect: str | None) -> tuple[str, str]:
 def load_hooks(path: Path = HOOKS_FILE, more: dict[str, list[dict]] | None = None, session_id: str = "") -> Hooks:
     """Read hooks.json. A missing file means no hooks; a broken one gets one
     clear warning and is otherwise ignored. more: those of plugins, which come after the user's own."""
+    signature = _signature(path)  # before reading: if it changes meanwhile, it is read again
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -207,4 +218,14 @@ def load_hooks(path: Path = HOOKS_FILE, more: dict[str, list[dict]] | None = Non
         log.warning("ignoring %s: %s", path, e)
         data = {}
     own = {event: [h for h in data.get(event, []) if h.get("command")] for event in EVENTS}
-    return Hooks(more={event: own[event] + list((more or {}).get(event, ())) for event in EVENTS}, session_id=session_id)
+    made = Hooks(more={event: own[event] + list((more or {}).get(event, ())) for event in EVENTS}, session_id=session_id)
+    made._file = path, signature
+    return made
+
+
+def _signature(path: Path) -> tuple | None:
+    try:
+        found = path.stat()
+    except OSError:
+        return None
+    return found.st_mtime_ns, found.st_size, found.st_ino

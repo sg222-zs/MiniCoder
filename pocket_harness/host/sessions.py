@@ -61,9 +61,11 @@ from ..session import (
     set_session_title,
 )
 from ..skills import SkillLoader
+from ..tools.harness import SWITCHES as HARNESS_SWITCHES
 from . import branches, files, mcp_config, pluginimport, projects, providers, settings, worktrees
 from .changes import revert, session_changes
 from .engine import Engine, coalesce, effort_of, executor_of, service_of, set_effort, set_executor, set_service
+from .extensions import Extensions
 from .skillimport import Import
 
 PROTOCOL_VERSION = 3
@@ -94,6 +96,7 @@ class Host:
         self._command = command
         self._import = Import()  # skills that the user is looking at
         self._plugin_import = pluginimport.PluginImport()  # and plugins
+        self._extensions: dict[str, Extensions] = {}  # by conversation: what its model wants to install
         self._closing: dict[str, asyncio.Task] = {}
 
     def ring(self) -> None:
@@ -137,7 +140,8 @@ class Host:
                                settings=lambda: self._environment_for(session_id),
                                model=lambda saved: self._model_for(session_id, saved),
                                executor=lambda: self._executor_command(executor_of(session_id)),
-                               browser=lambda method, arguments: asyncio.to_thread(self.browser.call, session_id, method, arguments)))
+                               browser=lambda method, arguments: asyncio.to_thread(self.browser.call, session_id, method, arguments),
+                               harness=lambda method, arguments: self.harness(session_id, method, arguments)))
         engine.watchers += 1  # until our caller watches it, or retire() would close it
         try:
             await engine.start()
@@ -162,6 +166,8 @@ class Host:
 
         async def finish():
             await engine.close()
+            if (looked := self._extensions.pop(session_id, None)) is not None:
+                await asyncio.to_thread(looked.forget)
             await asyncio.to_thread(self.browser.close_tab, session_id)
             await asyncio.to_thread(self.browser.servers.stop, session_id)
             if engine.empty:
@@ -810,10 +816,48 @@ class Host:
         await asyncio.to_thread(settings.save, {"disabled_plugins": sorted(change(off))})
         return {"busy": (await self.renew(force=True))["busy"]}  # its servers and hooks start with an engine
 
-    async def renew(self, force: bool = False) -> dict:
+    # -- what the model does with the program itself, see tools/harness.py ------------------
+
+    async def harness(self, session_id: str, method: str, arguments: dict) -> dict:
+        """state, look, install or set. The engine has asked the user before the last two. Raises ValueError, OSError."""
+        engine = self.engine(session_id)
+        if method == "state":
+            return await asyncio.to_thread(self._harness_state, engine.project)
+        if method == "set":
+            name, on = arguments.get("name"), arguments.get("value")
+            if name not in HARNESS_SWITCHES or not isinstance(on, bool):
+                raise ValueError("no such feature")
+            if name == "project_memory":
+                await asyncio.to_thread(projects.change, engine.project, None, on)
+            elif variable := settings.describe()["fixed"].get(name):
+                raise ValueError(f"the environment variable {variable} decides about this")
+            else:
+                await asyncio.to_thread(settings.save, {name: on})
+            await self.renew()
+            return {}
+        looked = self._extensions.setdefault(session_id, Extensions())
+        if method == "look":
+            return await asyncio.to_thread(looked.look, arguments.get("source"), arguments.get("names") or [], engine.cwd)
+        if method != "install":
+            raise ValueError(f"unknown method {method!r}")
+        done = await asyncio.to_thread(looked.install, arguments.get("look"))
+        off = {"plugins": "disabled_plugins", "skills": "disabled_skills"}.get(done["kind"])
+        if off and (left := set(settings.read()[off]) & set(done["names"])):  # it was off under this name before
+            await asyncio.to_thread(settings.save, {off: [n for n in settings.read()[off] if n not in left]})
+        engine.up_to_date()
+        await self.renew(force=True, but=engine)  # this one takes it in while it runs
+        return done
+
+    @staticmethod
+    def _harness_state(project: str) -> dict:
+        values = settings.describe()["values"]
+        switches = {name: projects.memory_of(project, values["memory"]) if name == "project_memory" else values[name] for name in HARNESS_SWITCHES}
+        return {"switches": switches, "plugins": [name + (" (off)" if name in values["disabled_plugins"] else "") for name in plugins_module.installed()]}
+
+    async def renew(self, force: bool = False, but: Engine | None = None) -> dict:
         """Open conversations go on with the new settings. Those that are busy
-        keep the old ones until they are opened the next time: `busy`, how many."""
-        done = await asyncio.gather(*(e.renew(force) for e in self.sessions.values()), return_exceptions=True)
+        do so when their turn is over: `busy`, how many."""
+        done = await asyncio.gather(*(e.renew(force) for e in self.sessions.values() if e is not but), return_exceptions=True)
         self.ring()
         return {**await self.settings(), "busy": done.count(False)}
 

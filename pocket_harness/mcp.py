@@ -299,6 +299,8 @@ class MCPTool(Tool):
         self.name = f"mcp__{client.name}__{spec['name']}"
         self.description = spec.get("description") or ""
         self.parameters = spec.get("inputSchema") or {"type": "object", "properties": {}}
+        # what the server says of it. Only a hint: see Permission._needs_no_question
+        self.read_only = isinstance(spec.get("annotations"), dict) and spec["annotations"].get("readOnlyHint") is True
 
     def execute(self, **kwargs) -> str:
         return self._client.call_tool(self._remote_name, kwargs)
@@ -308,6 +310,7 @@ class _Bridge(Tool):
     """One tool for what a server offers besides tools, with the same consent and hooks as those."""
 
     kind = plural = ""
+    read_only = True  # resources and prompts are only ever read, whatever the server says
 
     def __init__(self, client: MCPClient, occupied: set[str]):
         self._client = client

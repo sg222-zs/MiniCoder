@@ -866,7 +866,7 @@ export class App {
     try {
       const done = await this.transport.request("save_project", { project: path, ...changes });
       if (this.state.project?.path === path) this.set({ project: { path, settings: done.project } });
-      if (done.busy) this.toast(t`${done.busy} 个正在运行的对话要等下次打开才用上新的设置。`);
+      if (done.busy) this.toast(t`${done.busy} 个正在运行的对话做完这一轮就用上新的设置。`);
       void this.refreshProjects();
     } catch (error) {
       this.#fail(error);
@@ -1375,7 +1375,7 @@ export class App {
 
   #saved({ busy, ...settings }: Settings & { busy: number }): void {
     this.set({ settings, notice: null });
-    this.toast(busy ? t`已保存。有 ${busy} 个对话正在运行，它们下次打开时才会用新的设置。` : t`已保存。`);
+    this.toast(busy ? t`已保存。有 ${busy} 个对话正在运行，做完这一轮就会用新的设置。` : t`已保存。`);
   }
 }
 
