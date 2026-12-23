@@ -68,6 +68,7 @@ from .skillimport import Import
 
 PROTOCOL_VERSION = 3
 MAX_IDLE = 4  # processes that wait although nobody looks; each takes about 30 MB
+FRAME = 1 / 20  # seconds between two messages about what changes all the time. The first one goes at once
 PROBE_AGAIN = 600  # seconds until a service that did not say which search it has is asked again
 FORWARDED = {"check_version", "finish_task", "user_message", "withdraw_message", "send_now", "remember", "approval_response", "question_response", "question_hold", "interrupt", "set_plan_mode", "set_mode", "set_model", "undo", "undo_turn", "stop_task", "to_background", "side_question", "rewind", "set_effort", "set_executor", "board_post", "compact"}
 
@@ -385,7 +386,7 @@ class Host:
         effort = effort_of(session_id)
         service = self._service_for(session_id)
         found = settings.environment(service)
-        if source := self._search_source(service, probe=True):
+        if (source := self._search_source(service, probe=True)) != searchsource.NONE and source:  # the same as not known: no reason to start again
             found["MINICODER_SEARCH_SOURCE"] = source
         engine = self.sessions.get(session_id)
         if engine is not None and "MINICODER_PROJECT_MEMORY" not in os.environ:
@@ -906,7 +907,7 @@ class Client:
         await self.send({"type": "connected", "protocol": PROTOCOL_VERSION, "last": self._host.last,
                          "cwd": None if projects.contains_home(self._host.cwd) else self._host.cwd})
         while True:
-            bell = self._host.bell  # taken before looking, or a change in between would be missed
+            bell, began = self._host.bell, time.monotonic()  # taken before looking, or a change in between would be missed
             listing = self._host.listing()
             if listing != listed:
                 listed = listing
@@ -914,6 +915,9 @@ class Client:
             for session_id in list(self._watching):
                 await self._catch_up(session_id)
             await bell.wait()
+            # a reply comes in up to hundreds of pieces a second, and each goes through three programs
+            if (early := began + FRAME - time.monotonic()) > 0:
+                await asyncio.sleep(early)
 
     async def _catch_up(self, session_id: str) -> None:
         if session_id not in self._watching:

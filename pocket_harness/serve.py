@@ -173,6 +173,7 @@ class Server:
         self._agent, self._runners = agent, [r for r in runners if r is not None]
         agent.check_interrupt = self.check
         agent.incoming = self._take
+        agent.later = lambda job: threading.Thread(target=job, daemon=True).start()
         if agent.background is not None:
             agent.background.on_change = self._tasks_changed
         if pins := constraints.current(agent.messages):

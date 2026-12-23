@@ -40,6 +40,8 @@ FLAGS = (
     "--disable-background-networking", "--disable-component-update", "--mute-audio", "--hide-scrollbars",
     # or it would ask for the password of the user's keyring
     "--password-store=basic",
+    # it took 250 MB of the user's disk after a week, most of it copies of pages and models for features nobody uses here
+    "--disk-cache-size=67108864", "--disable-features=OptimizationGuideModelDownloading,OptimizationHints",
 )
 
 

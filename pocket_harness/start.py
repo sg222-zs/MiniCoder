@@ -13,11 +13,13 @@ tools, and returns the agent. main() reads the arguments and serves.
 
 import argparse
 import atexit
+import contextlib
 import json
 import os
 import shutil
 import signal
 import sys
+import time
 
 from . import attachments, checkpoints, computer, outputs, plugins, searchsource
 from .agent import Agent
@@ -264,8 +266,8 @@ def build(config: Config, session_id: str, server: Server | None = None, saved: 
     docs = find_project_docs(os.getcwd()) if config.project_doc else []
     if server is not None:
         llm.on_images_hidden = lambda model, reason: server.events.emit("images_hidden", model=model, reason=reason)
-        llm.on_retry = lambda attempt, max_attempts, reason: server.events.emit(
-            "llm_retry", attempt=attempt, max_attempts=max_attempts, reason=reason,
+        llm.on_retry = lambda attempt, max_attempts, reason, shown=None: server.events.emit(
+            "llm_retry", attempt=attempt, max_attempts=max_attempts, reason=reason, **({"taken_back": shown} if shown else {}),
         )
         if llm.server_search is not None:
             llm.on_server_search = lambda search: show_search(server.events, search)
@@ -335,6 +337,8 @@ def build(config: Config, session_id: str, server: Server | None = None, saved: 
     if saved is not None:
         agent.task = saved.task
         agent.messages = saved.messages
+        with contextlib.suppress(ValueError):
+            agent.answered_at = time.mktime(time.strptime(saved.saved_at, "%Y-%m-%d %H:%M:%S"))
         agent.session_id = saved.session_id
         agent.restore_tasks()  # so that it is reminded of them, as before
         agent.restore_loaded()  # and the tools it had loaded are there again

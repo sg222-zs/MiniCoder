@@ -26,6 +26,9 @@ _changed_files: set[str] = set()
 _seen: dict[str, str] = {}
 
 
+MAX_COMPARED = 100  # places that are looked at closely for the most similar one
+
+
 def digest(path: Path) -> str | None:
     try:
         return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -52,10 +55,15 @@ def _closest(content: str, wanted: str) -> str:
         return "Read the file again."
     # compare all of it only where its first line looks alike
     likely = difflib.get_close_matches(first, {line.strip() for line in lines if line.strip()}, n=5, cutoff=0.6)
-    best, score = 0, 0.0
-    for start in (i for i, line in enumerate(lines) if line.strip() in likely):
-        ratio = difflib.SequenceMatcher(None, wanted, "\n".join(lines[start:start + size]), autojunk=False).ratio()
-        if ratio > score:
+    # a line like `return None` is everywhere, and comparing takes milliseconds: those with most lines in common first
+    known = {line.strip() for line in wanted.split("\n")}
+    starts = sorted((i for i, line in enumerate(lines) if line.strip() in likely),
+                    key=lambda i: -sum(line.strip() in known for line in lines[i:i + size]))[:MAX_COMPARED]
+    best, score, matcher = 0, 0.0, difflib.SequenceMatcher(None, autojunk=False)
+    matcher.set_seq2(wanted)
+    for start in starts:
+        matcher.set_seq1("\n".join(lines[start:start + size]))
+        if matcher.real_quick_ratio() > score and matcher.quick_ratio() > score and (ratio := matcher.ratio()) > score:
             best, score = start, ratio
     if score < 0.5:
         return "Nothing in it looks similar, so it may be another file. Read it, or search with grep."

@@ -6,12 +6,20 @@ it did not exist). The stack persists to ~/.minicoder/checkpoints.json so
 /undo still reaches back into earlier sessions after a restart. Bash side
 effects are not tracked, only the two file-writing tools.
 
+The file has a line for each step, so that an edit only adds to it. It has the contents of every
+version, and was once written anew twice for each edit, which got slower with every one:
+
+    {"path": "/w/a.py", "prior": "<base64>"}    about to be written. null: it did not exist
+    {"after": "<base64>"}                       what the edit has left of it
+    {"path": "/w/a.py", "same": true}           written again: it was as the edit before had left it
+
 A --serve session with autosave keeps its own stack instead (use_session), so
 undo in one conversation cannot revert what another one did, and the web UI
 can show what a conversation changed (changed_files).
 """
 
 import base64
+import contextlib
 import json
 import os
 from dataclasses import dataclass
@@ -28,36 +36,50 @@ class _Checkpoint:
 
 _stack: list[_Checkpoint] = []
 _loaded = False
+_whole = True  # the file has lines, all complete, so that one can be added
 
 
 def _encode(data: bytes | None) -> str | None:
     return base64.b64encode(data).decode("ascii") if data is not None else None
 
 
-def _read(file: Path) -> list[_Checkpoint]:
-    stack: list[_Checkpoint] = []
+def _decode(text: str | None) -> bytes | None:
+    return base64.b64decode(text) if text is not None else None
+
+
+def _text(file: Path) -> str:
     try:
-        entries = json.loads(file.read_text(encoding="utf-8"))
-        for e in entries:
-            prior = e["prior"]
-            after = e.get("after")
-            stack.append(_Checkpoint(
-                e["path"],
-                base64.b64decode(prior) if prior is not None else None,
-                base64.b64decode(after) if after is not None else None,
-            ))
-    except (OSError, ValueError, KeyError, TypeError):
-        # a missing or corrupt stack just means nothing to undo
-        pass
+        return file.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return ""  # a missing or corrupt stack just means nothing to undo
+
+
+def _parse(text: str) -> list[_Checkpoint]:
+    """As much of it as can be read: the last line may be half written."""
+    stack: list[_Checkpoint] = []
+    left: dict[str, bytes | None] = {}  # path -> what the last edit left
+    with contextlib.suppress(ValueError, KeyError, TypeError, IndexError):
+        # one list of all: how versions before 2026-12-23 wrote it
+        for e in json.loads(text) if text.startswith("[") else map(json.loads, text.splitlines()):
+            if "path" in e:
+                stack.append(_Checkpoint(e["path"], left[e["path"]] if e.get("same") else _decode(e["prior"])))
+            if e.get("after") is not None:
+                left[stack[-1].path] = stack[-1].after = _decode(e["after"])
     return stack
 
 
+def _read(file: Path) -> list[_Checkpoint]:
+    return _parse(_text(file))
+
+
 def _ensure_loaded() -> None:
-    global _loaded
+    global _loaded, _whole
     if _loaded:
         return
     _loaded = True
-    _stack.extend(_read(CHECKPOINTS_FILE))
+    text = _text(CHECKPOINTS_FILE)
+    _whole = not text or (text.endswith("\n") and not text.startswith("["))
+    _stack.extend(_parse(text))
 
 
 _sessions: Path | None = None  # where the stacks of sessions are; fixed once CHECKPOINTS_FILE is one of them
@@ -97,26 +119,55 @@ def changed_files(session_id: str, since: int = 0) -> dict[str, tuple[bytes | No
     return changed
 
 
+def _begun(checkpoint: _Checkpoint, left: bytes | None) -> dict:
+    """The line for a file that is about to be written. left: what the edit before has left of it."""
+    if left is not None and left == checkpoint.prior:
+        checkpoint.prior = left  # one copy in memory, too
+        return {"path": checkpoint.path, "same": True}
+    return {"path": checkpoint.path, "prior": _encode(checkpoint.prior)}
+
+
 def _save() -> None:
-    entries = [
-        {"path": c.path, "prior": _encode(c.prior), "after": _encode(c.after)}
-        for c in _stack
-    ]
+    """All of it anew, after something was taken out or changed."""
+    global _whole
+    left: dict[str, bytes | None] = {}
     try:
         CHECKPOINTS_FILE.parent.mkdir(parents=True, exist_ok=True)
         tmp = CHECKPOINTS_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(entries), encoding="utf-8")
+        with tmp.open("w", encoding="utf-8") as f:
+            for c in _stack:
+                line = _begun(c, left.get(c.path))
+                if c.after is not None:
+                    left[c.path] = c.after
+                    line["after"] = _encode(c.after)
+                f.write(json.dumps(line) + "\n")
         tmp.replace(CHECKPOINTS_FILE)
+        _whole = True
     except OSError:
         # undo is a safety net; losing its persistence must not break the edit
-        pass
+        _whole = False
+
+
+def _add(line: dict) -> None:
+    global _whole
+    if not _whole:
+        return _save()
+    try:
+        CHECKPOINTS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with CHECKPOINTS_FILE.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(line) + "\n")
+    except OSError:
+        _whole = False  # part of the line may be there
 
 
 def record(path: Path) -> None:
     """Capture the pre-mutation state of path. Call right before writing."""
     _ensure_loaded()
-    _stack.append(_Checkpoint(str(path), path.read_bytes() if path.exists() else None))
-    _save()
+    checkpoint = _Checkpoint(str(path), path.read_bytes() if path.exists() else None)
+    left = next((c.after for c in reversed(_stack) if c.path == checkpoint.path and c.after is not None), None)
+    line = _begun(checkpoint, left)
+    _stack.append(checkpoint)
+    _add(line)
 
 
 def wrote(path: Path, content: bytes) -> None:
@@ -124,7 +175,7 @@ def wrote(path: Path, content: bytes) -> None:
     _ensure_loaded()
     if _stack and _stack[-1].path == str(path) and _stack[-1].after is None:
         _stack[-1].after = content
-        _save()
+        _add({"after": _encode(content)})
 
 
 def undo() -> str:
@@ -205,8 +256,9 @@ def pending() -> int:
 
 
 def clear() -> None:
-    global _loaded
+    global _loaded, _whole
     _stack.clear()
+    _whole = True
     _loaded = True  # the stack is known-empty; don't reload the file we just removed
     try:
         CHECKPOINTS_FILE.unlink(missing_ok=True)

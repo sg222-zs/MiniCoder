@@ -40,7 +40,9 @@ def _llm_timeout():
 def _http_limits():
     import httpx2 as httpx
 
-    return httpx.Limits(max_connections=20, max_keepalive_connections=10, keepalive_expiry=10.0)
+    # a new connection to DeepSeek took 0.9 to 1.6 seconds here, and a command or the user often takes longer than
+    # 10. One that the service has closed meanwhile is not used again: httpcore looks before it sends
+    return httpx.Limits(max_connections=20, max_keepalive_connections=10, keepalive_expiry=60.0)
 
 
 def _close_http_sockets(http_client) -> None:
@@ -144,6 +146,13 @@ class LLMResponse:
         if self.searches:
             msg["searches"] = self.searches
         return msg
+
+
+def _counted(callback, shown: dict, kind: str):
+    def show(text: str) -> None:
+        shown[kind] += len(text)
+        callback(text)
+    return callback and show
 
 
 LOOP_CHECK_EVERY, LOOP_MIN, LOOP_WINDOW, LOOP_SPAN, LOOP_TIMES = 2000, 8000, 200, 16000, 4
@@ -284,7 +293,8 @@ class LLM:
     server_search: dict | None = None
     on_server_search = None
     on_server_search_lost = None
-    # on_retry(attempt, max_attempts, reason): transient network/server retry during chat
+    # on_retry(attempt, max_attempts, reason): transient network/server retry during chat. With a fourth
+    # argument, {"text", "thinking"}: so many characters were shown already, and come again from the beginning
     on_retry = None
 
     def __init__(
@@ -379,13 +389,13 @@ class LLM:
         if owned is not None:
             _abort_client(owned)
 
-    def _before_retry(self, attempt: int, most: int, exc: Exception) -> None:
+    def _before_retry(self, attempt: int, most: int, exc: Exception, shown: dict | None = None) -> None:
         if isinstance(exc, APIConnectionError):  # a timeout is one as well
             self._reset_client()
-        self._notify_retry(attempt + 1, most, exc)
+        self._notify_retry(attempt + 1, most, exc, shown)
         self._sleep(2 ** attempt)
 
-    def _notify_retry(self, attempt: int, max_attempts: int, exc: Exception) -> None:
+    def _notify_retry(self, attempt: int, max_attempts: int, exc: Exception, shown: dict | None = None) -> None:
         callback = getattr(self, "on_retry", None)
         if callback is None or getattr(_purpose, "name", "chat") != "chat":
             return
@@ -399,7 +409,7 @@ class LLM:
             code = getattr(exc, "status_code", None)
             reason = f"http_{code}" if code else "server"
         with contextlib.suppress(Exception):
-            callback(attempt, max_attempts, reason)
+            callback(attempt, max_attempts, reason, *([shown] if shown and any(shown.values()) else []))
 
     def connect(self, api_key: str, base_url: str | None = None, protocol: str = "openai", auth: str = "bearer",
                 context: int | None = None) -> None:
@@ -479,6 +489,11 @@ class LLM:
         """The smaller one of what the user wants to use and what the model takes."""
         sizes = [n for n in (self.window, self.model_window, self._known(model or self.model).get("context")) if n]
         return min(sizes) if sizes else None
+
+    def cache_lasts(self) -> int:
+        """Seconds after which the service has forgotten what it was sent. OpenAI and Anthropic keep it for minutes, or
+        an hour at most, and so did the relays we have looked at. DeepSeek itself says: a few hours to a few days."""
+        return 86_400 if self._key(self.model).startswith("api.deepseek.com ") else 3_600
 
     def output_cap(self, wanted: int, model: str | None = None, prompt: int | None = None) -> int:
         """Compaction begins when 80% of the context are full, see context.py, so the
@@ -733,15 +748,16 @@ class LLM:
                 self.on_fallback(model)
             for attempt in range(3):
                 self._check_cancelled()
+                shown = {"text": 0, "thinking": 0}
                 try:
-                    return self._drain(stream, on_token, on_reasoning, model=model, asked=lambda params=params: estimate_request(params)[0])
+                    return self._drain(stream, _counted(on_token, shown, "text"), _counted(on_reasoning, shown, "thinking"), model=model, asked=lambda params=params: estimate_request(params)[0])
                 except Exception as e:
                     self._check_cancelled()
                     if attempt == 2 or not LLM._is_transient_error(e):
                         raise
                     # Nothing has been executed yet, so re-issuing this same model's
                     # request is safe. Create-time retries stay in _call_with_retry.
-                    self._before_retry(attempt, 2, e)
+                    self._before_retry(attempt, 2, e, shown)
                 stream = self._create_stream(params)
 
     def _drain(self, stream, on_token, on_reasoning, model: str | None = None, asked=lambda: 0) -> LLMResponse:

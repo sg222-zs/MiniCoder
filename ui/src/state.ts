@@ -214,6 +214,7 @@ function apply(s: Session, e: SessionEvent): void {
     }
     case "llm_retry":
       s.retry = { attempt: e.attempt, max_attempts: e.max_attempts, reason: e.reason };
+      if (e.taken_back) takeBack(s, { ...e.taken_back });
       break;
     case "text_delta":
       s.retry = null;
@@ -452,6 +453,19 @@ function grow(s: Session, kind: "text" | "thinking", e: { seq: number; text: str
   const list = items(s), last = list.at(-1);
   if (last?.kind === kind) list[list.length - 1] = { ...last, text: last.text + e.text };
   else list.push({ kind, key: e.seq, text: e.text });
+}
+
+/** The connection broke in the middle of a reply, and it begins anew. */
+function takeBack(s: Session, left: { text: number; thinking: number }): void {
+  const list = items(s);
+  for (let i = list.length - 1; i >= 0; i--) {
+    const item = list[i]!;
+    if ((item.kind !== "text" && item.kind !== "thinking") || !left[item.kind]) continue;
+    const said = [...item.text], n = Math.min(left[item.kind], said.length); // characters as Python counts them
+    left[item.kind] -= n;
+    if (n === said.length) list.splice(i, 1);
+    else list[i] = { ...item, text: said.slice(0, said.length - n).join("") };
+  }
 }
 
 const same = (a: Arguments, b: Arguments) => JSON.stringify(a) === JSON.stringify(b);

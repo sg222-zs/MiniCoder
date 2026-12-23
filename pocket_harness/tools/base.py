@@ -1,5 +1,6 @@
 """Base class for all tools."""
 
+import fnmatch
 import os
 import re
 import secrets
@@ -51,6 +52,20 @@ def git_ignored(root: Path, pattern: str = "") -> frozenset[Path]:
 def is_below(path: Path, places: frozenset[Path]) -> bool:
     """Is it one of these, or in one of them?"""
     return path in places or not places.isdisjoint(path.parents)
+
+
+def below(root: Path, name: str, ignored: frozenset[Path], left_out: list[str] | None = None):
+    """The files with such a name. Junk directories are not even entered: node_modules alone often has more
+    files than all the rest, and walking through it takes seconds. left_out: gets their names, and then
+    folders are found as well."""
+    for folder, folders, files in os.walk(root):
+        entered = sorted(f for f in folders if f not in SKIP_DIRS and Path(folder, f) not in ignored)
+        if left_out is not None:
+            left_out += {*folders}.difference(entered)
+        folders[:] = entered
+        for file in sorted(fnmatch.filter(files if left_out is None else [*files, *folders], name)):
+            if (path := Path(folder, file)) not in ignored:
+                yield path
 
 
 def short_path(path: Path) -> str:

@@ -89,6 +89,7 @@ class Engine:
         self._proc: asyncio.subprocess.Process | None = None
         self._pump: asyncio.Task | None = None
         self._lock = asyncio.Lock()  # one start() or close() at a time
+        self._renewal = asyncio.Lock()  # held while one child ends and the next begins, see send()
         self._stopping = False  # the child ends because we asked it to
         self._mode: tuple[str, bool] | None = None  # (mode, plan mode on) as the child says now
         # what the user has chosen in this conversation: a child that starts again, because the settings
@@ -177,11 +178,11 @@ class Engine:
             self._pump = asyncio.create_task(self._pump_events(self._proc))
             if self.chosen_mode is not None:  # read after its ready, like anything else that it is sent
                 mode, plan = self.chosen_mode
-                await self.send({"type": "set_mode", "mode": mode})
+                await self._tell({"type": "set_mode", "mode": mode})
                 if plan:
-                    await self.send({"type": "set_mode", "mode": "plan"})
+                    await self._tell({"type": "set_mode", "mode": "plan"})
             if (executor := self._executor()) is not None:
-                await self.send(executor)
+                await self._tell(executor)
             self._on_change()
 
     async def _pump_events(self, proc) -> None:
@@ -239,6 +240,14 @@ class Engine:
             await proc.stdin.drain()
 
     async def send(self, command: dict) -> bool:
+        """False: there is no child. While one takes the place of another, this waits for the new one:
+        the old one would take the message along into its end, and nobody would hear of it."""
+        if self._renewal.locked():
+            async with self._renewal:
+                pass
+        return await self._tell(command)
+
+    async def _tell(self, command: dict) -> bool:
         if not self.running:
             return False
         self.used = time.monotonic()
@@ -268,17 +277,18 @@ class Engine:
         is different (force). The conversation goes on. False: not now, since it is busy."""
         if self._proc is None or (not force and self._settings() == self._used_settings):
             return True
-        if self.tasks or self.busy:
-            return False
-        await self.close()
-        await self.start()
-        return True
+        async with self._renewal:
+            if self.tasks or self.busy:
+                return False
+            await self.close()
+            await self.start()
+            return True
 
     async def _stop(self) -> None:
         if self._proc is None:
             return
         self._stopping = True
-        await self.send({"type": "shutdown"})
+        await self._tell({"type": "shutdown"})
         # shutdown interrupts the turn and saves it; the rest is for a child that hangs
         for give_up in (self._proc.terminate, self._proc.kill, None):
             with contextlib.suppress(asyncio.TimeoutError):
@@ -341,7 +351,7 @@ class Engine:
             self._compacting = kind == "compact_started"
             if kind == "compact_finished" and event["status"] == "done" and not self._in_turn:
                 save_history(self.session_id, [self.log[-1]])
-        elif kind in ("rewound", "turn_undone"):  # between two turns, but the next reader has to know
+        elif kind in ("rewound", "turn_undone") or (kind == "memory_saved" and not self._in_turn):  # between two turns, but the next reader has to know
             save_history(self.session_id, [self.log[-1]])
         elif kind == "session_saved":
             self.tasks = event.get("tasks", 0)
@@ -390,13 +400,15 @@ def _search(arguments):
 
 async def _lines(stream):
     """Like `async for line in stream`, without its limit on the line length."""
-    rest = b""
+    rest: list[bytes] = []  # a picture is one line of megabytes: joined once, not with every piece of it
     while chunk := await stream.read(1 << 16):
-        *lines, rest = (rest + chunk).split(b"\n")
+        first, *lines = chunk.split(b"\n")
+        rest.append(first)
         for line in lines:
-            yield line
-    if rest:
-        yield rest
+            yield b"".join(rest)
+            rest = [line]
+    if any(rest):
+        yield b"".join(rest)
 
 
 def coalesce(events: list[dict]) -> list[dict]:

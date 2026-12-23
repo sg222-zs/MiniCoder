@@ -61,12 +61,17 @@ def lost(e: Exception, request) -> APIConnectionError:
     return APIConnectionError(f"Connection error: {e or type(e).__name__}", request)
 
 
-def events(response):
-    """The data of server-sent events. What ends the connection early is an APIConnectionError."""
+def events(response, done: list | None = None):
+    """The data of server-sent events. What ends the connection early is an APIConnectionError.
+    done: gets something once the service has said that this was all."""
     try:
         for line in response.iter_lines():  # to its end, or the connection could not be used again
-            if line.startswith("data:") and (text := line[5:].strip()) and text != "[DONE]":
+            if not line.startswith("data:") or not (text := line[5:].strip()):
+                continue
+            if text != "[DONE]":
                 yield json.loads(text)
+            elif done is not None:
+                done.append(text)
     except httpx.HTTPError as e:
         raise lost(e, response.request) from e
     except ValueError as e:
@@ -77,7 +82,7 @@ def events(response):
 
 def chunks(response):
     """As objects, since llm.py also reads those of litellm. What only some services send stays as it came: dicts."""
-    stream = events(response)
+    stream = events(response, ended := [])
     try:
         for event in stream:
             if not isinstance(event, dict):
@@ -89,6 +94,8 @@ def chunks(response):
                 error.status_code = code if isinstance(code, int) else None  # 500 and above: worth another try
                 raise error
             usage = event.get("usage")
+            if usage or any(c.get("finish_reason") for c in event.get("choices") or ()):
+                ended.append(True)
             if usage:
                 details = usage.get("prompt_tokens_details")
                 usage = Chunk(**{**usage, "prompt_tokens_details": Chunk(**details) if isinstance(details, dict) else None})
@@ -96,6 +103,8 @@ def chunks(response):
                                               for c in event.get("choices") or ()])
     finally:
         stream.close()
+    if not ended:  # a relay that gives up closes the connection in good order: half an answer would pass for all of it
+        raise APIConnectionError("the stream ended early", response.request)
 
 
 def _delta(delta: dict) -> Chunk:

@@ -1,6 +1,5 @@
 """Content search with regex support."""
 
-import fnmatch
 import os
 import re
 from pathlib import Path
@@ -8,8 +7,9 @@ from typing import ClassVar
 
 from .. import docsearch
 from ..attachments import failed
-from .base import SKIP_DIRS, Tool, git_ignored, is_below, keep_visible, quote_untrusted, short_path
+from .base import SKIP_DIRS, Tool, below, git_ignored, is_below, keep_visible, quote_untrusted, short_path
 
+_OTHER_BREAKS = re.compile("[\v\f\x1c-\x1e\x85\u2028\u2029]")  # str.splitlines() ends a line there, ^ and $ do not
 MAX_LINE = 400  # characters. One hit in a minified file would otherwise fill the context
 
 
@@ -73,11 +73,13 @@ class GrepTool(Tool):
             note = documents + note
 
         scan_limit_msg = "... (5000 file scan limit reached; results may be incomplete)"
-        matches = []
+        matches, at_once = [], _at_once(pattern)
         for fp in files:
             try:
-                text = fp.read_text(encoding="utf-8", errors="ignore")
+                text = _text(fp)
             except OSError:
+                continue
+            if at_once is not None and not at_once.search(text) and not _OTHER_BREAKS.search(text):
                 continue
             for lineno, line in enumerate(text.splitlines(), 1):
                 if hit := regex.search(line):
@@ -117,7 +119,7 @@ class GrepTool(Tool):
         if include and ("/" in include or os.sep in include):  # a path, which only rglob() understands
             found = (p for p in root.rglob(include) if SKIP_DIRS.isdisjoint(p.relative_to(root).parts) and not is_below(p, ignored))
         else:
-            found = _below(root, include or "*", ignored)
+            found = below(root, include or "*", ignored)
         for item in found:
             if item.is_file():
                 results.append(item)
@@ -126,14 +128,21 @@ class GrepTool(Tool):
         return results, False
 
 
-def _below(root: Path, name: str, ignored: frozenset[Path]):
-    """The files with such a name. Junk directories are not even entered: node_modules
-    alone often has more files than all the rest."""
-    for folder, folders, files in os.walk(root):
-        folders[:] = sorted(f for f in folders if f not in SKIP_DIRS and Path(folder, f) not in ignored)
-        for file in sorted(fnmatch.filter(files, name)):
-            if (path := Path(folder, file)) not in ignored:
-                yield path
+def _text(path: Path) -> str:
+    """Empty for a binary file, as for git: a hit in one says nothing, and reading it as text takes long."""
+    data = path.read_bytes()
+    return "" if b"\0" in data[:8000] else data.decode("utf-8", "ignore").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _at_once(pattern: str) -> re.Pattern | None:
+    """To look through a whole file first, instead of through each of its lines: most files have no hit.
+    Only for patterns that find in the text what they find in a line, and take no longer: none that
+    look around, or have a set or a class that runs on over the end of a line."""
+    simple = re.fullmatch(r"(?:[^\\[(?*+{]|\\[^A-Za-z0-9]|\\[bwd]|\((?:\?(?::|i(?=[:)])))?|(?<=[^(*+?}])[*+?]\??)*", pattern)
+    try:
+        return re.compile(pattern, re.MULTILINE) if simple else None
+    except re.error:
+        return None
 
 
 def _around(line: str, at: int) -> str:

@@ -123,7 +123,8 @@ interface Events {
   /** something was kept in the memory: after a turn, or on /remember. file: to delete it, see forget_memory */
   memory_saved: Memory;
   images_hidden: { model: string; reason: string };
-  llm_retry: { attempt: number; max_attempts: number; reason: string };
+  /** taken_back: so many characters that were shown come again, from the beginning of the reply */
+  llm_retry: { attempt: number; max_attempts: number; reason: string; taken_back?: { text: number; thinking: number } };
   text_delta: { text: string };
   reasoning_delta: { text: string };
   tool_started: { call_id: string; name: string; arguments: Arguments };

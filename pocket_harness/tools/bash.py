@@ -196,7 +196,7 @@ class BashTool(Tool):
             error_kind="sandbox" if returncode != 0 and sandbox_blocked else None,
         )
 
-MOST = 8 << 20  # bytes of a log that are read; fit() keeps less of it anyway
+MOST = 8 << 20  # bytes of a log that are read, half from its beginning and half from its end
 
 _CLIXML_BLOCK = re.compile(r"#< CLIXML\r?\n?<Objs\b[^>]*>.*?</Objs>", re.DOTALL)
 _NO_WORDS = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|[\W\d_]+")
@@ -227,8 +227,12 @@ def _decode_clixml(text: str) -> str:
 
 def _read(log) -> str:
     try:
+        size = os.path.getsize(log)
         with open(log, "rb") as f:
             data = f.read(MOST)
+            if size > MOST:  # what matters is mostly at the end: the summary of a test run, the error of a build
+                f.seek(size - MOST // 2)
+                data = data[:MOST // 2] + f"\n\n... {size - MOST} bytes left out ...\n\n".encode() + f.read(MOST // 2)
     except OSError as e:
         return f"(output unreadable: {e})"
     text = data.decode("utf-8", "replace").replace("\r\n", "\n")

@@ -159,6 +159,10 @@ class ContextManager:
 
     # -- 1. old thinking, old results --------------------------------------------------
 
+    def clear_thinking(self, messages: list[dict]) -> bool:
+        """Of all but the latest replies, at a moment when nothing is in the service's cache."""
+        return self._clear_thinking(messages, 0)
+
     def _clear_thinking(self, messages: list[dict], target: int) -> bool:
         replies = [i for i, m in enumerate(messages) if m.get("role") == "assistant" and m.get("reasoning_content")]
         changed, used = False, self.used(messages)

@@ -168,15 +168,33 @@ function storedPrefs(): Prefs {
   }
 }
 
+/** What is written and not sent yet, but for its files: it is there again after the program was closed. */
+const KEPT_DRAFTS = 30;
+function storedDrafts(): Record<string, Draft> {
+  try {
+    const stored: [string, string][] = JSON.parse(localStorage.getItem("drafts") ?? "[]");
+    return Object.fromEntries(stored.map(([id, text]) => [id, { ...NOTHING, text }]));
+  } catch {
+    return {};
+  }
+}
+function storeDrafts(drafts: Record<string, Draft>): void {
+  const written = Object.entries(drafts).flatMap(([id, { text }]) => (text.trim() && text.length < 100_000 ? [[id, text]] : []));
+  try {
+    localStorage.setItem("drafts", JSON.stringify(written.slice(-KEPT_DRAFTS)));
+  } catch { /* no room: they are lost with the window, as before */ }
+}
+
 export class App {
   state: State = {
     connection: { state: "connecting" }, cwd: null, listing: [], projects: null, settings: null,
     view: NEW, fresh: { project: null, worktree: false, mode: null, model: null, effort: null, executor: null }, starting: false,
-    sessions: {}, files: {}, scope: "all", drafts: {}, outbox: {}, stopping: {}, preparing: 0, dragging: false, seen: {},
+    sessions: {}, files: {}, scope: "all", drafts: storedDrafts(), outbox: {}, stopping: {}, preparing: 0, dragging: false, seen: {},
     panel: null, opened: [], unfolded: {}, blank: false, aside: false, stepsCollapsed: false, large: false, focus: null, fileTarget: null, back: [], forward: [], dialog: null, viewing: null, page: "models", editing: null, creating: null, project: null, branching: null, terminals: {}, rewind: null, confirm: null, notice: null, toast: null, prefs: storedPrefs(),
   };
   readonly #listeners = new Set<() => void>();
   #scheduled = false;
+  #keeping: ReturnType<typeof setTimeout> | undefined;
   #connectedBefore = false;
   #travelling = false;
   #listedBefore = false;
@@ -216,6 +234,10 @@ export class App {
   };
 
   set(changes: Partial<State>): void {
+    if (changes.drafts && changes.drafts !== this.state.drafts) {
+      clearTimeout(this.#keeping);
+      this.#keeping = setTimeout(() => storeDrafts(this.state.drafts), 400);
+    }
     this.state = { ...this.state, ...changes };
     this.#emit();
   }

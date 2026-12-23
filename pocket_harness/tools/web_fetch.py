@@ -1,11 +1,13 @@
 """web_fetch: the text of one web page."""
 
+from dataclasses import replace
 from typing import ClassVar
 
 from ..webpage import FetchError, fetch, page_text
 from .base import Tool, quote_untrusted
 
 MAX_CHARS = 20_000
+KEPT = 4  # pages of which a part is still unread
 
 
 class WebFetchTool(Tool):
@@ -31,19 +33,26 @@ class WebFetchTool(Tool):
 
     def __init__(self, allow_private: bool = False):
         self._allow_private = allow_private  # for tests with a local server
+        self._pages: dict[str, tuple] = {}  # address -> what was read of it, for whoever reads on
 
     def execute(self, url: str, offset: int = 0) -> str:
+        offset = max(0, offset)
+        page, title, text = self._pages.get(url, (None, "", "")) if offset else (None, "", "")
         try:
-            page = fetch(url, allow_private=self._allow_private)
-            if page.redirect:
-                return (
-                    f"{url} redirects to another site, which was not opened:\n{page.redirect}\n"
-                    "Call web_fetch with that address if you need it."
-                )
-            title, text = page_text(page)
+            if page is None:
+                page = fetch(url, allow_private=self._allow_private)
+                if page.redirect:
+                    return (
+                        f"{url} redirects to another site, which was not opened:\n{page.redirect}\n"
+                        "Call web_fetch with that address if you need it."
+                    )
+                title, text = page_text(page)
         except FetchError as e:
             return f"Error: {e}"
-        offset = max(0, offset)
+        # the same version for all its parts, and without loading it again for each
+        self._pages.pop(url, None)
+        if offset + MAX_CHARS < len(text):
+            self._pages = dict([*self._pages.items(), (url, (replace(page, body=b""), title, text))][-KEPT:])
         part = text[offset:offset + MAX_CHARS]
         notes = []
         if not text:

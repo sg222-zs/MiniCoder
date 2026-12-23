@@ -185,6 +185,8 @@ class Agent:
         # tools, so that a program that stops in it loses little, see start.py and recover() (U6c)
         self.on_progress = None
         self._kept: tuple = ()  # what the conversation looked like when on_progress was last called
+        self.later = lambda job: job()  # serve.py: on a thread, for what nobody has to wait for
+        self.answered_at: float | None = None  # when the model has last answered here, see _after_a_break()
         self.resumed: str | None = None  # the note that goes ahead of the next message, after recover()
 
     def _full_messages(self) -> list[dict]:
@@ -439,7 +441,16 @@ class Agent:
                 if attempt or not self.compress():
                     raise
         self.context.calibrate(self.messages, resp.prompt_tokens)
+        self.answered_at = time.time()
         return resp
+
+    def _after_a_break(self) -> None:
+        """The service has forgotten the conversation meanwhile, so the next request is paid in full, whatever
+        is in it. That is the moment to let go of old thinking, which is half of a long conversation. At any
+        other it would cost more than it saves, see context.py. Claude Code does so after an hour, with old results."""
+        lasts = getattr(self.llm, "cache_lasts", None)
+        if self.answered_at is not None and lasts is not None and time.time() - self.answered_at > lasts():
+            self.context.clear_thinking(self.messages)
 
     def side_question(self, text: str, on_token=None) -> str:
         """Answer something about this conversation, without a trace in it. May be called from
@@ -644,6 +655,7 @@ class Agent:
         if self.resumed is not None:  # the turn before broke off, see recover()
             self.messages.append(note("resumed", self.resumed))
             self.resumed = None
+        self._after_a_break()
         self.messages.append(turn_start)
         self._add_from_hooks(*added)
         self._on_input(turn_start)
@@ -1030,11 +1042,15 @@ class Agent:
             dialogue = [turn_start, *self.messages[after_summary:][-12:]]
         else:
             dialogue = self.messages[start:]
-        try:
-            with purpose("memory"):
-                self.memory.extract(dialogue, self.llm)
-        except Exception as exc:  # noqa: BLE001 -- e.g. a disk error; the answer still stands
-            self.memory.notify(f"memory extraction failed: {exc}")
+
+        def extract(memory=self.memory, llm=self.llm):
+            try:
+                with purpose("memory"):
+                    memory.extract(dialogue, llm)
+            except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 -- e.g. a disk error; the answer still stands
+                memory.notify(f"memory extraction failed: {exc}")
+
+        self.later(extract)
 
     def _skip_hooks(self):
         return self.run and (self.run.unattended or self.run.unknown)

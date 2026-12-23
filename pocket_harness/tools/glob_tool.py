@@ -1,10 +1,11 @@
 """File pattern matching."""
 
 import os
+import re
 from pathlib import Path
 from typing import ClassVar
 
-from .base import SKIP_DIRS, Tool, git_ignored, is_below, keep_visible, short_path
+from .base import SKIP_DIRS, Tool, below, git_ignored, is_below, keep_visible, short_path
 
 
 class GlobTool(Tool):
@@ -39,15 +40,26 @@ class GlobTool(Tool):
             if not base.is_dir():
                 return f"Error: {path} is not a directory"
 
-            hits, note, skipped = list(base.glob(pattern)), "", 0
-            if not any(name in pattern for name in SKIP_DIRS):  # or the first 100 may be all from node_modules
-                found = len(hits)
-                inside = len(str(base))
-                ignored = git_ignored(base, pattern)
-                hits = [h for h in hits if SKIP_DIRS.isdisjoint(str(h)[inside:].split(os.sep)) and not is_below(h, ignored)]
-                skipped = found - len(hits)
+            note, skipped = "", 0
+            junk = any(name in pattern for name in SKIP_DIRS)  # that is what the model wants to see
+            ignored = frozenset() if junk else git_ignored(base, pattern)
+            # src/**/*.py, the usual kind: the places that are left out below are not even entered
+            usual = None if junk else re.fullmatch(r"((?:[^*?\[/\\]+/)*)\*\*/([^/\\]+)", pattern)
+            if usual and usual[2] != "**" and ".." not in usual[1].split("/"):
+                hits = list(below(base / usual[1], usual[2], ignored, left_out := []))
+                names = sorted({*left_out} - {".git", "__pycache__"}) or (["files that git ignores"] if ignored and not hits else [])
+                if names:
+                    note = f"\n(not looked into: {', '.join(names[:5])}{', ...' if len(names) > 5 else ''}. Name the directory to see what is in it)"
+            else:
+                hits = list(base.glob(pattern))
+                if not junk:  # or the first 100 may be all from node_modules
+                    found = len(hits)
+                    inside = len(str(base))
+                    hits = [h for h in hits if SKIP_DIRS.isdisjoint(str(h)[inside:].split(os.sep)) and not is_below(h, ignored)]
+                    skipped = found - len(hits)
             if self._visible is not None:
-                hits, note = keep_visible(hits, self._visible(base))
+                hits, hidden = keep_visible(hits, self._visible(base))
+                note += hidden
             if skipped:
                 note += f"\n({skipped} more in node_modules, build and the like, or ignored by git: name the directory to see them)"
             # sort by mtime, newest first
