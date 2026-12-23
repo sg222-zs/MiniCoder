@@ -101,6 +101,16 @@ fn pick_skills(shell: State<Shell>, app: AppHandle, window: tauri::WebviewWindow
     }
 }
 
+/// The same for plugins.
+#[tauri::command(async)]
+fn pick_plugins(shell: State<Shell>, app: AppHandle, window: tauri::WebviewWindow) -> Result<Value, String> {
+    let title = shell.say("选择插件所在的文件夹", "Choose the folder with the plugins");
+    match app.dialog().file().set_parent(&window).set_title(title).blocking_pick_folder() {
+        Some(folder) => shell.host.ask("plugins_in_folder", json!({ "path": folder.into_path().map_err(|e| e.to_string())? })),
+        None => Ok(Value::Null),
+    }
+}
+
 /// U13: a terminal in the panel, in the folder where the conversation works. The host says which
 /// folder that is: the page names neither a folder nor a program, see pty.rs.
 #[tauri::command(async)]
@@ -377,6 +387,7 @@ fn main() {
             pick_folder,
             create_project,
             pick_skills,
+            pick_plugins,
             terminal_open,
             terminal_write,
             terminal_resize,

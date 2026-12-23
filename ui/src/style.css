@@ -1076,10 +1076,23 @@ dialog[open]::backdrop { animation: appear .2s ease-out; }
 .extensions .import label { display: flex; align-items: flex-start; gap: 9px; cursor: pointer; }
 .extensions .import label input { margin-top: 3px; }
 .extensions .import label span { min-width: 0; }
-.extensions .import label .tag { margin-left: 6px; }
+.extensions .import label .tag, .extensions .server strong .tag { margin-left: 6px; font-weight: 400; }
 .extensions .import label small { display: block; }
 .extensions .import .read { display: grid; justify-items: start; gap: 6px; margin: 8px 0 4px 25px; }
 .extensions .import pre { width: 100%; max-height: 340px; margin: 0; padding: 10px 12px; border-radius: 10px; background: var(--raise); font-size: .75rem; white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere; }
+.extensions .parts { justify-items: stretch !important; }
+.extensions .server > .parts { display: grid; gap: 6px; margin-top: 8px; font-size: .8125rem; }
+.extensions .parts h4 { margin: 0 0 4px; font-size: .8125rem; }
+.extensions .parts h4.warn { color: var(--warn); }
+.extensions .parts section ul { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.extensions .parts section li { display: grid; gap: 2px; }
+.extensions .parts section code { padding: 5px 8px; border-radius: 8px; background: var(--raise); font-size: .75rem; overflow-wrap: anywhere; }
+.extensions .parts small { color: var(--dim); }
+.extensions .parts small.bad { color: var(--bad); }
+.extensions .parts summary { cursor: pointer; }
+.extensions .parts pre { max-height: 340px; margin: 6px 0; padding: 10px 12px; border-radius: 10px; background: var(--raise); font-size: .75rem; white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere; }
+.extensions .import details li span { flex: 1; min-width: 0; }
+.extensions .import details li small { display: block; }
 .extensions .import details ul { gap: 2px; max-height: 180px; padding: 4px 0 0 14px; overflow-y: auto; }
 .extensions .import details li { display: flex; gap: 10px; }
 .extensions .skills { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }

@@ -5,9 +5,10 @@ import { app, explain, useApp, type Prefs, type SettingsPage } from "../store.ts
 import { describeRule } from "../tools.ts";
 import { Dialog, Icon, type IconName } from "./bits.tsx";
 import { McpServers, Skills } from "./Extensions.tsx";
+import { Plugins } from "./Plugins.tsx";
 import { Providers } from "./Providers.tsx";
 
-const SWITCHES: [Exclude<keyof SettingValues, "mode" | "max_context" | "efforts" | "disabled_skills" | "ask_mode" | "ask_timeout">, string, string][] = [
+const SWITCHES: [Exclude<keyof SettingValues, "mode" | "max_context" | "efforts" | "disabled_skills" | "disabled_plugins" | "ask_mode" | "ask_timeout">, string, string][] = [
   ["suggest_next", "完成后显示后续建议", "任务完成且有明确下一步时，在输入框上方显示快捷操作卡片（Ctrl+Enter 一键继续）"],
   ["web", "联网", "在后台读取公开网页，访问新网站时遵循权限设置"],
   ["browser", "浏览器", "用电脑上的 Chrome 或 Edge 打开和操作网页，适合检查你正在做的网站。登录状态和你平时的浏览器分开，外部网站先问你"],
@@ -21,7 +22,7 @@ const SWITCHES: [Exclude<keyof SettingValues, "mode" | "max_context" | "efforts"
 ];
 
 const PAGES: [SettingsPage, string, IconName][] = [
-  ["models", "模型供应商", "cube"], ["permissions", "权限", "shield"], ["behaviour", "行为", "bolt"], ["mcp", "MCP 服务器", "box"], ["skills", "技能", "plan"],
+  ["models", "模型供应商", "cube"], ["permissions", "权限", "shield"], ["behaviour", "行为", "bolt"], ["mcp", "MCP 服务器", "box"], ["skills", "技能", "plan"], ["plugins", "插件", "plug"],
   ["rules", "规则", "book"], ["look", "界面", "look"],
 ];
 
@@ -108,6 +109,12 @@ export function Settings() {
           <>
             <header><div><h2>{t`技能`}</h2><p>{t`写好的做法，模型遇到合适的任务时才读全文。系统提示词里每个技能只占一行`}</p></div></header>
             <Skills attempt={attempt} on={values.skills} />
+          </>
+        )}
+        {page === "plugins" && (
+          <>
+            <header><div><h2>{t`插件`}</h2><p>{t`一次装好一组技能、MCP 服务器和钩子。Claude Code、Codex 和 Agent Plugins 标准的插件都能用`}</p></div></header>
+            <Plugins attempt={attempt} />
           </>
         )}
         {page === "rules" && (

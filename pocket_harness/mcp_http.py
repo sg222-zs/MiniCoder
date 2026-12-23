@@ -111,7 +111,8 @@ class HTTPMCPClient(MCPClient):
                 if "id" not in msg and response.status == 202:
                     return {}
                 if response.status != 200:
-                    raise MCPError(f"MCP server {self.name!r}: HTTP {response.status}; use /mcp reconnect {self.name}")
+                    why = "it wants a login or a token, which it has not been given" if response.status in (401, 403) else "it answered with an error"
+                    raise MCPError(f"MCP server {self.name!r}: {why} (HTTP {response.status})")
                 for reply in _messages(response, deadline):
                     if not isinstance(reply, dict):
                         raise MCPError("MCP HTTP response must be a JSON object")

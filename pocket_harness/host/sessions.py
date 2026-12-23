@@ -42,6 +42,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from .. import attachments, limits, searchsource, trust
+from .. import plugins as plugins_module
 from .. import skills as skills_module
 from ..background import read_log
 from ..browser import chrome, servers
@@ -60,7 +61,7 @@ from ..session import (
     set_session_title,
 )
 from ..skills import SkillLoader
-from . import branches, files, mcp_config, projects, providers, settings, worktrees
+from . import branches, files, mcp_config, pluginimport, projects, providers, settings, worktrees
 from .changes import revert, session_changes
 from .engine import Engine, coalesce, effort_of, executor_of, service_of, set_effort, set_executor, set_service
 from .skillimport import Import
@@ -91,6 +92,7 @@ class Host:
         self._probed: dict[str, float] = {}  # host and model -> when that ended, see PROBE_AGAIN
         self._command = command
         self._import = Import()  # skills that the user is looking at
+        self._plugin_import = pluginimport.PluginImport()  # and plugins
         self._closing: dict[str, asyncio.Task] = {}
 
     def ring(self) -> None:
@@ -775,6 +777,38 @@ class Host:
         await asyncio.to_thread(delete)
         return {"busy": (await self.renew())["busy"]}
 
+    # -- plugins, see plugins.py ---------------------------------------------------------
+
+    async def plugins(self) -> list[dict]:
+        return await asyncio.to_thread(pluginimport.listed, settings.read()["disabled_plugins"])
+
+    async def plugins_in_folder(self, path) -> dict:
+        """What could be installed, for the user to read. The shell asks, after its own dialog: the page names no folder."""
+        return await asyncio.to_thread(self._plugin_import.look_in_folder, path)
+
+    async def plugins_online(self, address) -> dict:
+        return await asyncio.to_thread(self._plugin_import.look_on_github, address)
+
+    async def install_plugins(self, look, names) -> dict:
+        """Those that the user has read and chosen. One that was off before is on."""
+        done = await asyncio.to_thread(self._plugin_import.install, look, names)
+        return await self._plugins_off(lambda off: off - set(done))
+
+    async def forget_plugins(self) -> None:
+        await asyncio.to_thread(self._plugin_import.forget)
+
+    async def set_plugin(self, name, enabled: bool) -> dict:
+        return await self._plugins_off(lambda off: off - {name} if enabled else off | {name})
+
+    async def delete_plugin(self, name) -> dict:
+        await asyncio.to_thread(pluginimport.delete, name)
+        return await self._plugins_off(lambda off: off - {name})
+
+    async def _plugins_off(self, change) -> dict:
+        off = set(settings.read()["disabled_plugins"])
+        await asyncio.to_thread(settings.save, {"disabled_plugins": sorted(change(off))})
+        return {"busy": (await self.renew(force=True))["busy"]}  # its servers and hooks start with an engine
+
     async def renew(self, force: bool = False) -> dict:
         """Open conversations go on with the new settings. Those that are busy
         keep the old ones until they are opened the next time: `busy`, how many."""
@@ -847,7 +881,9 @@ class Client:
             # no port, so no HTTP for what is large
             "upload": self._upload, "picture": self._picture,
             # folders are chosen in the system's own dialog
-            "skills_in_folder": host.skills_in_folder,
+            "skills_in_folder": host.skills_in_folder, "plugins": host.plugins, "plugins_in_folder": host.plugins_in_folder,
+            "plugins_online": host.plugins_online, "install_plugins": host.install_plugins, "forget_plugins": host.forget_plugins,
+            "set_plugin": host.set_plugin, "delete_plugin": host.delete_plugin,
             "attach_draft": self._attach_draft, "attach_file": self._attach_file, "add_project": self._add_project, "check_folder": self._check_folder, "set_keys": host.set_keys,
             "project_settings": self._project_settings, "save_project": self._save_project,
             "fork_preview": host.fork_preview, "fork_session": host.fork_session,
@@ -1080,7 +1116,8 @@ class Client:
         if not values["skills"] and not all:
             return []
         where = self._host.engine(session_id).cwd if session_id is not None else projects.resolve_folder(project) if project else self._host.cwd
-        found = await asyncio.to_thread(SkillLoader, where, None, values["disabled_skills"])
+        extra = await asyncio.to_thread(plugins_module.active, values["disabled_plugins"])
+        found = await asyncio.to_thread(SkillLoader, where, None, values["disabled_skills"], extra)
         return [{"name": s.name, "description": s.description, "source": s.source, "enabled": s.name in found.skills,
                  "by_model": s.by_model, "path": str(s.path)} for s in (found.all if all else found.skills).values()]
 

@@ -8,6 +8,7 @@ section 8.E; modelled on learn-claude-code s07).
     pocket_harness/builtin/<name>/SKILL.md              those that we bring along
     ~/.agents/skills/<name>/SKILL.md               user skills of the open standard, which other tools write too
     ~/.minicoder/skills/<name>/SKILL.md            user skills, every project
+    ~/.minicoder/plugins/<plugin>/...              those of a plugin, as plugin:name, see plugins.py
     <project root>/.agents/skills/<name>/SKILL.md      committed with the repo, the open standard
     <project root>/.minicoder/skills/<name>/SKILL.md   committed with the repo
 
@@ -54,7 +55,7 @@ class Skill:
     name: str
     description: str
     path: Path  # the SKILL.md
-    source: str  # "builtin" | "user" | "project"
+    source: str  # "builtin" | "user" | "plugin" | "project"
     by_model: bool = True  # False: only the user can start it
 
     @property
@@ -194,7 +195,8 @@ def scan_dir(skills_dir: Path, source: str, confine_to: Path | None = None, skip
 class SkillLoader:
     """The user and project skill directories, merged by name."""
 
-    def __init__(self, cwd: str, user_dir: Path | None = None, disabled=()):
+    def __init__(self, cwd: str, user_dir: Path | None = None, disabled=(), plugins=()):
+        self.plugins = plugins  # plugins.Plugin, those that are on
         self.user_dir = Path(user_dir) if user_dir is not None else USER_SKILLS_DIR
         root = project_root(cwd)
         self.project_dir = root / PROJECT_SKILLS_SUBDIR
@@ -220,6 +222,8 @@ class SkillLoader:
         for folder in (USER_AGENTS_DIR, self.user_dir):
             for skill in reversed(scan_dir(folder, "user", skipped=skipped)):  # of two in one folder, the first
                 add(skill)
+        for skill in (s for p in self.plugins for s in p.skills):
+            add(skill)
         for sub in (PROJECT_AGENTS_SUBDIR, PROJECT_SKILLS_SUBDIR):
             for skill in scan_dir(self._project_root / sub, "project", confine_to=self._project_root, skipped=skipped):
                 add(skill)  # project overrides user
@@ -251,6 +255,12 @@ class SkillLoader:
         found = re.match(r"/(\S+)(?:\s|$)", text)
         return self.find(found[1]) if found else None
 
+    def _places(self, skill: Skill) -> dict[str, str]:
+        from .plugins import variables  # it reads skills with this module
+
+        plugin = next((p for p in self.plugins if any(s is skill for s in p.skills)), None)
+        return {"CLAUDE_SKILL_DIR": str(skill.directory), **(variables(plugin) if plugin is not None else {})}
+
     def load(self, name: str, by_user: bool = False) -> str:
         skill = self.find(name)
         if skill is None:
@@ -264,6 +274,10 @@ class SkillLoader:
             return f"Error: cannot read skill '{skill.name}': {e}"
         _, body = parse_frontmatter(text)
         body = body.strip()
+        for variable, folder in self._places(skill).items():
+            body = body.replace(f"${{{variable}}}", folder)
+        if "$ARGUMENTS" in body or re.search(r"!`[^`]+`|^```!", body, re.MULTILINE):  # how commands of Claude Code are written
+            body = "$ARGUMENTS below stands for what the user wrote after the command, and !`command`, or a block that begins with ```!, for its output: run it first.\n\n" + body
         if len(body) > MAX_LOAD_CHARS:
             body = body[:MAX_LOAD_CHARS] + f"\n\n... (truncated at {MAX_LOAD_CHARS} characters)"
         return (

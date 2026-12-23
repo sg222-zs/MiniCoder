@@ -361,6 +361,7 @@ export interface SettingValues {
   efforts: Record<string, Effort>;
   /** skills the user has turned off (U6e) */
   disabled_skills: string[];
+  disabled_plugins: string[];
   /** clarifying question policy & timeout */
   ask_mode?: AskMode;
   ask_timeout?: number;
@@ -418,7 +419,7 @@ export interface Task { id: string; command: string; status: string; seconds: nu
 /** ignored: git does not keep it */
 export interface Entry { name: string; folder: boolean; ignored: boolean }
 /** enabled, by_model, path: only when asked for all of them, for the settings page */
-export interface Skill { name: string; description: string; source: "builtin" | "user" | "project"; enabled?: boolean; by_model?: boolean; path?: string }
+export interface Skill { name: string; description: string; source: "builtin" | "user" | "plugin" | "project"; enabled?: boolean; by_model?: boolean; path?: string }
 
 /** A SKILL.md that is not used, and why (U6f). shadowed: one of the same name from `by` wins */
 export interface SkippedSkill {
@@ -431,9 +432,24 @@ export interface SkippedSkill {
 export interface FoundSkill { name: string; description: string; by_model: boolean; path: string; taken: "user" | "builtin" | null; text: string; files: { path: string; size: number }[] }
 export interface FoundSkills { look: string; skills: FoundSkill[]; skipped: SkippedSkill[] }
 
+/** What a plugin brings (pocket_harness/plugins.py). runs: what is started on this computer, outside the sandbox. ignored: kinds of
+ * things that have no effect here. problems: what could not be read */
+export interface PluginParts {
+  name: string; title: string; version: string; description: string; ignored: string[]; problems: string[];
+  skills: { name: string; description: string; text?: string }[];
+  servers: { name: string; runs: string; remote: boolean }[];
+  hooks: { event: string; matcher: string; runs: string }[];
+}
+export interface Plugin extends PluginParts { enabled: boolean; path: string; source: string }
+/** installed: the version that is there already, which this one would replace. elsewhere: of a marketplace, in another repository */
+export interface FoundPlugins {
+  look: string; plugins: (PluginParts & { path: string; files: number; size: number; installed: string | null })[];
+  skipped: { path: string; reason: string; ignored?: string[] }[]; elsewhere: { name: string; description: string; address: string }[];
+}
+
 /** What an engine has made of an MCP server. tokens: about what a tool's description costs in every request */
 export interface McpStatus {
-  name: string; source: "user" | "project"; transport: "stdio" | "http";
+  name: string; source: "user" | "plugin" | "project"; transport: "stdio" | "http";
   status: "connecting" | "connected" | "failed" | "disabled" | "untrusted"; error: string | null; always_load: boolean;
   /** it was running in this conversation and stopped, so it can be started again; one that never started needs the conversation to start again */
   restartable: boolean;
@@ -549,6 +565,13 @@ export interface Methods {
   skills_online: [{ address: string }, FoundSkills];
   install_skills: [{ look: string; names: string[] }, { busy: number }];
   forget_skills: [object, null];
+  plugins: [object, Plugin[]];
+  /** as for skills: what is installed is the copy that was shown */
+  plugins_online: [{ address: string }, FoundPlugins];
+  install_plugins: [{ look: string; names: string[] }, { busy: number }];
+  forget_plugins: [object, null];
+  set_plugin: [{ name: string; enabled: boolean }, { busy: number }];
+  delete_plugin: [{ name: string }, { busy: number }];
   /** answers once the server does, and its page is open */
   server_start: [{ session_id: string; name: string; agreed?: boolean }, { command: string; url: string | null; running: boolean }];
   server_log: [{ session_id: string }, string];

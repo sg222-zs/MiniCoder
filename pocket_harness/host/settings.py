@@ -35,13 +35,13 @@ SWITCHES = {
 }
 VARIABLES = {
     "search": "MINICODER_SEARCH", "mode": "MINICODER_MODE", "max_context": "MINICODER_MAX_CONTEXT",
-    "disabled_skills": "MINICODER_DISABLED_SKILLS", "ask_mode": "MINICODER_ASK_MODE",
+    "disabled_skills": "MINICODER_DISABLED_SKILLS", "disabled_plugins": "MINICODER_DISABLED_PLUGINS", "ask_mode": "MINICODER_ASK_MODE",
     "ask_timeout": "MINICODER_ASK_TIMEOUT", **SWITCHES,
 }
 DEFAULTS = {
     "search": "auto", "mode": "review", "max_context": 512_000, "ask_mode": "auto", "ask_timeout": 60,
     **dict.fromkeys(SWITCHES, False), "skills": True, "browser_check": True, "suggest_next": True, "efforts": {},
-    "disabled_skills": [],
+    "disabled_skills": [], "disabled_plugins": [],
 }
 CONTEXT = (16_000, 2_000_000)  # tokens. With less there is no room for the tools and a few files
 
@@ -92,9 +92,9 @@ def _checked(name: str, value):
         value = {m: choice(e) if isinstance(e, str) else e for m, e in value.items()}
         if not all(isinstance(m, str) and e in LEVELS for m, e in value.items()):
             raise ValueError("efforts: not a valid value")
-    if name == "disabled_skills":
+    if name in ("disabled_skills", "disabled_plugins"):
         if not all(isinstance(n, str) and n.strip() and "," not in n for n in value):
-            raise ValueError("disabled_skills: names of skills")
+            raise ValueError(f"{name}: a list of names")
         return sorted({n.strip() for n in value})
     if name == "max_context" and not CONTEXT[0] <= value <= CONTEXT[1]:
         raise ValueError(f"max_context must be between {CONTEXT[0]} and {CONTEXT[1]}")
@@ -128,6 +128,8 @@ def environment(service: dict | None = None) -> dict[str, str]:
         found["MINICODER_MAX_CONTEXT"] = str(values["max_context"])
     if values["disabled_skills"]:
         found["MINICODER_DISABLED_SKILLS"] = ",".join(values["disabled_skills"])
+    if values["disabled_plugins"]:
+        found["MINICODER_DISABLED_PLUGINS"] = ",".join(values["disabled_plugins"])
     found = {name: value for name, value in found.items() if name not in os.environ}
     if service is None:  # none is left, so that of the environment must not be used either
         return found | dict.fromkeys(providers.KEY_NAMES, "")

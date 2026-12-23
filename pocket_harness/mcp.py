@@ -56,12 +56,12 @@ class MCPClient:
     lock keeps two threads' requests from interleaving on stdin.
     """
 
-    def __init__(self, name: str, command: str, args: list = (), env: dict | None = None):
+    def __init__(self, name: str, command: str, args: list = (), env: dict | None = None, cwd: str | None = None):
         self.name = name
         self.call_timeout = CALL_TIMEOUT
         self._command = command
         self._args = args
-        self._env = env
+        self._env, self._cwd = env, cwd
         self._next_id = 0
         self._dead: MCPError | None = None
         self._responses: dict[int, dict] = {}
@@ -76,6 +76,7 @@ class MCPClient:
             [self._command, *self._args],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
+            cwd=self._cwd,
             env={**os.environ, **(self._env or {})},  # servers inherit the user env, config overrides
             encoding="utf-8",
             errors="replace",
@@ -461,10 +462,10 @@ def read_config(path: Path) -> dict[str, dict]:
     return servers
 
 
-def configured(cwd: str | None, user_file: Path | None = None) -> tuple[list[dict], list[str]]:
-    """([{"name", "spec", "source", "file"}], problems): the servers of the user and of the project in cwd,
-    the project's winning. A file that cannot be read is a problem, not a crash."""
-    found: dict[str, dict] = {}
+def configured(cwd: str | None, user_file: Path | None = None, plugins=()) -> tuple[list[dict], list[str]]:
+    """([{"name", "spec", "source", "file"}], problems): the servers of plugins, of the user and of the project in cwd,
+    the later ones winning. A file that cannot be read is a problem, not a crash."""
+    found = {name: {"name": name, "spec": spec, "source": "plugin", "file": str(p.root)} for p in plugins for name, spec in p.servers.items()}
     problems = []
     files = [(user_file or CONFIG_FILE, "user")]
     if cwd is not None:
@@ -495,7 +496,7 @@ def _start_server(entry: dict) -> MCPClient:
         return HTTPMCPClient(name, spec["url"], spec.get("headers"))
     if not isinstance(spec.get("command"), str) or not spec["command"]:
         raise MCPError("a server needs a command or a url")
-    return MCPClient(name, spec["command"], spec.get("args", []), spec.get("env"))
+    return MCPClient(name, spec["command"], spec.get("args", []), spec.get("env"), spec.get("cwd"))
 
 
 def _describe(entry: dict, status: str, client: MCPClient | None = None, error: str | None = None) -> dict:
@@ -541,13 +542,13 @@ def _register(entry, client):
 
 
 def load_servers(cwd: str | None, user_file: Path | None = None, *, pending=None,
-                 pictures: Path | None = None) -> tuple[list[Tool], list[dict]]:
+                 pictures: Path | None = None, plugins=()) -> tuple[list[Tool], list[dict]]:
     """Start the servers that are on, and return (their tools, the status of every configured server). A server
     that will not start gets its reason in the status; the agent carries on with whatever loaded.
     pictures: the folder for those that tools return. Without, they are left out."""
     global _pictures
     _pictures = pictures
-    entries, problems = configured(cwd, user_file)
+    entries, problems = configured(cwd, user_file, plugins)
     _servers.clear()
     for problem in problems:
         log.warning("MCP: %s", problem)

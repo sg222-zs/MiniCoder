@@ -19,7 +19,7 @@ import shutil
 import signal
 import sys
 
-from . import attachments, checkpoints, computer, outputs, searchsource
+from . import attachments, checkpoints, computer, outputs, plugins, searchsource
 from .agent import Agent
 from .background import BackgroundManager
 from .browser.manager import Browser
@@ -201,8 +201,11 @@ def build(config: Config, session_id: str, server: Server | None = None, saved: 
     runner = InterruptibleRunner(runner or HostRunner())
     outside = InterruptibleRunner(outside) if outside is not None else None
     pending = {}
+    extra = plugins.active()
+    if extra:
+        own_dirs.append(lambda: plugins.FOLDER)  # the model is sent to the files of a skill
     mcp_tools, servers = load_servers(os.getcwd(), pending=pending if server is not None else None,
-                                      pictures=attachments.folder(session_id))
+                                      pictures=attachments.folder(session_id), plugins=extra)
     tools = [*ALL_TOOLS, *mcp_tools]
     # every command goes through the task list, so that the page shows its output as it comes,
     # and the user can stop it or move it to the background (background.py)
@@ -251,7 +254,7 @@ def build(config: Config, session_id: str, server: Server | None = None, saved: 
         tools.append(ReadDocumentTool())
     repo_map = index.repo_map() if config.repo_map else None
     if config.skills:
-        loader = permission.skills = SkillLoader(os.getcwd(), disabled=config.disabled_skills)
+        loader = permission.skills = SkillLoader(os.getcwd(), disabled=config.disabled_skills, plugins=extra)
         if loader.skills:
             if loader.catalog():  # without one there is nothing to choose from for the model, only for the user
                 tools.append(LoadSkillTool(loader))
@@ -279,7 +282,7 @@ def build(config: Config, session_id: str, server: Server | None = None, saved: 
         tools=tools,
         max_context_tokens=config.max_context_tokens,
         permission=permission,
-        hooks=load_hooks(),
+        hooks=load_hooks(more=plugins.hooks_of(extra), session_id=session_id),
         repo_map=repo_map,
         memory=memory,
         on_event=server.events if server is not None else None,
@@ -307,6 +310,8 @@ def build(config: Config, session_id: str, server: Server | None = None, saved: 
         agent.executor_llm = executor(config.executor_model, effort=config.effort)
     judge = judge_model(config, llm_cls)
     agent.judge = judge
+    if server is not None:
+        agent.hooks.on_problem = lambda text: server.events.emit("error", message=text)
     agent.environment, agent.delegation = environment, DELEGATE_PROMPT
     agent.ask_mode = config.ask_mode
     agent.ask_timeout = config.ask_timeout

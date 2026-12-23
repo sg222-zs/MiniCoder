@@ -21,6 +21,7 @@ from .effort import LEVELS
 from .events import STOPPED, EventStream, tool_status
 from .execution import may_overlap, run_calls
 from .goal import GoalController
+from .hooks import MAX_GOES_ON as HOOKS_GO_ON
 from .kernel import Hooks, Turn
 from .limits import ContextTooLong
 from .llm import LLM, purpose
@@ -150,6 +151,7 @@ class Agent:
         self.hand_back = 0  # for the executor: so many failures of one command, and it has to report
         self._bad_commands: Counter = Counter()  # in this turn, whatever was changed in between
         self._own_edits = 0  # of the planner in this turn
+        self._sent_on = 0  # how often Stop hooks have sent the model on in this turn
         self.plan_mode = False  # toggled by /plan; while on, mutating tools are refused
         self.turns = None  # snapshots.Turns, so that the user can take back what a turn has changed
         self.page_check = None  # tools.browser.Link.check: () -> (address, new errors) or None
@@ -628,10 +630,22 @@ class Agent:
         if self.agent_tool is not None:
             self.agent_tool.swarming = False
         self._circles = self._stale = 0
+        self._sent_on = 0
+        added = []
+        if self.hooks is not None and not self.is_worker and "pin_change" not in turn_start and not self._skip_hooks():
+            added.append("" if self.messages else self.hooks.run_start())
+            refused, about = self.hooks.run_prompt(typed_text(turn_start))
+            if refused:  # nothing of the message gets to the model, now or later
+                answer = f"A hook has refused this message, the model has not seen it: {refused}"
+                if on_token:
+                    on_token(answer)
+                return answer
+            added.append(about)
         if self.resumed is not None:  # the turn before broke off, see recover()
             self.messages.append(note("resumed", self.resumed))
             self.resumed = None
         self.messages.append(turn_start)
+        self._add_from_hooks(*added)
         self._on_input(turn_start)
         self._progress()  # the user's message is not lost, whatever happens next
         if self.run and self.run.verification:
@@ -651,6 +665,18 @@ class Agent:
         answer = turn.run()
         self.ended = turn.status
         return answer
+
+    def _add_from_hooks(self, *texts: str) -> None:
+        if text := "\n\n".join(filter(None, texts)):
+            self.messages.append(note("hook", f"Hooks that the user has set up add this:\n{text}"))
+
+    def _stop_gate(self) -> str | None:
+        """A Stop hook may send the model on, but not for ever."""
+        if self.hooks is None or self.is_worker or self.plan_mode or self._skip_hooks() or self._sent_on >= HOOKS_GO_ON:
+            return None
+        why = self.hooks.run_stop(self._sent_on > 0, self.messages)
+        self._sent_on += bool(why)
+        return f"A hook that the user has set up does not let you stop yet:\n{why}" if why else None
 
     def _prepare_request(self) -> None:
         """Before every request of a turn, also after a check sent the model back: make room
@@ -691,7 +717,7 @@ class Agent:
                 if verdict is None and verification.report["status"] != "met":
                     return None
             else:
-                verdict = self._goal_gate()
+                verdict = self._goal_gate() or self._stop_gate()
         if verdict is not None:
             self.messages.append(note("check", verdict))
             return "retry"
@@ -903,7 +929,10 @@ class Agent:
                 message = {**user_message(sent["text"], opened), "added": True, "source_id": sent["id"]}
                 if self.run:
                     message["task_scope"] = self.run.data["id"]
+                refused, about = self.hooks.run_prompt(sent["text"]) if self.hooks is not None and not self._skip_hooks() else ("", "")
                 try:
+                    if refused:
+                        raise ValueError(refused)
                     if action := constraints.change(sent["text"], sent["id"]):
                         constraints.apply(self.messages, message, action)
                 except ValueError as exc:
@@ -915,6 +944,7 @@ class Agent:
                 if self.events is not None:
                     self.events.emit("message_added", id=sent["id"], text=sent["text"],
                                      **({"attachments": public(opened)} if opened else {}))
+                self._add_from_hooks(about)
                 self._on_input(message)
                 # the way may be another one now: what came before does not count as going in circles
                 self._failures.clear()
@@ -1014,13 +1044,13 @@ class Agent:
         call and becomes the tool result the model sees; None lets it through."""
         if self.hooks is None or self._skip_hooks():
             return None
-        return self.hooks.run_pre(tc.name, tc.arguments)
+        return self.hooks.run_pre(tc.name, tc.arguments, tc.id)
 
     def _post_hooks(self, tc, result: str) -> str:
         """PostToolUse hooks look at a finished call; what they have to say about it is for the model."""
         if self.hooks is None or self._skip_hooks():
             return ""
-        return self.hooks.run_post(tc.name, tc.arguments, result)
+        return self.hooks.run_post(tc.name, tc.arguments, result, tc.id)
 
     def _permit(self, tc) -> str | None:
         """Consent check for one call. None means go ahead; a string is the

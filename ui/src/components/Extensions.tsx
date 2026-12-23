@@ -22,7 +22,7 @@ const RECOMMENDED: { name: string; text: string; spec: McpSpec; token?: string }
   { name: "github", text: "GitHub 官方：issue、PR、代码搜索。要一个个人访问令牌", spec: { url: "https://api.githubcopilot.com/mcp/", headers: { Authorization: "Bearer " } }, token: "Authorization" },
 ];
 
-function saved(busy: number): void {
+export function saved(busy: number): void {
   app.toast(busy ? t`已保存。有 ${busy} 个对话正在运行，停下后重新打开才会用上。` : t`已保存，打开着的对话已经重新启动并用上。`);
 }
 
@@ -143,6 +143,14 @@ export function McpServers({ attempt }: { attempt: Attempt }) {
           ))}
         </section>
       )}
+      {(session?.mcp ?? []).some((m) => m.source === "plugin") && (
+        <section aria-label={t`插件的服务器`}>
+          <h3>{t`插件的服务器`}<small>{t`随插件一起开关`}</small></h3>
+          {session!.mcp.filter((m) => m.source === "plugin").map((m) => (
+            <article key={m.name} className="server"><div className="head"><span><strong>{m.name}</strong><Status live={m} shown /></span></div></article>
+          ))}
+        </section>
+      )}
       {config.project && (
         <section aria-label={t`项目的服务器`}>
           <h3>{t`项目的服务器`}<small>{config.project.file}</small></h3>
@@ -212,7 +220,7 @@ function ServerForm({ form: start, onSave, onCancel }: { form: Form; onSave: (na
   );
 }
 
-const SOURCES: Record<Skill["source"], string> = { builtin: "内置", user: "你的", project: "项目" };
+const SOURCES: Record<Skill["source"], string> = { builtin: "内置", user: "你的", plugin: "插件", project: "项目" };
 
 export function Skills({ attempt, on }: { attempt: Attempt; on: boolean }) {
   const project = useApp(() => app.project()), [importing, setImporting] = useState(false);
@@ -284,7 +292,7 @@ export function Skills({ attempt, on }: { attempt: Attempt; on: boolean }) {
 /** The folder of a SKILL.md, which is what the user named it */
 export const folderOf = (path: string) => path.split(/[\\/]/).slice(-2, -1)[0] ?? path;
 
-const OWNERS: Record<Skill["source"], string> = { builtin: "内置的", user: "你自己的", project: "项目里的" };
+const OWNERS: Record<Skill["source"], string> = { builtin: "内置的", user: "你自己的", plugin: "插件里的", project: "项目里的" };
 
 /** Why a SKILL.md is not used (pocket_harness/skills.py) */
 function why(one: SkippedSkill): string {

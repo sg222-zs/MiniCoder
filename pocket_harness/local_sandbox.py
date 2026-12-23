@@ -45,7 +45,7 @@ CREDENTIALS = (
     "~/.netrc", "~/.git-credentials", "~/.config/git/credentials", "~/.npmrc", "~/.pypirc",
     "~/.claude", "~/.codex", "~/.minicoder",
 )
-READABLE = ("~/.minicoder/skills",)  # the model is sent here, see skills.py
+READABLE = ("~/.minicoder/skills", "~/.minicoder/plugins")  # the model is sent here, see skills.py
 SECRET_NAMES = re.compile(r"KEY|TOKEN|SECRET|PASSW|CREDENTIAL|^SSH_AUTH_SOCK$|^DBUS_", re.IGNORECASE)
 MAX_PROTECTED = 1000  # each one is a mount
 

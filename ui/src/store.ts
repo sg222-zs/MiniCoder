@@ -87,7 +87,7 @@ export interface Term { id: number | null; shell: string; cwd: string; ended: bo
 const KEEP_OUTPUT = 2_000_000; // bytes of a terminal kept for drawing it again; older ones go
 const tabKey = (tab: Tab | null) => (tab === null || typeof tab === "string" ? tab : "file" in tab ? `/${tab.file}` : "job" in tab ? `job:${tab.job}` : `agent:${tab.agent}`);
 export const sameTab = (a: Tab | null, b: Tab | null): boolean => tabKey(a) === tabKey(b);
-export type SettingsPage = "models" | "permissions" | "behaviour" | "mcp" | "skills" | "rules" | "look";
+export type SettingsPage = "models" | "permissions" | "behaviour" | "mcp" | "skills" | "plugins" | "rules" | "look";
 
 export interface State {
   connection: Connection;

@@ -23,7 +23,7 @@ use tauri::{AppHandle, Manager};
 
 use crate::keychain;
 
-/// What the page may ask for. Not attach_file, skills_in_folder, add_project and set_keys: with
+/// What the page may ask for. Not attach_file, skills_in_folder, plugins_in_folder, add_project and set_keys: with
 /// them it could read any file, and choose the folder in which commands run unasked. And
 /// save_provider and remove_provider are commands of main.rs, which keep the keys.
 const METHODS: &[&str] = &[
@@ -40,6 +40,12 @@ const METHODS: &[&str] = &[
     "skills_online",
     "install_skills",
     "forget_skills",
+    "plugins",
+    "plugins_online",
+    "install_plugins",
+    "forget_plugins",
+    "set_plugin",
+    "delete_plugin",
     "rename_session",
     "pin_session",
     "archive_session",

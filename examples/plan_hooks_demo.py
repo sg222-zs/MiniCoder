@@ -53,19 +53,16 @@ FIB_TEST = (
 )
 
 
-class DemoHooks:
+class DemoHooks(Hooks):
     """Print each hook firing so the hook seam is visible with no config."""
 
-    def __init__(self):
-        self._inner = Hooks(pre=[], post=[])
-
-    def run_pre(self, tool_name: str, tool_input: dict) -> str | None:
+    def run_pre(self, tool_name: str, tool_input: dict, call_id: str = "") -> str | None:
         print(f"hook PreToolUse  {tool_name} -> allow")
-        return self._inner.run_pre(tool_name, tool_input)
+        return super().run_pre(tool_name, tool_input, call_id)
 
-    def run_post(self, tool_name: str, tool_input: dict, result: str):
+    def run_post(self, tool_name: str, tool_input: dict, result: str, call_id: str = "") -> str:
         print(f"hook PostToolUse {tool_name} done")
-        return self._inner.run_post(tool_name, tool_input, result)
+        return super().run_post(tool_name, tool_input, result, call_id)
 
 
 def _script(workdir: Path) -> list[LLMResponse]:
