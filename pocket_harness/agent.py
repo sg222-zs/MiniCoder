@@ -7,12 +7,13 @@ has no provider-specific code, tool registry or persistence of its own.
 import contextlib
 import inspect
 import json
+import re
 import threading
 import time
 from collections import Counter, deque
 from pathlib import Path
 
-from . import checkpoints, constraints
+from . import checkpoints, constraints, swarm
 from .attachments import ToolResult, open_documents, public, tool_message, typed_text, user_message
 from .background import is_notice
 from .context import ContextManager, request_overhead
@@ -24,6 +25,7 @@ from .kernel import Hooks, Turn
 from .limits import ContextTooLong
 from .llm import LLM, purpose
 from .notes import is_note, note, quote, tell, told
+from .orchestrator import OWN_EDITS, PLANNER_OFF_PROMPT, PLANNER_PROMPT, PLANNER_REFUSAL
 from .outputs import fit
 from .permissions import FILE_WRITERS, Permission
 from .prompt import AUTO_MODE_PROMPT, DELEGATE_OFF_PROMPT, GOAL_OFF_PROMPT, PLAN_MODE_PROMPT, REVIEW_MODE_PROMPT, system_prompt
@@ -49,7 +51,9 @@ PAGE_CHECK_PREFIX = "[page check]"
 SEEN_MIN = 2000  # characters of a read that are worth pointing back to instead
 SEEN = "Unchanged: an earlier read_file result in this conversation shows exactly the same lines. Work from that one."
 SAME_FAILURES = 3  # after so many the model is told to try something else
-CIRCLE, CIRCLE_CALLS = 12, 3  # the latest 12 calls were only 3 different ones: it goes round in circles
+CIRCLE, CIRCLE_CALLS = 12, 3  # the latest 12 calls were only 3 different ones: it goes round in circles. So do 12 rounds without news
+_TIMES = re.compile(r"\d+(\.\d+)?\s*(ms|s|sec|seconds?)\b|\d+:\d\d(:\d\d)?")  # "3 failed in 0.21s" is the same result as in 0.24s
+SWARM = re.compile(r"/swarm(\s|$)")
 REMIND_AFTER = 10  # model calls without a look at the task list
 
 CUT_TEXT = "Your last message reached the output limit and was cut off. Go on exactly where it stopped, without repeating anything."
@@ -136,7 +140,16 @@ class Agent:
         self.ended = "done"  # how the last turn did: done, max_rounds, cut_off or circling
         self._latest: deque = deque(maxlen=CIRCLE)  # the latest calls of this turn
         self._circles = 0
+        self._known: set = set()  # calls and results of this turn, see _brings_news
+        self._stale = 0  # rounds in a row that brought no news
         self._failures: Counter = Counter()  # (tool, arguments) -> how often in a row, in this turn
+        self.guard = None  # (call) -> why this sub-agent may not make it, or None, see swarm.py
+        self.news = None  # () -> what other members of its swarm have written to it
+        self.executor_llm = None  # the model that carries out what this one plans, see orchestrator.py
+        self.new_executor = None  # (model, service, effort) -> LLM, see start.py
+        self.hand_back = 0  # for the executor: so many failures of one command, and it has to report
+        self._bad_commands: Counter = Counter()  # in this turn, whatever was changed in between
+        self._own_edits = 0  # of the planner in this turn
         self.plan_mode = False  # toggled by /plan; while on, mutating tools are refused
         self.turns = None  # snapshots.Turns, so that the user can take back what a turn has changed
         self.page_check = None  # tools.browser.Link.check: () -> (address, new errors) or None
@@ -164,6 +177,7 @@ class Agent:
         # every command runs through it when there is one, also without run_in_background
         bash = next((t for t in self.tools if isinstance(t, BashTool)), None)
         self.background = getattr(bash, "manager", None)
+        self.agent_tool = next((t for t in self.tools if isinstance(t, AgentTool)), None)
         self._todo = next((t for t in self.tools if isinstance(t, TodoWriteTool)), None)
         # () -> None: keep the conversation as it is so far, on disk. Called in a turn, after each batch of
         # tools, so that a program that stops in it loses little, see start.py and recover() (U6c)
@@ -190,6 +204,8 @@ class Agent:
         tell(self.messages, "mode", mode, unsaid=REVIEW_MODE_PROMPT)
         goal = self.goal.prompt() if self.goal is not None and self.goal.active else GOAL_OFF_PROMPT
         tell(self.messages, "goal", goal, unsaid=GOAL_OFF_PROMPT)
+        planner = PLANNER_PROMPT if self.executor_llm is not None and not self.run else PLANNER_OFF_PROMPT
+        tell(self.messages, "planner", planner, unsaid=PLANNER_OFF_PROMPT)
         if self.run:
             text = self.run.settings["acceptance"] or "Complete the current request within the task limits."
             if self.run.verification:
@@ -327,7 +343,7 @@ class Agent:
 
     def _models(self) -> list:
         """The main model, and the reviewer or judge where they are others. Sub-agents use the main one."""
-        found = [self.llm, *self.side_llms, getattr(self.goal, "judge_llm", None)]
+        found = [self.llm, self.executor_llm, *self.side_llms, getattr(self.goal, "judge_llm", None)]
         return list({id(llm): llm for llm in found if llm is not None}.values())
 
     def _usage(self) -> dict:
@@ -489,6 +505,9 @@ class Agent:
             if self.run and self.run.verification and (message.get("added") or self.run.data["turn"] > 1):
                 self.run.verification.steer(typed_text(message))
             self._start_skill(typed_text(message))
+            if self.agent_tool is not None and SWARM.match(typed_text(message)):
+                self.agent_tool.swarming = True
+                self.messages.append(note("swarm", swarm.PROMPT))
 
     def _start_skill(self, text: str) -> None:
         """The user has written /name: the instructions of that skill go along."""
@@ -502,13 +521,19 @@ class Agent:
         """Take back the files of the last turn, and tell the model, which would otherwise rely on them."""
         done = self.turns.undo()
         if done["files"]:
+            self._forget_executor()
             names = "\n".join(done["files"][:50])
             self.messages.append(note("undo", f"The user has taken back what your last turn changed. These files are as they were before it:\n{names}"))
         return done
 
+    def _forget_executor(self) -> None:
+        if self.agent_tool is not None:
+            self.agent_tool.forget_executor()
+
     def file_reverted(self, path: str) -> None:
         """The user has put one file back as it was before this conversation changed it (U6f)."""
         checkpoints.settle(path)
+        self._forget_executor()
         how = "it did not exist then, so it is gone now" if not Path(path).exists() else "read it again before you rely on it"
         self.messages.append(note("undo", f"The user has put this file back as it was before this conversation changed it, {how}:\n{path}"))
 
@@ -535,6 +560,7 @@ class Agent:
             return self.turns.describe_rewind(turns) if self.turns is not None else {"files": [], "kept": [], "commands": False, "known": False}
         done = self.turns.rewind(turns, files) if self.turns is not None else {"files": [], "kept": []}
         before = constraints.current(self.messages)
+        self._forget_executor()
         del self.messages[start:]
         if self.events is not None and before != constraints.current(self.messages):
             self.events.emit("pins_changed", pins=list((constraints.current(self.messages) or {}).values()))
@@ -595,8 +621,13 @@ class Agent:
         self._asks_in_turn = 0
         self._pending_suggestion = None
         self._failures.clear()
+        self._bad_commands.clear()
+        self._own_edits = 0
         self._latest.clear()
-        self._circles = 0
+        self._known.clear()
+        if self.agent_tool is not None:
+            self.agent_tool.swarming = False
+        self._circles = self._stale = 0
         if self.resumed is not None:  # the turn before broke off, see recover()
             self.messages.append(note("resumed", self.resumed))
             self.resumed = None
@@ -679,13 +710,15 @@ class Agent:
             if self.run:
                 self.run.begin_batch(response.tool_calls)
             self._progress()
-            self._exec_tools(response.tool_calls, on_tool, record=True)
+            results = self._exec_tools(response.tool_calls, on_tool, record=True)
         except (KeyboardInterrupt, Exception):
             if any(m is request for m in self.messages):
                 self._answer_pending_tool_calls(response.tool_calls)
             raise
+        if self.hand_back and max(self._bad_commands.values(), default=0) >= self.hand_back:
+            return "handed_back"
         self._notice_failures(response.tool_calls)
-        return self._goes_in_circles(response.tool_calls)
+        return self._goes_in_circles(response.tool_calls, results)
 
     def _announce(self, tc, on_tool) -> None:
         if self.events is not None:
@@ -718,7 +751,7 @@ class Agent:
                 refusal = "Workspace busy. A hook may write to this directory."
                 error_kind = "workspace_busy"
             else:
-                refusal = self._pre_hooks(tc) or self._permit(tc)
+                refusal = (self.guard or self._planner_guard)(tc) or self._pre_hooks(tc) or self._permit(tc)
         if not refusal and self.writer and self._writes_workspace(tc):
             # Managed tasks (self.run) hold an exclusive workspace lock until the turn and its
             # background commands finish so verification and rollback stay consistent.
@@ -746,6 +779,14 @@ class Agent:
             self.events.emit("tool_finished", call_id=tc.id, name=tc.name, status="denied",
                              result=refusal, duration_ms=0, error_kind=error_kind)
         return refusal
+
+    def _planner_guard(self, tc) -> str | None:
+        """With an executor, the main model writes no files beyond a small edit, see orchestrator.py."""
+        if self.executor_llm is None or self.run or tc.name not in ("edit_file", "write_file"):
+            return None
+        self._own_edits += 1
+        size = len(str(tc.arguments.get("content") or tc.arguments.get("new_string") or ""))
+        return PLANNER_REFUSAL if self._own_edits > OWN_EDITS or size > 1000 else None
 
     def _run_tool(self, tc) -> str:
         """_exec_tool plus its event, sent from the thread that ran the tool,
@@ -785,6 +826,8 @@ class Agent:
             self._edited = True
         if status != "ok":
             self._failures[_call_key(tc)] += 1
+            if tc.name == "bash":
+                self._bad_commands[tc.arguments.get("command")] += 1
         elif tc.name in Permission.CHANGES_NOTHING:
             self._failures.pop(_call_key(tc), None)
         else:
@@ -804,23 +847,41 @@ class Agent:
                                           "was changed in between. Do not repeat it: read the error again and try another way, "
                                           "or tell the user what is in the way."))
 
-    def _goes_in_circles(self, tool_calls) -> bool:
+    def _brings_news(self, tool_calls, results) -> bool:
+        """Has a round shown or changed anything that the turn did not have before?"""
+        news = False
+        for tc, result in zip(tool_calls, results):
+            found = {_TIMES.sub("", result)}
+            if tool_status(tc.name, result) == "ok" and self._may_change(tc):
+                found.add(_call_key(tc))  # many a change says nothing: mkdir, git add
+            news = news or not found <= self._known or bool(getattr(result, "attachments", None))
+            self._known |= found
+        return news
+
+    def _goes_in_circles(self, tool_calls, results) -> bool:
         """The same few calls in turn, also if each succeeds: one change and back again, or waiting
-        for something that does not come. The first time the model is told, the second time we stop."""
+        for something that does not come. Or ever other calls that bring nothing new, like searches
+        that find nothing. The first time the model is told, the second time we stop."""
         self._latest.extend(map(_call_key, tool_calls))
-        if len(self._latest) < CIRCLE or len(set(self._latest)) > CIRCLE_CALLS:
+        self._stale = 0 if self._brings_news(tool_calls, results) else self._stale + 1
+        same = len(self._latest) == CIRCLE and len(set(self._latest)) <= CIRCLE_CALLS
+        if not same and self._stale < CIRCLE:
             return False
         self._latest.clear()
+        self._stale = 0
         self._circles += 1
         if self._circles > 1:
             return True
-        self.messages.append(note("circle", f"Your last {CIRCLE} calls were only a few different ones, again and again. This leads nowhere. "
+        what = "calls were only a few different ones, again and again" if same else "steps neither changed anything nor showed anything new"
+        self.messages.append(note("circle", f"Your last {CIRCLE} {what}. This leads nowhere. "
                                   "Leave things in a clean state, finish what else there is to do, and tell the user what is open."))
         return False
 
     def _deliver_background(self) -> None:
         """Results of finished background tasks join the conversation here,
         between two model calls, where a user message is always valid."""
+        if self.news is not None and (text := self.news()):
+            self.messages.append(note("board", text))
         if self.background is None:
             return
         notices = self.background.collect(self.run.completed) if self.run else self.background.collect()
@@ -858,7 +919,7 @@ class Agent:
                 # the way may be another one now: what came before does not count as going in circles
                 self._failures.clear()
                 self._latest.clear()
-                self._circles = 0
+                self._circles = self._stale = 0
 
     def _background_results_ready(self) -> bool:
         """The model wants to stop: is there a result it has not seen?
@@ -955,10 +1016,11 @@ class Agent:
             return None
         return self.hooks.run_pre(tc.name, tc.arguments)
 
-    def _post_hooks(self, tc, result: str):
-        """PostToolUse hooks observe a finished call; they can never block."""
-        if self.hooks is not None and not self._skip_hooks():
-            self.hooks.run_post(tc.name, tc.arguments, result)
+    def _post_hooks(self, tc, result: str) -> str:
+        """PostToolUse hooks look at a finished call; what they have to say about it is for the model."""
+        if self.hooks is None or self._skip_hooks():
+            return ""
+        return self.hooks.run_post(tc.name, tc.arguments, result)
 
     def _permit(self, tc) -> str | None:
         """Consent check for one call. None means go ahead; a string is the
@@ -1052,6 +1114,7 @@ class Agent:
     def reset(self):
         """Clear conversation history."""
         self.messages.clear()
+        self._forget_executor()
         self.goal = None  # a goal belongs to the conversation it was set in
         if self.background is not None:
             self.background.cancel_all()  # so do its background tasks

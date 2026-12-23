@@ -70,7 +70,7 @@ export interface Prefs {
 export const WIDTHS = { sidebarWidth: { usual: 264, knob: "--sidebar-width" }, panelWidth: { usual: 0.44, knob: "--panel-width" } } as const;
 
 /** The page on which a conversation begins. null: what the settings say */
-export interface Fresh { project: string | null; worktree: boolean; mode: Choice | null; model: ModelChoice | null; effort: Effort | null }
+export interface Fresh { project: string | null; worktree: boolean; mode: Choice | null; model: ModelChoice | null; effort: Effort | null; executor: ModelChoice | null }
 export interface ModelChoice { provider: string; model: string }
 
 /** What has come of a conversation in the files */
@@ -80,7 +80,7 @@ export const NO_FILES: Files = { all: [], turn: [], branch: null, worktree: null
 /** "start": the first page, "files": the tree, or one file */
 /** job: a command in the background by its id, or "server" for the local server of the conversation */
 /** agent: a sub-agent by its key in Session.subagents */
-export type Tab = "start" | "files" | "changes" | "plan" | "browser" | "terminal" | { file: string } | { job: string; command: string } | { agent: string; title: string };
+export type Tab = "start" | "files" | "changes" | "plan" | "browser" | "terminal" | "board" | { file: string } | { job: string; command: string } | { agent: string; title: string };
 
 /** The terminal of a conversation in the panel (U13). id: null while it starts. problem: why it did not */
 export interface Term { id: number | null; shell: string; cwd: string; ended: boolean; problem: string }
@@ -171,7 +171,7 @@ function storedPrefs(): Prefs {
 export class App {
   state: State = {
     connection: { state: "connecting" }, cwd: null, listing: [], projects: null, settings: null,
-    view: NEW, fresh: { project: null, worktree: false, mode: null, model: null, effort: null }, starting: false,
+    view: NEW, fresh: { project: null, worktree: false, mode: null, model: null, effort: null, executor: null }, starting: false,
     sessions: {}, files: {}, scope: "all", drafts: {}, outbox: {}, stopping: {}, preparing: 0, dragging: false, seen: {},
     panel: null, opened: [], unfolded: {}, blank: false, aside: false, stepsCollapsed: false, large: false, focus: null, fileTarget: null, back: [], forward: [], dialog: null, viewing: null, page: "models", editing: null, creating: null, project: null, branching: null, terminals: {}, rewind: null, confirm: null, notice: null, toast: null, prefs: storedPrefs(),
   };
@@ -1012,7 +1012,7 @@ export class App {
         fresh: { ...fresh, project, worktree: false, mode: null, effort: null } });
       const shown = this.state.view === NEW; // not if the user has gone on to something else meanwhile
       if (shown) this.#leave(id);
-      const early = shown && !fresh.mode && !fresh.model && !fresh.effort && !Object.keys(settings?.values.efforts ?? {}).length &&
+      const early = shown && !fresh.mode && !fresh.model && !fresh.effort && !fresh.executor && !Object.keys(settings?.values.efforts ?? {}).length &&
         !first.draft.files.length && !first.draft.marks.length && !first.draft.comments.length;
       if (early && !this.state.sessions[id]?.stopped) await this.#deliver(id, first);
       await this.#until(() => Boolean(this.state.sessions[id]?.up || this.state.sessions[id]?.stopped));
@@ -1023,6 +1023,7 @@ export class App {
       if (model && (model.model !== this.state.sessions[id]!.model || model.provider !== settings?.active)) this.send({ type: "set_model", session_id: id, ...model });
       const name = model?.model ?? this.state.sessions[id]!.model, effort = fresh.effort ?? settings?.values.efforts[name];
       if (effort) this.send({ type: "set_effort", session_id: id, effort, model: name });
+      if (fresh.executor) this.send({ type: "set_executor", session_id: id, ...fresh.executor });
       await this.#deliver(id, first);
       if (!shown) await this.transport.request("unwatch", { session_id: id });
     } catch (error) {
@@ -1239,6 +1240,13 @@ export class App {
     const { view, fresh } = this.state;
     if (view === NEW) this.set({ fresh: { ...fresh, model: choice, effort: null } });
     else this.send({ type: "set_model", session_id: view, ...choice });
+  }
+
+  /** The second model, which carries out what the first one plans. null: none */
+  chooseExecutor(choice: ModelChoice | null): void {
+    const { view, fresh } = this.state;
+    if (view === NEW) this.set({ fresh: { ...fresh, executor: choice } });
+    else this.send({ type: "set_executor", session_id: view, model: choice?.model ?? null, provider: choice?.provider ?? null });
   }
 
   /** model: the one in use. It is remembered for new conversations with it. */

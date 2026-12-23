@@ -7,7 +7,7 @@ gives back:
 to us
     {"type": "request", "id": 1, "method": "open_session", ...}    answered, see Client._methods
     {"type": "user_message", "session_id": "...", "text": "..."}   for the engine, see serve.py; also
-        withdraw_message, send_now, approval_response, interrupt, set_plan_mode, set_mode, set_model, undo, undo_turn, rewind, set_effort, compact, stop_task, to_background and side_question.
+        withdraw_message, send_now, approval_response, interrupt, set_plan_mode, set_mode, set_model, undo, undo_turn, rewind, set_effort, set_executor, board_post, compact, stop_task, to_background and side_question.
         set_model may name a `provider`, if the model is that of another service
     {"type": "browser_input", "session_id": "...", "tab": 1, "kind": "down", ...}   for a tab of its browser, see Tab.input
 
@@ -62,13 +62,13 @@ from ..session import (
 from ..skills import SkillLoader
 from . import branches, files, mcp_config, projects, providers, settings, worktrees
 from .changes import revert, session_changes
-from .engine import Engine, coalesce, effort_of, service_of, set_effort, set_service
+from .engine import Engine, coalesce, effort_of, executor_of, service_of, set_effort, set_executor, set_service
 from .skillimport import Import
 
 PROTOCOL_VERSION = 3
 MAX_IDLE = 4  # processes that wait although nobody looks; each takes about 30 MB
 PROBE_AGAIN = 600  # seconds until a service that did not say which search it has is asked again
-FORWARDED = {"check_version", "finish_task", "user_message", "withdraw_message", "send_now", "remember", "approval_response", "question_response", "question_hold", "interrupt", "set_plan_mode", "set_mode", "set_model", "undo", "undo_turn", "stop_task", "to_background", "side_question", "rewind", "set_effort", "compact"}
+FORWARDED = {"check_version", "finish_task", "user_message", "withdraw_message", "send_now", "remember", "approval_response", "question_response", "question_hold", "interrupt", "set_plan_mode", "set_mode", "set_model", "undo", "undo_turn", "stop_task", "to_background", "side_question", "rewind", "set_effort", "set_executor", "board_post", "compact"}
 
 
 class Host:
@@ -133,6 +133,7 @@ class Host:
             session_id, Engine(session_id, cwd, project, command=self._command, on_change=self.ring,
                                settings=lambda: self._environment_for(session_id),
                                model=lambda saved: self._model_for(session_id, saved),
+                               executor=lambda: self._executor_command(executor_of(session_id)),
                                browser=lambda method, arguments: asyncio.to_thread(self.browser.call, session_id, method, arguments)))
         engine.watchers += 1  # until our caller watches it, or retire() would close it
         try:
@@ -494,6 +495,31 @@ class Host:
         await asyncio.to_thread(set_service, session_id, provider)
         engine.up_to_date()
         self.ring()
+        return True
+
+    def _executor_command(self, chosen: dict | None) -> dict | None:
+        """None if its service is gone, or has no key: then the main model works alone."""
+        service = self.service(chosen["provider"]) if chosen else None
+        if service is None or service["id"] != chosen["provider"] or not service["key"]:
+            return None
+        return {"type": "set_executor", "model": chosen["model"], "effort": settings.read()["efforts"].get(chosen["model"], ""),
+                "service": {"api_key": service["key"], "base_url": service["endpoint"], "protocol": service["protocol"],
+                            "auth": service["auth"], "context": service.get("context")}}
+
+    async def set_executor(self, session_id, model, provider) -> bool:
+        """A second model that carries out what the first one plans (orchestrator.py). model None: nobody does."""
+        engine, chosen = self.engine(session_id), None
+        command = {"type": "set_executor", "model": None}
+        if model is not None:
+            if not isinstance(model, str) or not model.strip() or not isinstance(provider, str):
+                raise ValueError("set_executor needs a model and its provider")
+            chosen = {"provider": provider, "model": model.strip()}
+            command = self._executor_command(chosen)
+            if command is None:
+                raise ValueError("这个供应商配置已经不在了，或者还没有 API Key")
+        if not await engine.send(command):
+            return False
+        await asyncio.to_thread(set_executor, session_id, chosen)
         return True
 
     async def save_provider(self, provider, key: str | None = None, activate: bool = True) -> dict:
@@ -915,6 +941,8 @@ class Client:
                 command.pop("service", None)  # an address and a key: only we may say that
                 if kind == "set_effort":
                     sent = await self._host.set_effort(session_id, command.get("effort"), command.get("model"))
+                elif kind == "set_executor":
+                    sent = await self._host.set_executor(session_id, command.get("model"), command.get("provider"))
                 elif kind == "set_model" and command.get("provider") is not None:
                     sent = await self._host.set_model(session_id, command.get("model"), command["provider"])
                 else:

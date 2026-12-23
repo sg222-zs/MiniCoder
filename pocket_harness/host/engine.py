@@ -66,7 +66,8 @@ class Engine:
     def __init__(self, session_id: str, cwd: str, project: str | None = None, *, command: list[str] | None = None,
                  settings: Callable[[], dict[str, str]] = dict, on_change: Callable[[], None] = lambda: None,
                  model: Callable[[str], str | None] = lambda saved: None,
-                 browser: Callable[[str, dict], Awaitable[dict]] | None = None):
+                 browser: Callable[[str, dict], Awaitable[dict]] | None = None,
+                 executor: Callable[[], dict | None] = lambda: None):
         # isolated: this is the Python of the desktop program, and what the user has for
         # another one, in PYTHONPATH say, is not for it
         isolated = ["-I"] if sys.flags.isolated else []
@@ -77,6 +78,7 @@ class Engine:
         self._used_settings: dict[str, str] = {}  # those that it has been given
         self._model = model  # (the one a saved conversation had) -> another one, if its service does not have that
         self._browser = browser  # (method, arguments) -> result, for the tools of the child
+        self._executor = executor  # () -> the command that gives the child its second model, or None
         self._browsing: set[asyncio.Task] = set()
         self.provider: str | None = None  # where the model comes from, see providers.py
         self.session_id = session_id
@@ -178,6 +180,8 @@ class Engine:
                 await self.send({"type": "set_mode", "mode": mode})
                 if plan:
                     await self.send({"type": "set_mode", "mode": "plan"})
+            if (executor := self._executor()) is not None:
+                await self.send(executor)
             self._on_change()
 
     async def _pump_events(self, proc) -> None:
@@ -446,7 +450,7 @@ def closing_events(log: list[dict]) -> list[dict]:
 
 def session_paths(session_id: str) -> list[Path]:
     """What goes when the conversation is deleted, see session.delete_session()."""
-    return [LOG_DIR / f"{session_id}{suffix}" for suffix in (".jsonl", ".service", ".effort", ".past")]
+    return [LOG_DIR / f"{session_id}{suffix}" for suffix in (".jsonl", ".service", ".effort", ".executor", ".past")]
 
 
 session.STORES.append(session_paths)
@@ -514,6 +518,25 @@ def set_effort(session_id: str, effort: str) -> None:
     with contextlib.suppress(OSError):
         LOG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
         (LOG_DIR / f"{session_id}.effort").write_text(effort, encoding="utf-8")
+
+
+def executor_of(session_id: str) -> dict | None:
+    """{"provider", "model"}: the second model that the user has chosen for this conversation, see orchestrator.py"""
+    try:
+        found = json.loads((LOG_DIR / f"{session_id}.executor").read_text(encoding="utf-8"))
+        return found if isinstance(found, dict) and all(isinstance(found.get(k), str) for k in ("provider", "model")) else None
+    except (OSError, ValueError):
+        return None
+
+
+def set_executor(session_id: str, chosen: dict | None) -> None:
+    with contextlib.suppress(OSError):
+        LOG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        file = LOG_DIR / f"{session_id}.executor"
+        if chosen is None:
+            file.unlink(missing_ok=True)
+        else:
+            file.write_text(json.dumps(chosen), encoding="utf-8")
 
 
 def save_history(session_id: str, turn: list[dict]) -> None:

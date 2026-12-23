@@ -14,7 +14,7 @@ import { Markdown } from "./Markdown.tsx";
 import { DocumentView, NotebookView, readNotebook } from "./Preview.tsx";
 import { Home } from "./Start.tsx";
 import { StepsList } from "./StepsCard.tsx";
-import { SubagentView } from "./Subagent.tsx";
+import { Board, SubagentView } from "./Subagent.tsx";
 import { JobView, TerminalView } from "./Terminal.tsx";
 import { TableView } from "./Table.tsx";
 import { Tree } from "./Tree.tsx";
@@ -24,7 +24,7 @@ const STATUS = { added: "新建", deleted: "已删除", modified: "" };
 /** A command, short enough for a tab */
 const short = (command: string) => { const one = command.replace(/\s+/g, " ").trim(); return one.length > 28 ? `${one.slice(0, 27)}…` : one; };
 
-const NAMES = { files: ["folder", "文件"], changes: ["changes", "改动"], plan: ["plan", "计划"], browser: ["globe", "浏览器"], terminal: ["terminal", "终端"] } as const;
+const NAMES = { files: ["folder", "文件"], changes: ["changes", "改动"], plan: ["plan", "计划"], browser: ["globe", "浏览器"], terminal: ["terminal", "终端"], board: ["comment", "留言板"] } as const;
 
 /** They stand in the bar of the window, above the panel. Only what was opened has one. */
 export function Tabs({ session }: { session: Session }) {
@@ -75,7 +75,7 @@ export function Panel({ session }: { session: Session }) {
             : <p className="nothing">{t`它把任务分成几步时，进度会显示在这里。`}</p>}
         </div>
       ) : tab === "start" ? <Home session={session} /> : tab === "files" ? <Tree session={session} /> : tab === "browser" ? <BrowserView session={session} />
-        : tab === "terminal" ? <TerminalView session={session} /> : <Changes session={session} />}
+        : tab === "terminal" ? <TerminalView session={session} /> : tab === "board" ? <Board session={session} /> : <Changes session={session} />}
     </aside>
   );
 }

@@ -126,6 +126,11 @@ export interface Session {
   /** every command it has run, the oldest first, and every sub-agent */
   commands: Command[];
   subagents: Subagent[];
+  /** what the members of the last swarm have written to each other */
+  board: { name: string; text: string }[];
+  members: { name: string; files: string[] }[];
+  /** the second model, null: none */
+  executor: string | null;
   /** counts the engines: their IDs begin anew */
   engine: number;
   asides: Aside[];
@@ -138,7 +143,7 @@ export function begin(message: Extract<HostMessage, { type: "reset" }>): Session
     id: message.session_id, stream: message.stream, after: 0, cwd: message.cwd, project: message.project,
     up: false, running: false, compacting: false, stopped: null, unfinished: null, mcp: [], skills: null, mode: "review", model: "", effort: null, plan: false, planned: false,
     sandbox: null, sandboxProblem: "", usage: null, turns: [], approvals: [], questions: [], followup: null, todos: [], focus: "", retry: null, tasks: [], asides: [], names: {},
-    commands: [], subagents: [], engine: 0,
+    commands: [], subagents: [], board: [], members: [], executor: null, engine: 0,
   };
 }
 
@@ -175,8 +180,8 @@ function apply(s: Session, e: SessionEvent): void {
         tasks: [], // those of the process before have ended with it
         engine: s.engine + 1,
         commands: s.commands.map((c) => ({ ...c, gone: true, ...(c.status === "running" && { status: "stopped by the user" }) })),
-        subagents: s.subagents.map((a) => (a.status === "running" ? { ...a, status: "interrupted" } : a)),
-        up: true, running: false, compacting: false, focus: "", retry: null, stopped: null, unfinished: e.unfinished?.reason ?? null, mcp: e.mcp ?? [], skills: e.skills ?? null, plan: e.plan_mode, mode: e.mode, model: e.model, effort: e.effort ?? null, sandbox: e.sandbox, sandboxProblem: e.sandbox_problem ?? "",
+        subagents: s.subagents.map((a) => (a.status === "running" || a.status === "waiting" ? { ...a, status: "interrupted" } : a)),
+        up: true, running: false, compacting: false, focus: "", retry: null, stopped: null, unfinished: e.unfinished?.reason ?? null, mcp: e.mcp ?? [], skills: e.skills ?? null, plan: e.plan_mode, mode: e.mode, model: e.model, effort: e.effort ?? null, executor: null, sandbox: e.sandbox, sandboxProblem: e.sandbox_problem ?? "",
       });
       break;
     case "turn_started": {
@@ -370,6 +375,19 @@ function apply(s: Session, e: SessionEvent): void {
       break;
     case "subagent_started":
       s.subagents = [...s.subagents, { key: `${s.engine}:${e.id}`, id: e.id, name: e.name, task: e.task, mode: e.mode, status: "running", steps: [], duration_ms: null }];
+      break;
+    case "subagent_waiting":
+      s.subagents = sub(s, e.id, (a) => ({ ...a, status: e.waiting ? "waiting" : "running" }));
+      break;
+    case "board_opened":
+      s.members = e.members;
+      s.board = [];
+      break;
+    case "board_post":
+      s.board = [...s.board, { name: e.name, text: e.text }];
+      break;
+    case "executor_changed":
+      s.executor = e.model;
       break;
     case "subagent_text":
       s.subagents = sub(s, e.id, (a) => ({ ...a, steps: [...a.steps, { kind: "text", text: e.text }] }));

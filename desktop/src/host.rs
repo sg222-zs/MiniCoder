@@ -104,7 +104,7 @@ const METHODS: &[&str] = &[
     "attach_draft",
     "picture",
 ];
-const COMMANDS: [&str; 23] = [
+const COMMANDS: [&str; 25] = [
     "check_version",
     "finish_task",
     "user_message",
@@ -120,6 +120,8 @@ const COMMANDS: [&str; 23] = [
     "set_mode",
     "set_model",
     "set_effort",
+    "set_executor",
+    "board_post",
     "compact",
     "undo",
     "undo_turn",

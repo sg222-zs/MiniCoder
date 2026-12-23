@@ -292,6 +292,19 @@ def build(config: Config, session_id: str, server: Server | None = None, saved: 
     if config.review_model:
         other = llm_cls(model=config.review_model, api_key=config.api_key, base_url=config.base_url, temperature=0,
                         max_tokens=config.max_tokens, **protocol(config, llm_cls))
+    def executor(model: str, service: dict | None = None, effort: str = ""):
+        """A second model for this conversation, perhaps of another service, see orchestrator.py"""
+        made = llm_cls(model=model, api_key=config.api_key, base_url=config.base_url, temperature=config.temperature,
+                       max_tokens=config.max_tokens, **protocol(config, llm_cls))
+        if service is not None:
+            made.connect(**service)
+        made.effort, made.window, made.larger_output = effort, config.max_context_tokens, config.larger_output
+        return made
+
+    agent.new_executor = executor
+    permission.team = lambda: agent.agent_tool is not None and (agent.agent_tool.swarming or agent.executor_llm is not None)
+    if config.executor_model:
+        agent.executor_llm = executor(config.executor_model, effort=config.effort)
     judge = judge_model(config, llm_cls)
     agent.judge = judge
     agent.environment, agent.delegation = environment, DELEGATE_PROMPT

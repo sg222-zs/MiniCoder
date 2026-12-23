@@ -198,6 +198,7 @@ class Permission:
                  workspace: str | Path | None = None, readable=None, mode: str = "review"):
         # ask(tool_name, arguments) -> "once" | "always" | "deny"
         self.unattended = False
+        self.team = lambda: False  # the user has asked for sub-agents: /swarm, or a second model. See start.py
         self.ask = ask
         self.mode = "full" if allow_all else mode
         self.sandboxed = False  # bash has a sandbox that is good enough to run in without a question
@@ -271,7 +272,7 @@ class Permission:
                 and not self._is_control_file(tool_name, arguments)
         if tool_name == "agent":  # each of its calls is checked by itself, so one that only looks needs no question
             from .tools.agent import AgentTool  # the tools import this module
-            return self.mode == "auto" or AgentTool.only_research(arguments)
+            return self.mode == "auto" or self.team() or AgentTool.only_research(arguments)
         return False
 
     def _is_control_file(self, tool_name: str, arguments: dict) -> bool:

@@ -3,25 +3,32 @@
 Definitions live in ~/.minicoder/hooks.json:
 
     {"PreToolUse":  [{"matcher": "bash", "command": "..."}],
-     "PostToolUse": [{"matcher": "*",    "command": "..."}]}
+     "PostToolUse": [{"matcher": "edit_file|write_file", "timeout": 30,
+                      "command": "ruff check \"$MINICODER_FILE\" >&2 || exit 2"}]}
 
-Each hook is a shell command fed the tool call as JSON on stdin. A pre hook
-vetoes the call with exit code 2; its stderr goes back to the model as the
-reason. Post hooks only observe. A hook that errors or hangs is skipped with
-a warning: hooks assist the loop, they never get to kill it.
+Each hook is a shell command fed the tool call as JSON on stdin; the file that
+the call is about, if any, is in $MINICODER_FILE as well. The matcher is one tool
+name, several with | between them, or "*". With exit code 2 a hook has something
+to say to the model, on stderr: a pre hook vetoes the call and this is the reason,
+from a post hook it comes with the result, as the errors that a linter finds in
+the file just edited. A hook that errors or hangs is skipped with a warning:
+hooks assist the loop, they never get to kill it.
 """
 
 import json
 import logging
+import os
 import subprocess
 from pathlib import Path
 
+from .outputs import fit
 from .shell import run_shell
 
 log = logging.getLogger(__name__)
 
 HOOKS_FILE = Path.home() / ".minicoder" / "hooks.json"
-TIMEOUT = 10  # seconds; a hung hook must not hang the agent
+TIMEOUT = 10  # seconds, unless the hook has its own; a hung hook must not hang the agent
+MOST = 6_000  # characters of what a post hook says
 
 
 class Hooks:
@@ -45,11 +52,12 @@ class Hooks:
                 return "Blocked by hook: " + reason
         return None
 
-    def run_post(self, tool_name: str, tool_input: dict, result: str):
-        """PostToolUse hooks observe a finished call; they can never block."""
+    def run_post(self, tool_name: str, tool_input: dict, result: str) -> str:
+        """Fire matching PostToolUse hooks. The call is done, so they can not block it: what
+        they have to say about it is returned, for the model. Mostly nothing."""
         payload = {"tool_name": tool_name, "tool_input": tool_input, "tool_response": result}
-        for hook in self.post:
-            _fire(hook, payload)
+        said = [out.stderr.strip() for hook in self.post if (out := _fire(hook, payload)) is not None and out.returncode == 2]
+        return fit("\n".join(filter(None, said)), MOST)
 
 
 def load_hooks(path: Path = HOOKS_FILE) -> Hooks:
@@ -68,15 +76,18 @@ def load_hooks(path: Path = HOOKS_FILE) -> Hooks:
 
 
 def _fire(hook: dict, payload: dict):
-    """Run one hook if its matcher applies (exact tool name or "*"), payload
+    """Run one hook if its matcher applies (tool names or "*"), payload
     as JSON on stdin. None means it didn't match or failed and was skipped."""
     matcher = hook.get("matcher", "")
-    if matcher not in ("", "*", payload["tool_name"]):
+    if matcher not in ("", "*") and payload["tool_name"] not in matcher.split("|"):
         return None
+    file = payload["tool_input"].get("file_path")
+    env = {**os.environ, "MINICODER_FILE": os.path.abspath(os.path.expanduser(file)) if isinstance(file, str) else ""}
     try:
         proc = run_shell(
             hook["command"], check=False, input=json.dumps(payload),
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=TIMEOUT,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
+            timeout=hook.get("timeout", TIMEOUT),
         )
     except (subprocess.TimeoutExpired, OSError) as e:
         log.warning("hook skipped (%s): %s", e.__class__.__name__, hook["command"])

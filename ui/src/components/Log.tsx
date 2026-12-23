@@ -436,7 +436,7 @@ const ItemView = memo(({ item, ...about }: { item: Exclude<Item, AddedMessage> }
         case "interrupted": return <p className="status">{t`已中断。`}</p>;
         case "max_rounds": return <p className="status">{t`达到单轮的工具调用上限，先停在这里。发送“继续”可以接着做。`}</p>;
         case "cut_off": return <p className="status">{t`回复连续几次超过了单次输出上限，先停在这里。可以让它分几步写，或者换一个输出上限更大的模型。`}</p>;
-        case "circling": return <p className="status">{t`它一直在重复同样的几步，提醒过一次还是这样，所以先停在这里。可以换个说法，或者告诉它下一步做什么。`}</p>;
+        case "circling": return <p className="status">{t`它连续很多步都没有新的进展，提醒过一次还是这样，所以先停在这里。可以换个说法，或者告诉它下一步做什么。`}</p>;
         case "history_cut": return <p className="status">{t`更早的对话已经压缩成摘要，这里不再显示。`}</p>;
         case "retry": return <p className="status">{t`验收未通过，继续处理`} · {item.text}</p>;
         case "compacted":

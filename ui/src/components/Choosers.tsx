@@ -67,6 +67,9 @@ export function ModelMenu({ session, disabled }: { session: Session | undefined;
   const used = useApp((s) => s.listing.find((l) => l.session_id === s.view)?.provider), picked = useApp((s) => s.fresh.effort);
   const [open, setOpen] = useState(false), [search, setSearch] = useState(""), [state, setState] = useState<Record<string, string>>({});
   const [at, setAt] = useState<ModelChoice | null>(null), side = useRef<HTMLDivElement>(null), timer = useRef(0), opening = useRef(false);
+  // the same list also chooses the second model, which carries out what the first one plans
+  const [second, setSecond] = useState(false), freshExecutor = useApp((s) => s.fresh.executor);
+  const executor = isNew ? freshExecutor?.model ?? null : session?.executor ?? null;
   const { ref, onKeyDown } = useMenu(open, () => setOpen(false));
   const providers = settings?.providers ?? [], active = providers.find((p) => p.id === settings?.active);
   const provider = isNew ? fresh?.provider ?? active?.id : used ?? active?.id;
@@ -101,17 +104,19 @@ export function ModelMenu({ session, disabled }: { session: Session | undefined;
     setOpen(next);
     setSearch("");
     setAt(null);
+    setSecond(false);
     // which models the service of the environment has, nobody has asked yet
     if (next) for (const p of providers) if (p.key && !p.models.length && state[p.id] === undefined) void load(p);
   };
   useEffect(() => { if (open) opening.current = false; }, [open]);
   const choose = (p: string, m: string, level?: Effort) => {
     setOpen(false);
+    if (second) return app.chooseExecutor({ provider: p, model: m });
     if (!current(p, m)) app.chooseModel({ provider: p, model: m });
     if (level !== undefined) app.chooseEffort(level, m);
   };
   // not at once: on the way to the levels the mouse crosses other rows
-  const point = (to: ModelChoice) => { clearTimeout(timer.current); timer.current = window.setTimeout(() => setAt(to), 90); };
+  const point = (to: ModelChoice) => { if (second) return; clearTimeout(timer.current); timer.current = window.setTimeout(() => setAt(to), 90); };
   const leave = () => { clearTimeout(timer.current); timer.current = window.setTimeout(() => setAt(null), 160); };
   const stay = () => clearTimeout(timer.current);
   useEffect(() => stay, []);
@@ -144,19 +149,20 @@ export function ModelMenu({ session, disabled }: { session: Session | undefined;
   return (
     <div className="menu models" ref={ref} onKeyDown={onKey}>
       <button type="button" className="quiet model" aria-haspopup="menu" aria-expanded={open} aria-label={t`模型：${model || t`没有选择`}`} title={t`选择模型`} disabled={disabled} onClick={toggle}>
-        <span>{model || t`选择模型`}</span>{model && effort.levels?.length !== 0 && <small>{t(EFFORT_NAMES[effort.chosen])}</small>}<Icon name="down" />
+        <span>{model || t`选择模型`}</span>{executor && <small title={t`规划：${model}\n执行：${executor}`}>→ {executor}</small>}{model && effort.levels?.length !== 0 && <small>{t(EFFORT_NAMES[effort.chosen])}</small>}<Icon name="down" />
       </button>
       {open && (
         <div className="pop" onMouseLeave={leave} onMouseEnter={stay}>
           <div role="menu" aria-label={t`模型`}>
             <h3>
-              {t`模型`}
+              {second ? t`由谁执行` : t`模型`}
               <button type="button" className="quiet" aria-label={t`刷新模型列表`} title={t`刷新模型列表`} onClick={() => { for (const p of providers) if (p.key) void load(p); }}><Icon name="refresh" /></button>
             </h3>
             {total > MANY && (
               <input data-first value={search} placeholder={t`搜索模型`} aria-label={t`搜索模型`} spellCheck={false} autoComplete="off" onChange={(e) => { setSearch(e.target.value); setAt(null); }}
                 onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); if (e.keyCode !== 229) ref.current!.querySelector<HTMLElement>("[role=menuitemradio]")?.click(); } }} />
             )}
+            {second && <button type="button" role="menuitemradio" aria-checked={!executor} onClick={() => { setOpen(false); app.chooseExecutor(null); }}><span>{t`不分工，一个模型做完`}</span></button>}
             <div className="list" onScroll={() => side.current && setAt((a) => a && { ...a })}>
               {providers.map((p) => {
                 // the one in use is there even if the service does not name it
@@ -175,9 +181,9 @@ export function ModelMenu({ session, disabled }: { session: Session | undefined;
                     {p.key && models.map((m) => {
                       const its = effortOf(p.id, m), here = { provider: p.id, model: m };
                       return (
-                        <button key={m} type="button" role="menuitemradio" aria-checked={current(p.id, m)} data-at={at?.provider === p.id && at.model === m || undefined} title={m}
-                          onClick={() => choose(p.id, m)} onMouseEnter={() => point(here)} onFocus={() => { if (opening.current) { opening.current = false; return; } setAt(here); }}>
-                          <span>{m}</span>{its.levels?.length !== 0 && <><small>{t(EFFORT_NAMES[its.chosen])}</small><i onClick={(e) => { e.stopPropagation(); setAt(here); }}><Icon name="chevron" /></i></>}
+                        <button key={m} type="button" role="menuitemradio" aria-checked={second ? m === executor : current(p.id, m)} data-at={at?.provider === p.id && at.model === m || undefined} title={m}
+                          onClick={() => choose(p.id, m)} onMouseEnter={() => point(here)} onFocus={() => { if (opening.current) { opening.current = false; return; } if (!second) setAt(here); }}>
+                          <span>{m}</span>{!second && its.levels?.length !== 0 && <><small>{t(EFFORT_NAMES[its.chosen])}</small><i onClick={(e) => { e.stopPropagation(); setAt(here); }}><Icon name="chevron" /></i></>}
                         </button>
                       );
                     })}
@@ -186,6 +192,8 @@ export function ModelMenu({ session, disabled }: { session: Session | undefined;
               })}
               {!providers.length && <p>{t`还没有供应商。添加一个，连接成功后就能在这里选模型。`}</p>}
             </div>
+            <button type="button" role="menuitem" className="manage" title={t`这里选的模型负责规划和检查，另一个更快、更便宜的模型负责动手`} onClick={() => { setSecond(!second); setAt(null); setSearch(""); }}>
+              <Icon name={second ? "back" : "agent"} /><span>{second ? t`返回` : executor ? t`执行模型：${executor}` : t`规划和执行分给两个模型…`}</span></button>
             <button type="button" role="menuitem" className="manage" onClick={() => { setOpen(false); app.openSettings("models"); }}><Icon name="settings" /><span>{t`管理供应商`}</span></button>
           </div>
           {at && pointed && pointed.levels?.length !== 0 && (

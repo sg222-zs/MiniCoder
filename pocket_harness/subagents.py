@@ -10,7 +10,13 @@ desktop agents do. The model sees none of it: its report is the tool's result.
     subagent_text           {id, text}            what it wrote between two steps
     subagent_tool_started   {id, call_id, name, arguments}
     subagent_tool_finished  {id, call_id, name, status, result, duration_ms}
+    subagent_waiting        {id, waiting}         in a swarm: it has reported, and sleeps until it is called
     subagent_finished       {id, status, report, duration_ms}
+
+A swarm (swarm.py) also has its board:
+
+    board_opened            {members: [{name, files}]}
+    board_post              {name, text}          name: a member, or user
 """
 
 from __future__ import annotations
@@ -70,6 +76,10 @@ class Recorder:
         # usage, reasoning and the rest stay with the worker
 
     # -- what the agent tool calls --------------------------------------------------
+
+    def waiting(self, on: bool) -> None:
+        self._flush()
+        self._events.emit("subagent_waiting", id=self.id, waiting=on)
 
     def finished(self, status: str, report: str) -> None:
         self._flush()

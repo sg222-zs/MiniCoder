@@ -64,8 +64,9 @@ class Turn:
             self._cut_off(response)
         elif response.tool_calls:
             self._cuts, self._prefix = 0, ""
-            if self.hooks.run_tools(response):
-                self.status, self.answer = "circling", "(stopped: the same few calls again and again)"
+            if why := self.hooks.run_tools(response):  # True, or a status of its own
+                self.status = why if isinstance(why, str) else "circling"
+                self.answer = "(stopped: many steps without anything new)"
         else:
             self._cuts = 0
             decision = self.hooks.finish(response)

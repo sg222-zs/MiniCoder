@@ -597,6 +597,20 @@ button.line:hover { box-shadow: inset 3px 0 var(--accent); }
 .jobs .job .open .mark[data-status=error] { color: var(--bad); }
 .jobs .job .open .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .jobs .more { align-self: flex-start; margin: 2px 0 0 -2px; padding: 3px 6px; color: var(--dim); font-size: .75rem; }
+.panel .content.board { display: flex; flex-direction: column; min-height: 0; padding: 0; overflow: hidden; }
+.board .members { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+.board .members button { display: flex; align-items: center; gap: 6px; padding: 3px 9px; background: var(--panel); border: 1px solid var(--line); border-radius: 999px; color: inherit; font: inherit; font-size: .8125rem; cursor: pointer; }
+.board .members button:disabled { cursor: default; opacity: .6; }
+.board .members small { color: var(--dim); }
+.board .members .spinner { width: 11px; height: 11px; color: var(--accent); }
+.board .members .mark { display: inline-flex; color: var(--dim); }
+.board .members .mark[data-status=error] { color: var(--bad); }
+.board .posts { flex: 1; min-height: 0; padding: 4px 14px 14px; overflow: auto; }
+.board .posts article { padding: 10px 0; border-bottom: 1px solid var(--line); font-size: .875rem; overflow-wrap: anywhere; }
+.board .posts h4 { margin: 0 0 4px; font-size: .8125rem; color: var(--dim); }
+.board .posts article[data-user] h4 { color: var(--accent); }
+.board form { display: flex; gap: 6px; padding: 10px 14px; border-top: 1px solid var(--line); }
+.board form input { flex: 1; min-width: 0; padding: 7px 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 9px; color: inherit; font: inherit; font-size: .875rem; }
 .panel .content.subagent { padding: 0 0 16px; }
 .subagent .bar { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--line); font-weight: 600; }
 .subagent .bar > span:not(.space, .spinner, .mark) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

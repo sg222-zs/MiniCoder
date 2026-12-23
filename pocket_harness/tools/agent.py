@@ -18,10 +18,11 @@ import concurrent.futures
 import copy
 from typing import ClassVar
 
-from .. import constraints
+from .. import constraints, swarm
 from ..attachments import ToolResult
 from ..context import shorten
 from ..notes import note
+from ..orchestrator import EXECUTOR_PROMPT, HAND_BACK
 from ..subagents import Recorder
 from .base import Tool
 
@@ -93,8 +94,11 @@ class AgentTool(Tool):
 
     # set by Agent.__init__ after construction
     _parent_agent = None
+    _executor = None  # the worker of _carry_out()
+    swarming = False  # the user has written /swarm: `tasks` in this turn is a swarm, see swarm.py
+    board = None  # swarm.Board while one runs
 
-    def _new_subagent(self, mode="coder"):
+    def _new_subagent(self, mode="coder", more=(), without=(), main_model=False):
         # import here to avoid circular dep
         from ..agent import Agent
         from ..permissions import Permission
@@ -107,7 +111,7 @@ class AgentTool(Tool):
         for original in parent.tools:
             if original.name in ("agent", "tool_search", "history_search", "ask_user", "suggest_next") or original.name.startswith(("browser_", "preview_")):
                 continue  # no recursive agents, there is one page, which the main agent uses, and a search of its own
-            if mode == "research" and original.name not in Permission.CHANGES_NOTHING:
+            if original.name in without or (mode == "research" and original.name not in Permission.CHANGES_NOTHING):
                 continue
             if isinstance(original, BackgroundBashTool):
                 # results are delivered to the parent's conversation, and a
@@ -118,8 +122,8 @@ class AgentTool(Tool):
                 tool.clear()
             tools.append(tool)
         worker = Agent(
-            llm=parent.llm,
-            tools=tools,
+            llm=parent.llm if main_model else parent.executor_llm or parent.llm,
+            tools=[*tools, *more],
             max_context_tokens=parent.max_context_tokens,
             max_rounds=MAX_ROUNDS,
             # the sub-agent answers to the same consent layer and hooks as the parent
@@ -180,46 +184,50 @@ class AgentTool(Tool):
             pending = [item for item in pending if item["name"] not in ready_names]
         return waves
 
+    def worker(self, item: dict, cwd: str | None, tools=(), without=(), main_model: bool = False) -> "Worker":
+        """A sub-agent that can be given more than one task. tools: more for it. without: names of those it does not get."""
+        agent = self._new_subagent(item.get("mode", "coder"), tools, without, main_model)
+        return Worker(agent, self._parent_agent.events, item.get("name"), item["task"], item.get("mode", "coder"), cwd)
+
     def _run_one(self, item: dict, cwd: str | None, dependency_reports: dict | None = None) -> tuple[str, str]:
         """Its report, and how it ended: done, max_rounds, cut_off, circling or error (Agent.ended)."""
-        # Each worker gets the session cwd without leaking its own cd back.
-        from ..llm import purpose
-        from .bash import get_tracked_cwd, set_tracked_cwd
-
-        previous = get_tracked_cwd()
-        recorder, outcome = None, None
+        name = item.get("name")
+        prompt = item["task"] if name is None else f"You are {name}.\n\n{item['task']}"
+        if dependency_reports:
+            prompt += "\n\nCompleted upstream reports:\n" + "\n\n".join(
+                f"### {dependency}\n{report}" for dependency, report in dependency_reports.items()
+            )
+        worker = self.worker(item, cwd)
+        report, ended = "", "interrupted"
         try:
-            set_tracked_cwd(cwd)
-            name = item.get("name")
-            prompt = item["task"] if name is None else f"You are {name}.\n\n{item['task']}"
-            if dependency_reports:
-                prompt += "\n\nCompleted upstream reports:\n" + "\n\n".join(
-                    f"### {dependency}\n{report}" for dependency, report in dependency_reports.items()
-                )
-            worker = self._new_subagent(item.get("mode", "coder"))
-            # in a window, what it does is shown beside the conversation (subagents.py)
-            events = self._parent_agent.events
-            if events is not None:
-                recorder = worker.events = Recorder(events, name, item["task"], item.get("mode", "coder"))
-            check = worker.check_interrupt
-            # checked per token too: a long reply must not outlive the interrupt
-            on_token = (lambda _token: check()) if check is not None else None
-            with purpose("sub-agents"):
-                result = worker.chat(prompt, on_token=on_token, on_reasoning=on_token)
-                ended = worker.ended
-                if ended == "max_rounds":  # what it has found would be lost, and paid for again
-                    worker.max_rounds = 1
-                    report = worker.chat(OUT_OF_ROUNDS, on_token=on_token, on_reasoning=on_token)
-                    result = report if worker.ended == "done" else result
-            outcome = shorten(result, MAX_REPORT, "Ask it for less next time"), ended
-        except Exception as e:  # noqa: BLE001
-            outcome = f"Sub-agent error: {e}", "error"
+            report, ended = worker.do(prompt)
         finally:  # also when the turn is interrupted, which is no Exception
-            set_tracked_cwd(previous)
-            if recorder is not None:
-                report, status = outcome or ("", "interrupted")
-                recorder.finished(status, report)
-        return outcome
+            worker.finished(ended, report)
+        return report, ended
+
+    def _carry_out(self, task: str, cwd: str | None) -> tuple[str, str]:
+        """With an executor model: always the same worker, which so knows what it has read and done (orchestrator.py)."""
+        parent = self._parent_agent
+        worker = self._executor
+        if worker is None or worker.agent.llm is not parent.executor_llm:
+            worker = self.worker({"task": task}, cwd)
+            worker.agent.messages.append(note("executor", EXECUTOR_PROMPT))
+            worker.agent.hand_back = HAND_BACK
+        else:
+            worker.again(task)
+        self._executor = None  # until it is known to be in order
+        report, ended = "", "interrupted"
+        try:
+            report, ended = worker.do(task)
+            if ended != "error":
+                self._executor = worker
+        finally:
+            worker.finished(ended, report)
+        return report, ended
+
+    def forget_executor(self) -> None:
+        """The conversation or the files have gone back: what it remembers is wrong now."""
+        self._executor = None
 
     def execute(self, task: str | None = None, tasks: list[dict] | None = None, mode: str = "coder") -> str:
         if self._parent_agent is None:
@@ -259,8 +267,16 @@ class AgentTool(Tool):
         from .bash import get_tracked_cwd
 
         cwd = get_tracked_cwd()
+        if self.swarming and tasks is not None:
+            try:
+                swarm.prepare(work)
+                self._dependency_waves(work)
+            except ValueError as e:
+                return f"Error: {e}"
+            return swarm.run(self, work, cwd)
+
         if task is not None:
-            result, ended = self._run_one(work[0], cwd)
+            result, ended = self._carry_out(task, cwd) if mode == "coder" and self._parent_agent.executor_llm is not None else self._run_one(work[0], cwd)
             if ended == "error":
                 return ToolResult(result, status="error")
             if ended != "done":
@@ -311,3 +327,56 @@ class AgentTool(Tool):
             done = {id(item): future.result() for item, future in zip(readers, read)}
             done |= {id(item): outcome for item, outcome in written.result()}
         return [done[id(item)] for item in ready]
+
+
+class Worker:
+    """One sub-agent and its steps in the window. It keeps its conversation from one do() to the next."""
+
+    def __init__(self, agent, events, name: str | None, task: str, mode: str, cwd: str | None):
+        self.agent, self._cwd = agent, cwd
+        self._show = lambda task: Recorder(events, name, task, mode) if events is not None else None
+        self._begin(task)
+
+    def _begin(self, task: str) -> None:
+        self._recorder = self.agent.events = self._show(task)
+
+    def again(self, task: str) -> None:
+        """For another task of its own, with an entry of its own in the window."""
+        self._begin(task)
+
+    def do(self, prompt: str) -> tuple[str, str]:
+        """Its report, and how it ended (Agent.ended, or error)."""
+        # it gets the folder of the conversation, without leaking its own cd back
+        from ..llm import purpose
+        from .bash import get_tracked_cwd, set_tracked_cwd
+
+        agent, previous = self.agent, get_tracked_cwd()
+        try:
+            set_tracked_cwd(self._cwd)
+            check = agent.check_interrupt
+            # checked per token too: a long reply must not outlive the interrupt
+            on_token = (lambda _token: check()) if check is not None else None
+            with purpose("sub-agents"):
+                result = agent.chat(prompt, on_token=on_token, on_reasoning=on_token)
+                ended = agent.ended
+                if ended in ("max_rounds", "handed_back"):  # what it has found would be lost, and paid for again
+                    rounds, agent.max_rounds = agent.max_rounds, 1
+                    report = agent.chat(OUT_OF_ROUNDS, on_token=on_token, on_reasoning=on_token)
+                    agent.max_rounds = rounds
+                    result = report if agent.ended == "done" else result
+            return shorten(result, MAX_REPORT, "Ask it for less next time"), ended
+        except Exception as e:  # noqa: BLE001
+            return f"Sub-agent error: {e}", "error"
+        finally:
+            self._cwd = get_tracked_cwd()
+            set_tracked_cwd(previous)
+
+    def waiting(self, on: bool) -> None:
+        """It sleeps until another one calls it."""
+        if self._recorder is not None:
+            self._recorder.waiting(on)
+
+    def finished(self, status: str, report: str) -> None:
+        if self._recorder is not None:
+            self._recorder.finished(status, report)
+            self._recorder = None

@@ -103,6 +103,7 @@ class Config:
     goal_max_blocks: int = 5  # consecutive "not yet" verdicts before handing back
     judge_model: str | None = None  # None: the judge reuses the main model
     review_model: str | None = None  # judges the actions of auto mode, see review.py. None: the main model
+    executor_model: str | None = None  # carries out what the main model plans, see orchestrator.py. None: nobody does
     # B: cross-session memory (recall and extract every turn). memory: the user's preferences, in
     # every project. project_memory: what the conversations of this project share (U7)
     memory: bool = False
@@ -174,6 +175,7 @@ class Config:
             goal_max_blocks=_whole("MINICODER_GOAL_MAX_BLOCKS", 5),
             judge_model=(os.getenv("MINICODER_JUDGE_MODEL") or "").strip() or None,
             review_model=(os.getenv("MINICODER_REVIEW_MODEL") or "").strip() or None,
+            executor_model=(os.getenv("MINICODER_EXECUTOR_MODEL") or "").strip() or None,
             memory=_flag("MINICODER_MEMORY"),
             project_memory=_flag("MINICODER_PROJECT_MEMORY"),
             skills=(os.getenv("MINICODER_SKILLS") or "1").strip() != "0",

@@ -35,6 +35,9 @@ drive it this way, see start.py for how it is started.
         "service": {"api_key", "base_url", "protocol", "auth"}, if it is another one
     {"type": "browser_response", "request_id": "...", "result": {...}}   or "error". The answer to
         the event browser_request (method, arguments), if MINICODER_HOST_BROWSER says that the client has the browser
+    {"type": "set_executor", "model": "…"}        a second model that carries out what the main one plans (orchestrator.py), null: none.
+                                                  With "effort" and "service" if they are not those of the conversation. Event: executor_changed
+    {"type": "board_post", "text": "@api …"}      to the members of the swarm that runs, see swarm.py
     {"type": "set_effort", "effort": "high"}       how long the model thinks, from the next call on: low, medium, high or xhigh. Event:
         effort_changed (chosen, used, levels), see effort.py. ready and model_changed say the same as `effort`
     {"type": "remember", "text": "..."}            keep this in the memory, at once and beside a turn that runs (/remember).
@@ -776,7 +779,7 @@ class Server:
                        **({"resume_task": command["resume_task"]} if "resume_task" in command else {}),
                        **({"task": command["task"]} if "task" in command else {})})
         elif self._agent.run and (self._agent.run.unattended or self._agent.run.unknown) and kind in (
-                "set_mode", "set_model", "mcp_reconnect", "remember", "side_question", "set_plan_mode"):
+                "set_mode", "set_model", "set_executor", "mcp_reconnect", "remember", "side_question", "set_plan_mode"):
             return "Stop the unattended task before changing services, permissions or starting other actions"
         elif kind in ("finish_task", "check_version"):
             self._put({"type": kind, "id": command.get("id")})
@@ -865,6 +868,26 @@ class Server:
                 return f"set_effort needs an 'effort': {', '.join(LEVELS)}"
             self._agent.llm.effort = command["effort"]
             self.events.emit("effort_changed", effort=self._effort())
+        elif kind == "set_executor":
+            model, effort, service = command.get("model"), command.get("effort") or "", command.get("service")
+            if model is not None and (not isinstance(model, str) or not model.strip()) or effort not in ("", *LEVELS):
+                return "set_executor needs a 'model', or null for none"
+            old = self._agent.executor_llm
+            try:
+                self._agent.executor_llm = self._agent.new_executor(model.strip(), service, effort) if model else None
+            except (TypeError, ValueError, AttributeError) as e:
+                return f"set_executor: {type(e).__name__}"  # not its text, which may contain the key
+            if old is not None:
+                self._agent.side_llms.append(old)  # what it has used stays in the sum
+            self.events.emit("executor_changed", model=model and model.strip())
+        elif kind == "board_post":
+            text, tool = command.get("text"), self._agent.agent_tool
+            board = tool.board if tool is not None else None
+            if not isinstance(text, str) or not text.strip():
+                return "board_post needs a non-empty 'text' string"
+            if board is None:
+                return "这个协作已经结束了，请直接在对话里说"
+            board.post("user", text)
         elif kind == "mcp_reconnect":
             threading.Thread(target=self._reconnect_mcp, args=(str(command.get("name")),), daemon=True).start()
         elif kind == "stop_task":

@@ -6,12 +6,14 @@ Each call goes through three phases, as in Pi:
              consent and the workspace lock (Agent._refusal). A refusal is
              the result, and the call does not run. Pi: beforeToolCall.
     run      the tool itself (Agent._run_tool); safe reads may overlap.
-    finish   on this thread, in the model's order: PostToolUse hooks, the
-             task record, what counts as a repeated failure. Pi: afterToolCall.
+    finish   on this thread, in the model's order: PostToolUse hooks, which may
+             add to the result, the task record, what counts as a repeated
+             failure. Pi: afterToolCall.
 """
 import concurrent.futures
+import re
 
-from .attachments import tool_message
+from .attachments import ToolResult, tool_message
 from .events import tool_status
 from .permissions import Permission
 from .tools.agent import AgentTool
@@ -36,12 +38,19 @@ def run_calls(agent, tool_calls, on_tool=None, *, record=False) -> list:
     return results
 
 
-def finish_call(agent, tc, result) -> None:
+def finish_call(agent, tc, result) -> str:
+    """The result that joins the conversation: with what a hook has to say about it, mostly nothing."""
     status = tool_status(tc.name, result)
-    agent._post_hooks(tc, result)
+    said = agent._post_hooks(tc, result)
     if agent.run:
         agent.run.record(tc, status, result)
     agent._count_failure(tc, status)
+    if not said:
+        return result
+    # the exit code of a command stays last, see events.tool_status
+    code = re.search(r"(\n\[exit code: -?\d+\])?\Z", result)
+    text = f"{result[:code.start()]}\n[A hook of the user, after this call:]\n{said}{code[0]}"
+    return ToolResult(text, getattr(result, "attachments", ()), status)
 
 
 def _can_join(segment: list[int], tc, tool_calls) -> bool:
@@ -95,7 +104,7 @@ def execute_batch(agent, tool_calls, pending, results, record) -> None:
             else:
                 _exec_pool(agent, tool_calls, segment, results)
             for i in segment:
-                finish_call(agent, tool_calls[i], results[i])
+                results[i] = finish_call(agent, tool_calls[i], results[i])
             if record:
                 commit()
                 if agent.run or segment != segments[-1]:

@@ -161,10 +161,17 @@ interface Events {
   subagent_text: { id: string; text: string };
   subagent_tool_started: { id: string; call_id: string; name: string; arguments: Arguments };
   subagent_tool_finished: { id: string; call_id: string; name: string; status: ToolStatus; result: string; duration_ms: number };
+  /** in a swarm: it has reported, and sleeps until somebody calls it */
+  subagent_waiting: { id: string; waiting: boolean };
+  /** a swarm (pocket_harness/swarm.py): its members, and what they write to each other. name "user": the user */
+  board_opened: { members: { name: string; files: string[] }[] };
+  board_post: { name: string; text: string };
   subagent_finished: { id: string; status: string; report: string; duration_ms: number };
   plan_mode_changed: { enabled: boolean };
   mode_changed: { mode: Mode };
   model_changed: { model: string; effort?: EffortState | null };
+  /** the second model, which carries out what the first one plans (pocket_harness/orchestrator.py). null: none */
+  executor_changed: { model: string | null };
   effort_changed: { effort: EffortState | null };
   /** after mcp_reconnect */
   mcp_changed: { servers: McpStatus[] };
@@ -598,6 +605,8 @@ export type Command = { session_id: string } & (
   | { type: "set_mode"; mode: Choice }
   /** model: new conversations with it begin with the same */
   | { type: "set_effort"; effort: Effort; model: string }
+  | { type: "set_executor"; model: string | null; provider: string | null }
+  | { type: "board_post"; text: string }
   | { type: "set_model"; model: string; provider?: string }
 );
 export type Request = { type: "request"; id: number; method: Method };
