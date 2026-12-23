@@ -37,6 +37,7 @@ class Computer:
         self._pool = ThreadPoolExecutor(1)
         self._shown: dict[int, tuple[int, int, bytes, bytes]] = {}  # window -> its last picture: width, height, a hash, and itself, packed
         self._warned: set[int] = set()  # windows where the last action was held back, see _outdated()
+        self._said: dict[str, tuple[str, str]] = {}  # ref -> role and name, as the model knows it
         self._views: dict[int, tuple[int, int, int, int]] = {}  # window -> what its last picture showed, from the window's corner
 
     @property
@@ -86,6 +87,7 @@ class Computer:
         for e in (elements := reading()):
             x, y, w, h = e.pop("box")
             e["at"] = [round((x + w / 2 - left) * 1000 / width), round((y + h / 2 - top) * 1000 / height)]
+            self._said[e["ref"]] = e["role"], e["name"]
         return {"window": window._asdict(), "closed": False, "jumps": not self.desktop.keeps_front(), "same": same, "size": [width, height], "new": new, "elements": elements, "png": base64.b64encode(png(pixels, width, height)).decode(),
                 **near}
 
@@ -106,6 +108,27 @@ class Computer:
             raise ComputerError("x and y go from 0 to 1000 across and down the window")
         left, top, width, height = self._views[window.id]
         return window.box[0] + left + min(round(x * width / 1000), width - 1), window.box[1] + top + min(round(y * height / 1000), height - 1)
+
+    def read(self, window: int) -> dict:
+        """All that the window says, also what is scrolled out of sight. No picture."""
+        target = self.desktop.window(window)
+        try:
+            found = self.elements.look(target, everything=True)
+        except OSError:
+            found = []
+        for e in found:
+            e.pop("box")
+            self._said[e["ref"]] = e["role"], e["name"]
+        return {"window": target._asdict(), "elements": found}
+
+    def _there(self, window, ref: str | None) -> str | None:
+        """The ref, or that of what has taken its place: pages make their elements anew, and then the old one is nowhere. Only if there
+        is one with this role and name, and no other."""
+        node = self.elements.find(ref) if ref else None
+        if node is None or ref not in self._said or self.elements.box(node):
+            return ref
+        same = [e["ref"] for e in self.elements.look(window) if (e["role"], e["name"]) == self._said[ref] and e["name"]]
+        return same[0] if len(same) == 1 else ref
 
     def _place(self, window, ref) -> tuple[int, int] | None:
         """The middle of an element. None if it is not in sight."""
@@ -142,7 +165,8 @@ class Computer:
             wait = step.pop("wait", 0)
             try:
                 if step["action"] == "wait":
-                    self._changes(target, step["count"])
+                    if not self._wait(target, **{k: v for k, v in step.items() if k != "action"}) and (step.get("ref") or step.get("text")):
+                        raise ComputerError("what the step waits for has not happened")
                 else:
                     self._do(target, **step, takeover=takeover)
                     if not d.changed:
@@ -176,11 +200,11 @@ class Computer:
     def _do(self, target, action: str, ref=None, x=None, y=None, to_x=None, to_y=None, text="", button="left", count=1, direction="down",
             takeover=False, submit=False) -> None:
         d = self.desktop
-        d.clicked = None
+        d.clicked, ref = None, self._there(target, ref)
         if WINDOWS and action == "click" and not (ref or takeover) and button == "left" and count == 1 and d.ignores(target):
             ref = self.elements.at(*self._point(target, x, y), "press")  # it takes no click there, but what is at this place can be pressed by name
         # what works by name needs no event at all
-        quiet = ref is not None and not takeover and (action == "click" and button == "left" and count == 1 or action == "type")
+        quiet = ref is not None and not takeover and (action == "click" and button == "left" and count == 1 or action == "type") and not self._by_events(target)
         if not quiet and not (WINDOWS and action == "scroll"):
             self._takes_events(target, takeover)
         with d.acting(target, takeover):
@@ -204,6 +228,11 @@ class Computer:
                 d.hover(target, *(self._place(target, ref) if ref else self._point(target, x, y)) or (0, 0))
             elif action == "drag":
                 d.drag(target, self._point(target, x, y), self._point(target, to_x, to_y))
+
+    def _by_events(self, window) -> bool:
+        """On Linux Chrome takes sent events in the background, and pages know what to do with a real click: many menus open only then. On
+        Windows it was tried by name, and works."""
+        return not WINDOWS and self.desktop.toolkit(window) == "Chromium"
 
     def _takes_events(self, window, takeover: bool) -> None:
         if not takeover and (toolkit := self.desktop.ignores(window)):
@@ -232,19 +261,45 @@ class Computer:
             return
         if WINDOWS and ref is None and not d.takeover:
             ref = self.elements.at(*self._point(window, x, y), "type")
-        typed = WINDOWS and d.toolkit(window) and d.keeps_front()  # then letters are better: pages notice them, not always what is filled in by name
+        typed = d.toolkit(window) and d.keeps_front() if WINDOWS else self._by_events(window)  # then letters are better: pages notice them, not always what is filled in by name
         if ref is not None and not d.takeover and self.elements.find(ref) and not typed and self.elements.fill(ref, text):
             return
         self._click(window, ref, x, y, "left", 1, False)
         time.sleep(0.05)
         d.write(window, text, instead=not (ref and not d.takeover and self.elements.mark(ref)))
 
-    def wait(self, window: int, count: int = 15) -> dict:
-        """Until the window has changed and is still again, for an answer that comes bit by bit."""
+    def wait(self, window: int, count: int = 15, ref: str | None = None, text: str = "") -> dict:
+        """Until the window has changed and is still again, for an answer that comes bit by bit. Or see _until()."""
         d = self.desktop
         d.clicked = None
         before, target = d.windows(), d.show(d.window(window))
-        return {"waited": self._changes(target, count), **self._seen(target, before)}
+        return {"waited": self._wait(target, count, ref, text), **self._seen(target, before)}
+
+    def _wait(self, window, count: int, ref: str | None = None, text: str = "") -> bool:
+        return self._until(window, count, ref, text) if ref or text else self._changes(window, count)
+
+    def _until(self, window, most: int, ref: str | None, text: str) -> bool:
+        """Until this text is somewhere in the window, or this element is gone, like the button that stops an answer: something always
+        moves while a program works, and it also pauses, so that it is still does not say that it is done."""
+        if ref and ref not in self._said:
+            raise ComputerError(f"there is no element {ref}. Refs come from action=look")
+        end, wanted = time.monotonic() + most, text.casefold()
+        while True:
+            began = time.monotonic()
+            found = self.elements.look(window, everything=True)
+            if not found:
+                if window.id not in {w.id for w in self.desktop.windows()}:
+                    return True  # it has closed, and that is told anyway
+                raise ComputerError("this program does not name what is in its window: wait without ref and text")
+            there = any(wanted in e["name"].casefold() or wanted in e["text"].casefold() for e in found) if text else not any(
+                e["ref"] == ref and (e["role"], e["name"]) == self._said[ref] for e in found)
+            now = time.monotonic()
+            if there:
+                self.desktop.settled(window, still=0.4, most=2)
+                return True
+            if now >= end:
+                return False
+            time.sleep(min(max(0.7, 3 * (now - began)), max(end - now, 0)))  # at most a quarter of its time goes into our questions
 
     def _changes(self, window, most: int) -> bool:
         return self.desktop.settled(window, still=1.5, most=most, after_change=True)

@@ -183,6 +183,8 @@ class BashTool(Tool):
                 else "\n[This ran in the sandbox. If that is why it failed, call it again with outside_sandbox=true.]"
             )
             out += hint
+        if returncode != 0:
+            out += getattr(runner, "explain", lambda _: "")(out)
         if runner is self.runner and (hidden := getattr(runner, "hides", lambda _: [])(command)):
             out += f"\n[The sandbox hides {', '.join(hidden)} from commands: that something is missing or empty there says nothing.]"
         if returncode != 0:  # stays last: saved conversations are judged by it, see events.py

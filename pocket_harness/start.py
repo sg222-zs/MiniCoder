@@ -197,8 +197,8 @@ def build(config: Config, session_id: str, server: Server | None = None, saved: 
     uploads = attachments.folder(session_id) if config.uploads else None
     if uploads is not None:
         own_dirs.append(lambda: uploads)
-        if isinstance(runner, LocalSandbox):
-            runner.readable = (*runner.readable, str(uploads))  # so that a script can work on an uploaded table
+    if isinstance(runner, LocalSandbox) and (config.uploads or config.browser or config.computer):
+        runner.readable = (*runner.readable, str(attachments.folder(session_id)))  # so that a script can work on an uploaded table, or copy a picture
     sandboxed = runner is not None  # then .git is read-only in commands, and the git tool writes it
     # nothing leaves Docker, in no mode: whoever asked for it wants it always
     outside = HostRunner() if isinstance(runner, LocalSandbox) else None

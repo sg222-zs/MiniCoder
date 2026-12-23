@@ -99,6 +99,7 @@ class InterruptibleRunner:
         self.name = getattr(inner, "name", "")
         self.description_note = getattr(inner, "description_note", "")
         self.hides = getattr(inner, "hides", lambda command: [])
+        self.explain = getattr(inner, "explain", lambda output: "")
         self._running: dict[int, Callable[[], None]] = {}
         self._stopped = False
 

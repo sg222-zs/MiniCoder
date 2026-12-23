@@ -10,6 +10,7 @@ import configparser
 import functools
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -21,6 +22,7 @@ from pathlib import Path
 from . import ComputerError
 
 NO_CONSOLE = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # Windows would show one
+SCHEMES = {"http", "https", "ftp", "mailto", "webcal", "magnet", "man", "info", "help", "ghelp", "apt", "tel", "chrome"}  # nobody calls a program that
 TIMEOUT = 200  # seconds. Waiting for an answer takes up to 120 of them
 
 
@@ -86,13 +88,26 @@ def _start_menu(_when: int) -> list[dict]:
 
 
 def _windows_programs() -> Iterator[tuple[dict, set[str]]]:
-    for one in _start_menu(int(time.monotonic() // 600)):  # again after ten minutes
+    menu = _start_menu(int(time.monotonic() // 600))  # again after ten minutes
+    mains = {}  # a package of the Store can have several programs, and goes by the name of the main one: that of Codex has ChatGPT and Skydive
+    for one in menu:
+        package, _, part = one["id"].partition("!")
+        if part and (package not in mains or part == "App"):
+            mains[package] = one["id"]
+    for one in menu:
         name, id, exe = one["name"], one["id"], one["exe"] or (one["id"] if one["id"].lower().endswith(".exe") else "")
         if name.lower().startswith(("uninstall", "卸载")) or id.lower().endswith((".url", ".txt", ".chm", ".html", ".pdf")) or id.startswith("http"):
             continue
         stem = exe.replace("/", "\\").rsplit("\\", 1)[-1].rsplit(".", 1)[0]
         inside = id.split("!")[0].rsplit("_", 1)[0]  # Microsoft.WindowsCalculator_8wekyb3d8bbwe!App
-        yield {"name": name, "id": id, "app": stem or inside}, {n.casefold() for n in (name, stem, inside) if n}
+        other = _also(name, inside.rsplit(".", 1)[-1]) if mains.get(id.split("!")[0]) == id and not inside.lower().startswith(("microsoft", "windows.")) else {}
+        yield {"name": name, "id": id, "app": stem or inside, **other}, {n.casefold() for n in (name, stem, inside, *other.values()) if n}
+
+
+def _also(name: str, other: str) -> dict:
+    """{"also": the other name} if the first does not say it: the program Codex is ChatGPT in the menu, on Windows and on Linux."""
+    bare = [re.sub(r"[\W_]", "", n).casefold() for n in (name, other)]
+    return {"also": other} if all(bare) and bare[1] not in ("app", "desktop", "windows") and bare[0] not in bare[1] and bare[1] not in bare[0] else {}
 
 
 def programs() -> Iterator[tuple[dict, set[str]]]:
@@ -118,7 +133,10 @@ def programs() -> Iterator[tuple[dict, set[str]]]:
                 continue
             program, title = Path(command[0]).name, entry.get("Name", file.stem)
             names = {entry[key].casefold() for key in keys if key in entry}
-            yield {"name": title, "command": command, "app": entry.get("StartupWMClass") or program}, names | {file.stem.casefold(), program.casefold()}
+            schemes = set(re.findall(r"x-scheme-handler/([a-z][a-z0-9-]*)(?:;|$)", entry.get("MimeType", ""))) - SCHEMES  # links that it opens, like codex://
+            other = _also(title, schemes.pop()) if len(schemes) == 1 else {}
+            yield {"name": title, "command": command, "app": entry.get("StartupWMClass") or program, **other}, names | {
+                file.stem.casefold(), program.casefold(), *other.values()}
 
 
 def find_program(name: str) -> dict:

@@ -153,8 +153,13 @@ def news(before: bytes, now: bytes, width: int, height: int) -> tuple[int, int, 
         return None
     xs, ys = [x for x, _ in largest], [y for _, y in largest]
     x, y = min(xs) * size, min(ys) * size
-    box = x, y, min((max(xs) + 1) * size, width) - x, min((max(ys) + 1) * size, height) - y
-    return box if box[2] * box[3] < 0.45 * width * height else None
+    wide, high = min((max(xs) + 1) * size, width) - x, min((max(ys) + 1) * size, height) - y
+    if wide * high >= 0.45 * width * height:
+        return None
+    # a button that has a new name says nothing without what is around it
+    left, top = max(0, x - max(0, 240 - wide) // 2), max(0, y - max(0, 120 - high) // 2)
+    wide, high = min(max(wide, 240), width), min(max(high, 120), height)
+    return min(left, width - wide), min(top, height - high), wide, high
 
 
 def replaced(before: bytes, now: bytes, width: int, height: int, x: int, y: int) -> bool:

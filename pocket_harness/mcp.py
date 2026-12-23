@@ -31,7 +31,7 @@ from pathlib import Path
 
 from . import __version__, trust
 from .attachments import MAX_IMAGE, ToolResult, image_suffix, store
-from .outputs import tight
+from .outputs import fit, tight
 from .tools.base import Tool
 
 log = logging.getLogger(__name__)
@@ -334,8 +334,9 @@ class _Bridge(Tool):
 
     def _text(self, result: dict) -> str:
         text = json.dumps(result, ensure_ascii=False)
-        if len(text) > _RESOURCE_RESULT_LIMIT:
-            raise MCPError(f"MCP {self.kind} result exceeds the 32,768 character limit")
+        if len(text) > _RESOURCE_RESULT_LIMIT:  # its beginning and end, and the name of a file with all of it. An error would leave the model with nothing
+            parts = [part["text"] for part in result.get("contents") or () if isinstance(part.get("text"), str)]
+            return fit("\n\n".join(parts) or json.dumps(result, ensure_ascii=False, indent=1), _RESOURCE_RESULT_LIMIT)
         return text
 
 

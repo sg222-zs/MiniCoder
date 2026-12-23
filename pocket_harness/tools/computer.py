@@ -8,24 +8,31 @@ Link is the way to the helper process, and knows what the window ids stand for, 
 """
 
 import base64
+import itertools
 import os
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import ClassVar
 
 from ..attachments import ToolResult, store
 from ..computer import ComputerError
 from ..computer.helper import Helper, find_program, programs
+from ..outputs import fit
 from .base import Tool, quote_untrusted
 
-ACTIONS = ("apps", "open", "look", "click", "type", "key", "scroll", "drag", "hover", "wait", "steps")
+ACTIONS = ("apps", "open", "look", "read", "click", "type", "key", "scroll", "drag", "hover", "wait", "steps")
 MAX_LINES = 120  # elements at once
+MAX_READ = 12_000  # characters
+SPOKEN = frozenset({"text", "static", "label", "paragraph", "heading", "edit", "entry", "document", "document web", "document text", "alert"})  # what a window says, not what can be chosen in it
+LONG = 20  # elements that can be chosen, one after the other: what is shown of a list if there is too much
 MAX_NAMES = 200  # programs of the menu
 MAX_TEXT = 5_000
 MAX_WAIT = 120  # seconds
 MAX_STEPS = 20
-OTHER_NAMES = {"from_x": "x", "from_y": "y", "start_x": "x", "start_y": "y", "end_x": "to_x", "end_y": "to_y"}  # what models also call them
+OTHER_NAMES = {"from_x": "x", "from_y": "y", "start_x": "x", "start_y": "y", "end_x": "to_x", "end_y": "to_y",
+               "key": "text", "keys": "text", "seconds": "count", "duration": "count"}  # what models also call them
 # Who can type here can run anything, or read what must stay secret. They ask every time. The Explorer of Windows is one: its address bar takes commands
 SENSITIVE = ("terminal", "xterm", "urxvt", "konsole", "kitty", "alacritty", "wezterm", "ghostty", "tilix", "terminator", "guake", "tilda", "yakuake",
              "ptyxis", "console", "conhost", "openconsole", "cmd", "powershell", "pwsh", "windowsterminal", "regedit", "taskmgr", "mmc", "applicationframehost",
@@ -37,7 +44,7 @@ class Link:
         self.helper = helper or Helper()
         self._windows: dict[int, dict] = {}
         self._listed = False  # does it have all windows, ours among them?
-        self._lines: dict[int, list[str]] = {}  # what the model knows of a window
+        self._known: dict[int, set[tuple]] = {}  # what the model knows of a window
         self._names: dict[tuple[int, str], str] = {}  # (window, ref) -> what it is
         self._agreed: set[tuple[str, bool]] = set()  # (app, takeover), for this conversation
 
@@ -111,20 +118,58 @@ class Link:
         return (self.app(arguments), arguments.get("takeover") is True) in self._agreed
 
     def news(self, window: int, elements: list[dict], everything: bool) -> str:
-        """The elements as lines: all, or those that are new to the model."""
-        lines = [self._line(e) for e in elements]
+        """The elements as lines: all, or those that are new to the model. One that has only moved, or has the focus now, is not new: a
+        conversation more at the top of a list, and all below it would be told again."""
+        self.remember(window, elements)
+        now = {self._what(e): e for e in elements}
+        known, self._known[window] = self._known.get(window, set()), set(now)
+        shown = elements if everything else [e for what, e in now.items() if what not in known]
+        twice = {what for what, n in Counter((e["role"], e["name"]) for e in elements).items() if n > 1}
+        return "\n".join(self._shorter([(e["role"] in SPOKEN, self._line(e, (e["role"], e["name"]) in twice)) for e in shown]))
+
+    def remember(self, window: int, elements: list[dict]) -> None:
         self._names.update(((window, e["ref"]), f"{e['role']} '{e['name'] or e['text'][:40]}'") for e in elements)
-        known, self._lines[window] = set(self._lines.get(window, ())), lines
-        shown = lines if everything else [line for line in lines if line not in known]
-        if len(shown) > MAX_LINES:
-            return "\n".join([*shown[:MAX_LINES], f"({len(shown) - MAX_LINES} more are not listed. The picture shows them)"])
-        return "\n".join(shown)
 
     @staticmethod
-    def _line(e: dict) -> str:
-        said = f" {e['text']!r}" if e["text"] else ""
+    def _what(e: dict) -> tuple:
+        return e["ref"], e["role"], e["name"], e["text"], tuple(s for s in e["states"] if s != "focused")
+
+    @staticmethod
+    def _shorter(lines: list[tuple[bool, str]], most: int = MAX_LINES, whole: bool = False) -> list[str]:
+        """At most `most` lines. The long lists are cut, the longest first: a program names its menus and side bars before what the user has it
+        open for, so without the end the model would not see just that. What it says is only cut if that is not enough."""
+        parts = [[line for _, line in group] for _, group in itertools.groupby(lines, key=lambda line: line[0])]
+        lists = [i for i, (spoken, _) in enumerate(itertools.groupby(lines, key=lambda line: line[0])) if not spoken]
+        for i in sorted(lists, key=lambda i: -len(parts[i])):
+            if (left := len(parts[i]) - LONG) < 3 or sum(map(len, parts)) <= most:
+                break
+            parts[i] = [*parts[i][:LONG], f"({left} more like these. To find one: action=read with text)"]
+        shown = [line for part in parts for line in part]
+        if not whole and (left := len(shown) - most) > 0:
+            shown[most:] = [f"({left} more. action=read shows all the text)"]
+        return shown
+
+    @staticmethod
+    def _line(e: dict, place: bool = True) -> str:
+        """place: where it is. The ref is enough to use it, so only to tell it from others, and to drag it."""
+        said = " ".join(repr(s) for s in (e["name"], e["text"]) if s) or "''"
         states = f" ({', '.join(e['states'])})" if e["states"] else ""
-        return f"[{e['ref']}] {e['role']} {e['name']!r}{said}{states} at {e['at'][0]},{e['at'][1]}"
+        at = f" at {e['at'][0]},{e['at'][1]}" if e.get("at") and (place and e["role"] not in SPOKEN or e["role"] == "slider") else ""
+        return f"[{e['ref']}] {e['role']} {said}{states}{at}"
+
+    def text(self, window: int, elements: list[dict], find: str) -> str:
+        """All that a window says. What can be acted on has its ref, the rest is only text, and that is never cut without a file."""
+        self.remember(window, elements)
+        marked = [(e["role"] in SPOKEN, e["name"] or e["text"] if e["role"] in SPOKEN and e["role"] not in ("edit", "entry") else self._line(e, False)) for e in elements]
+        marked = [(spoken, line) for spoken, line in marked if line.strip()]
+        lines = [line for _, line in marked] if find else self._shorter(marked, LONG, whole=True)
+        if find:
+            hits = [i for i, line in enumerate(lines) if find.casefold() in line.casefold()]
+            if not hits:
+                return f"(Nothing in the window contains {find!r}, of {len(lines)} lines. What a program loads only when one scrolls to it is not there yet.)"
+            near = sorted({j for i in hits for j in range(i - 1, i + 2) if 0 <= j < len(lines)})
+            lines = [("" if not n or near[n - 1] == j - 1 else "...\n") + lines[j] for n, j in enumerate(near)]
+        return fit("\n".join(lines), MAX_READ)
 
 
 class ComputerTool(Tool):
@@ -142,8 +187,10 @@ class ComputerTool(Tool):
         "type: to fill a field give ref or x,y with it, no click before: it replaces what is there; without, it types where the cursor is. submit=true presses Return "
         "after it: a message is written and sent in one step. key: ctrl+s, Return; several with spaces. scroll: direction and count. drag: x,y to to_x,to_y, also for "
         "sliders. hover: for menus that open under the pointer. wait: until the window has changed and is still again, count: at most so many seconds. Better "
-        "give wait with the action itself, so a question to a chat and its answer are one call: type with submit=true, wait=60. If the user wants to see the window, write ![...](name of the picture) "
-        "in the answer. If a choice has another name there than the user said, like Light for low, take the one that is meant and say so in the answer; do not try the others. Ask the user before you send, buy or delete something they have not asked for. takeover borrows the user's mouse and keyboard for one call: "
+        "give wait with the action itself, so a question to a chat and its answer are one call: type with submit=true, wait=60. For work that takes longer, action=wait with "
+        "ref: until this is gone, like the button that stops an answer; or with text: until the window says it. read: all text of the window without a picture, also what is scrolled "
+        "out of sight, like a long answer, in one call; with text only the lines that contain it, and their refs, to find something in a long list. If the user wants to see the window, write ![...](name of the picture) "
+        "in the answer, that is all; only if they ask for a file, copy ~/.minicoder/uploads/*/name. If a choice has another name there than the user said, like Light for low, take the one that is meant and say so in the answer; do not try the others. Ask the user before you send, buy or delete something they have not asked for. takeover borrows the user's mouse and keyboard for one call: "
         "only if a program ignores the normal way."
     )
     parameters: ClassVar[dict] = {
@@ -152,7 +199,7 @@ class ComputerTool(Tool):
             "action": {"type": "string", "enum": list(ACTIONS)},
             "window": {"type": "integer", "description": "Its number from apps, open or look. Needed for all but apps and open"},
             "ref": {"type": "string"}, "x": {"type": "integer", "description": "0 left, 1000 right"}, "y": {"type": "integer", "description": "0 top, 1000 bottom"},
-            "text": {"type": "string", "description": "For open, type and key"},
+            "text": {"type": "string", "description": "For open, type and key. For read and wait: what to look for"},
             "button": {"type": "string", "enum": ["left", "right", "middle"]},
             "count": {"type": "integer", "minimum": 1, "maximum": MAX_WAIT, "description": "Clicks (2: double click), steps to scroll, seconds to wait. Default 1, 5, 15"},
             "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
@@ -183,11 +230,16 @@ class ComputerTool(Tool):
             if not isinstance(window, int):
                 raise ComputerError("this needs window: the number of the window. action=apps lists them")
             arguments = self._named(arguments)
+            text = text or str(arguments.pop("text", "") or "")
+            if action == "read":
+                return self._read(window, text.strip())
             if action == "look":
                 place = {k: arguments[k] for k in ("x", "y") if isinstance(arguments.get(k), int)}
                 return self._shown(self.link.ask("look", window=window, **(place if len(place) == 2 else {})), True)
             if action == "wait":
-                return self._shown(self.link.ask("wait", window=window, count=min(max(int(arguments.get("count") or 15), 1), MAX_WAIT)), False)
+                until = self._until(text, arguments)
+                count = min(max(int(arguments.get("count") or arguments.get("wait") or (60 if until else 15)), 1), MAX_WAIT)
+                return self._shown(self.link.ask("wait", window=window, count=count, **until), False, until)
             if action == "steps":
                 return self._shown(self.link.ask("steps", window=window, takeover=arguments.get("takeover") is True, steps=self._plan(arguments.get("steps"))), False)
             return self._shown(self.link.ask("act", action=action, window=window, **self._checked(action, text, arguments)), False)
@@ -198,18 +250,32 @@ class ComputerTool(Tool):
     def _named(given: dict) -> dict:
         return {**{OTHER_NAMES[k]: v for k, v in given.items() if k in OTHER_NAMES}, **{k: v for k, v in given.items() if k not in OTHER_NAMES}}
 
+    @staticmethod
+    def _until(text: str, given: dict) -> dict:
+        """What wait is for, if anything. The text is the surer sign."""
+        return {"text": text.strip()} if text.strip() else {"ref": given["ref"]} if given.get("ref") else {}
+
+    def _read(self, window: int, find: str) -> str:
+        result = self.link.ask("read", window=window)
+        w = result["window"]
+        if not result["elements"]:
+            return "This program does not name what is in its window: use look, and scroll."
+        return quote_untrusted(self.link.text(w["id"], result["elements"], find), "window", f"{w['id']}: {w['app']} {w['title']!r}")
+
     def _plan(self, steps) -> list[dict]:
         """All are checked before the first one is done."""
         if not isinstance(steps, list) or not steps or len(steps) > MAX_STEPS or not all(isinstance(s, dict) for s in steps):
             raise ComputerError(f'steps needs a list of 1 to {MAX_STEPS} actions, like {{"action": "click", "ref": "e7"}}')
         plan = []
         for n, step in enumerate(steps, 1):
-            given = self._named({k: v for k, v in step.items() if k not in ("action", "text", "window", "takeover")})
+            given = {k: v for k, v in self._named(step).items() if k not in ("action", "window", "takeover")}
+            text = str(given.pop("text", "") or "")
             try:
                 if step.get("action") == "wait":
-                    plan.append({"action": "wait", "count": min(max(int(given.get("count") or 5), 1), 30)})
+                    until = self._until(text, given)
+                    plan.append({"action": "wait", "count": min(max(int(given.get("count") or (30 if until else 5)), 1), 60 if until else 30), **until})
                 elif step.get("action") in ("click", "type", "key", "scroll", "drag", "hover"):
-                    plan.append({"action": step["action"], **self._checked(step["action"], str(step.get("text") or ""), given)})
+                    plan.append({"action": step["action"], **self._checked(step["action"], text, given)})
                 else:
                     raise ComputerError("a step is click, type, key, scroll, drag, hover or wait")
             except ComputerError as e:
@@ -239,11 +305,11 @@ class ComputerTool(Tool):
         result = self.link.ask("windows")
         lines = [f"{w['id']}: {w['app']} {w['title']!r}{' (minimized or on another workspace)' if w['hidden'] else ''}"
                  f"{' (the user works here)' if w['id'] == result['active'] else ''}" for w in reversed(result["windows"]) if not self.link.is_ours({"window": w["id"]})]
-        names = sorted({p["name"] for p, _ in programs()}, key=str.casefold)
+        names = sorted({p["name"] + (f" (also {p['also']})" if p.get("also") else "") for p, _ in programs()}, key=str.casefold)
         return quote_untrusted("\n".join([*(lines or ["No program has a window open."]), f"Programs that action=open can start: {', '.join(names[:MAX_NAMES])}"]),
                                "list of windows", "the desktop")
 
-    def _shown(self, result: dict, everything: bool) -> str:
+    def _shown(self, result: dict, everything: bool, until: dict | None = None) -> str:
         w, notes = result["window"], [f"Another window has opened: {n['id']}: {n['app']} {n['title']!r}" for n in result["new"]]
         if result["closed"]:
             return "\n".join([f"The window {w['id']} is closed now.", *notes])
@@ -264,7 +330,11 @@ class ComputerTool(Tool):
             notes.append("Nothing was done: at that place the window is not as in your last picture any more. Maybe a menu closed because the user had a look at the window. "
                          "Plan from this picture. To open a menu again and choose in it, use one call with steps.")
         elif "waited" in result:
-            notes.append("The window has changed and is still now." if result["waited"] else "The time is up: it has not changed, or still does.")
+            if until:
+                notes.append("What you waited for has happened." if result["waited"] else "The time is up, and what you waited for has not happened.")
+            else:
+                notes.append("The window has changed and is still now." if result["waited"] else "The time is up: it has not changed, or still does. If something there "
+                             "shows that the program works, like a stop button, wait with its ref: until it is gone.")
         elif result.get("same") and not everything and "done" not in result:
             notes.append("The window looks exactly as before, so this had no effect." + (
                 " The second picture shows the place of the click, enlarged. If the pink ring is beside what you meant, click again, that much further." if result.get("near") else ""))

@@ -1,21 +1,39 @@
 """What is in a window, by name: AT-SPI, what screen readers use, through the library that comes with GTK desktops.
 
 It says where a button is more exactly than a picture, and can press it and fill fields without any pointer. Not
-every program tells: Chrome, Electron and games show nothing here, and then the picture has to do.
+every program tells: games show nothing here, nor do Chrome and Electron unless we have started them (x11.py, start), and
+then the picture has to do.
 """
 
 import ctypes as c
 import time
 from ctypes import c_char_p, c_int, c_void_p
 
-MAX = 250  # lines for the model
-TIME = 4.0  # seconds
+MAX, TIME = 600, 4.0  # elements and seconds for a look. What the model gets of them is up to tools/computer.py
+MAX_ALL, TIME_ALL = 3000, 10.0  # and for all there is, also what is scrolled out of sight
 CHECKED, EDITABLE, ENABLED, EXPANDED, FOCUSED, PRESSED, SELECTED, SENSITIVE, SHOWING = 4, 7, 8, 10, 12, 20, 23, 24, 25
 SAID = {CHECKED: "checked", EXPANDED: "expanded", FOCUSED: "focused", PRESSED: "pressed", SELECTED: "selected"}
 # they hold others, and say nothing themselves
 LAYOUT = frozenset({"panel", "filler", "scroll pane", "viewport", "split pane", "root pane", "layered pane", "separator", "section", "redundant object",
                     "scroll bar", "grouping", "application", "frame", "window", "unknown", "invalid", "internal frame", "menu bar", "tool bar", "page tab list"})
 TEXTS = frozenset({"text", "entry", "password text", "terminal", "paragraph", "document text", "spin button", "editbar", "document frame"})
+SCROLLS = frozenset({"scroll pane", "viewport", "document web", "document frame", "list box", "table", "tree table", "tree"})
+PLAIN = frozenset({"static", "label", "text", "image", "icon"})  # nothing to act on
+
+
+def tidy(found: list[dict]) -> list[dict]:
+    """Without what says the same again: a page tells of a link, and then of the text and the picture in it. That is half of its lines."""
+    kept: list[dict] = []
+    for e in found:
+        said = e["name"] or e["text"]
+        x, y = (e["box"] or (0, 0))[:2]
+        # what a whole page is called says nothing about the text in it
+        if e["role"] in PLAIN and "focused" not in e["states"] and said and any(
+                said in (above["name"], above["text"]) or said in above["name"] for above in kept[-4:] if above["box"] and e["box"] and "document" not in above["role"]
+                and -2 <= x - above["box"][0] < above["box"][2] and -2 <= y - above["box"][1] < above["box"][3]):  # it may be cut off there
+            continue
+        kept.append(e)
+    return kept
 
 
 class _Box(c.Structure):
@@ -86,33 +104,36 @@ class Elements:
         said = self._text(self.a.atspi_text_get_text(text, 0, min(max(size, 0), limit), None))
         return said + ("..." if size > limit else "")
 
-    def look(self, window) -> list[dict]:
-        """[{"ref", "role", "name", "text", "states", "box"}] of what the window shows. Empty if the program does not tell."""
+    def look(self, window, everything: bool = False) -> list[dict]:
+        """[{"ref", "role", "name", "text", "states", "box"}] of what the window shows. Empty if the program does not tell.
+        everything: also what is scrolled out of sight, whose box may be None."""
         began, found = time.monotonic(), []
+        most, seconds, length = (MAX_ALL, TIME_ALL, 5000) if everything else (MAX, TIME, 300)
         apps = [app for app in self._children(self.a.atspi_get_desktop(0)) if self.a.atspi_accessible_get_process_id(app, None) == window.pid]
         tops = [w for app in apps for w in self._children(app)]
         # one program can have several windows. Menus are windows without a name
         named = [w for w in tops if self.name(w) in (window.title, "")] or tops
 
-        def walk(node, depth):
-            if depth > 40 or len(found) >= MAX or time.monotonic() - began > TIME:
+        def walk(node, depth, scrolled=False):
+            if depth > 60 or len(found) >= most or time.monotonic() - began > seconds:
                 return
             showing, enabled, sensitive, editable = self._has(node, SHOWING, ENABLED, SENSITIVE, EDITABLE)
-            if not showing and depth:
+            if not showing and depth and not (everything and scrolled):  # elsewhere it is hidden, like a menu that is closed
                 return
             role, name = self._text(self.a.atspi_accessible_get_role_name(node, None)), self.name(node)
-            said = self.content(node) if role in TEXTS or (role == "label" and not name) else ""
+            scrolled = scrolled or role in SCROLLS
+            said = self.content(node, length) if role in TEXTS or (role == "label" and not name) else ""
             if role not in LAYOUT and (name or said or editable):
                 box = self.box(node)
-                if box is not None:
+                if box is not None or everything:
                     states = [word for state, word in SAID.items() if self._has(node, state)[0]] + ([] if enabled or sensitive else ["disabled"])
                     found.append({"ref": self._ref(node, role), "role": role, "name": name, "text": said if said != name else "", "states": states, "box": box})
             for child in self._children(node):
-                walk(child, depth + 1)
+                walk(child, depth + 1, scrolled)
 
         for one in named:
             walk(one, 0)
-        return found
+        return tidy(found)
 
     def _ref(self, node: int, role: str) -> str:
         """The same element keeps its ref."""

@@ -11,7 +11,7 @@ import struct
 import time
 from ctypes import wintypes as w
 
-from .elements import MAX
+from .elements import MAX, MAX_ALL, tidy
 
 PTR = c.c_void_p
 NAMES = ("button", "calendar", "check box", "combo box", "edit", "link", "image", "list item", "list", "menu", "menu bar", "menu item", "progress bar", "radio button",
@@ -73,20 +73,23 @@ class Elements:
         self._places: list[tuple[str, tuple, set]] = []  # of the last look: ref, box, what it is good for: press, scroll, type
         self._read: set[int] = set()  # windows that have told something
 
-    def look(self, window) -> list[dict]:
-        """[{"ref", "role", "name", "text", "states", "box"}] of what the window shows. Empty if the program does not tell."""
+    def look(self, window, everything: bool = False) -> list[dict]:
+        """[{"ref", "role", "name", "text", "states", "box"}] of what the window shows. Empty if the program does not tell.
+        everything: also what is scrolled out of sight."""
         end = time.monotonic() + (0 if window.id in self._read else 3)
         while True:  # Chromium begins to tell about its page when it is asked for the first time
-            found, whole = self._look(window)
+            found, whole = self._look(window, everything)
             if whole or time.monotonic() >= end:
                 self._read.add(window.id)
-                return found
+                return tidy(found)
             time.sleep(0.2)
 
-    def _look(self, window) -> tuple[list[dict], bool]:
+    def _look(self, window, everything: bool) -> tuple[list[dict], bool]:
         top = _get(self.a, 6, window.id, types=(w.HWND,))
         many = top and _get(top, 8, 4, self._controls, self._wanted, types=(c.c_int, PTR, PTR))  # 4: all below it
-        self._places, found, page = [], [], False
+        places, found, page = [], [], False
+        if not everything:  # what cannot be seen is not what lies at a place
+            self._places = places
         if not many:
             return [], True
         browser = self._of(top, 30).startswith("Chrome_")  # its class
@@ -102,18 +105,18 @@ class Elements:
             name, value = self._of(e, 55), "" if self._value(e, PASSWORD) else self._value(e, VALUE) or ""
             field = role == "edit" or role in ("group", "custom") and name and self._value(e, CAN_FOCUS)  # rich text of a page is a group
             uses = {use for use, has in (("scroll", self._value(e, SCROLLS)), ("type", field), ("press", role in PRESSED or self._value(e, INVOKE))) if has}
-            seen = box[2] > 0 and box[3] > 0 and not self._value(e, AWAY) and left <= x < left + width and top_ <= y < top_ + height
+            seen = everything or box[2] > 0 and box[3] > 0 and not self._value(e, AWAY) and left <= x < left + width and top_ <= y < top_ + height
             shown = field or role not in LAYOUT and (name or value)
-            if not seen or len(found) >= MAX or not (shown or uses):
+            if not seen or len(found) >= (MAX_ALL if everything else MAX) or not (shown or uses):
                 _call(e, 2)
                 continue
             ref = self._ref(e, role)
-            self._places.append((ref, box, uses))
+            places.append((ref, box, uses))
             if not shown:
                 continue  # only to scroll it
             states = [word for of, on, word in ((TOGGLED, 1, "checked"), (EXPANDED, 1, "expanded"), (FOCUS, True, "focused"), (SELECTED, True, "selected"), (ENABLED, False, "disabled"))
                       if self._value(e, of) == on]
-            found.append({"ref": ref, "role": role, "name": name, "text": value[:300] if value != name else "", "states": states, "box": box})
+            found.append({"ref": ref, "role": role, "name": name, "text": value[:5000 if everything else 300] if value != name else "", "states": states, "box": box})
         _call(many, 2)
         _call(top, 2)
         return found, page or not browser

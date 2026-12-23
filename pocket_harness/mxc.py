@@ -4,6 +4,7 @@ is writable outside the project. Keep the executor requests out of both."""
 import base64
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -15,6 +16,13 @@ from .sandbox import InterruptibleRunner, SandboxError
 from .shell import kill_tree, spawn_shell
 
 EXECUTABLE = "wxc-exec.exe"
+MAX_LENT = 100_000_000  # bytes of one folder
+# what models write out of habit. PowerShell takes /dev/null for a file, and the whole command fails
+_NOWHERE = re.compile(r"(?<![\w'\"])([12]|&)?>{1,2}\s*/dev/null(?![\w/])")
+_NOT_HERE = re.compile(r"CommandNotFoundException|is not recognized as the name of a cmdlet|InvalidEndOfLine|is not a valid statement separator|"
+                       r"不是此版本中的有效语句分隔符|项识别为 cmdlet|NamedParameterNotFound|MissingEndCurlyBrace|RedirectionNotSupported")
+POSIX_HINT = ("\n[Commands in the sandbox are Windows PowerShell 5.1, not bash: ; and not &&, 2>$null, Select-Object -First 20 for head, Select-String for grep, "
+              "Get-Command for which, Get-ChildItem -Force for ls -la. Bash works only with outside_sandbox=true. To read or search files take read_file, grep and glob.]")
 
 
 def _clean_path(path: Path | str) -> Path:
@@ -64,6 +72,24 @@ def find_mxc(workspace: str) -> str | None:
             continue
         return str(resolved)
     return None
+
+
+def _copy(source: Path, target: Path) -> None:
+    """What is new or changed there. No links: they could lead to what is closed."""
+    left = MAX_LENT
+    for folder, folders, files in os.walk(os.path.realpath(source)):
+        folders[:] = [f for f in folders if os.path.realpath(Path(folder, f)) == str(Path(folder, f))]  # nor junctions
+        to = target / Path(folder).relative_to(os.path.realpath(source))
+        to.mkdir(parents=True, exist_ok=True)
+        for name in files:
+            file, copy = Path(folder, name), to / name
+            if file.is_symlink():
+                continue
+            found = file.stat()
+            if (left := left - found.st_size) < 0:
+                return
+            if not copy.exists() or (copy.stat().st_size, int(copy.stat().st_mtime)) != (found.st_size, int(found.st_mtime)):
+                shutil.copy2(file, copy)
 
 
 def _python_home(scripts: Path) -> Path | None:
@@ -128,6 +154,35 @@ class MxcSandbox(LocalSandbox):
             if not root.is_relative_to(project):
                 self.tools.add(str(root))
 
+    def explain(self, output: str) -> str:
+        """For a command that has failed: what the model has to know."""
+        return POSIX_HINT if _NOT_HERE.search(output) else ""
+
+    def _lend(self, command: str, private: Path) -> str:
+        """The command, with copies of the files it may read and cannot: uploads, pictures, skills and plugins lie in ~/.minicoder, which is
+        closed as a whole. Copies, and not a hole in that: what a refusal and a permission for a place in it do together is up to Windows.
+        They get the same place below the private home, so ~ and $env:USERPROFILE find them too."""
+        home = Path.home()
+        for place in self.readable:
+            real = Path(os.path.realpath(os.path.expanduser(place)))
+            if not real.is_dir() or not real.is_relative_to(os.path.realpath(home)):
+                continue
+            below = real.relative_to(os.path.realpath(home))
+            spelled = re.compile(r"[\\/]+".join(map(re.escape, re.split(r"[\\/]+", str(home / below)))), re.IGNORECASE)
+            named = re.search(r"[\\/]".join(map(re.escape, below.parts)), command, re.IGNORECASE)
+            files = [f for f in real.iterdir() if f.is_file() and f.name in command]
+            if not named and not files:
+                continue
+            target = private / below
+            if named:
+                _copy(real, target)
+            else:  # only by its name, as the model reads it in a result
+                target.mkdir(parents=True, exist_ok=True)
+                for file in files:
+                    shutil.copy2(file, target)
+            command = spelled.sub(lambda _, to=target: str(to), command)
+        return command
+
     def request(self, command, cwd, timeout):
         if self._tmp is None:
             raise SandboxError("MXC is not running")
@@ -139,6 +194,7 @@ class MxcSandbox(LocalSandbox):
         private.mkdir(exist_ok=True)
         if private.resolve() != private or Path(self._tmp).is_relative_to(self.workspace):
             raise SandboxError("MXC requires a private temporary directory outside the workspace")
+        command = self._lend(_NOWHERE.sub(lambda m: f"{'*' if m[1] == '&' else m[1] or ''}>$null", command), private)
         system = Path(os.environ["SystemRoot"]) / "System32"
         shell = system / "WindowsPowerShell" / "v1.0" / "powershell.exe"
         script = ("[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"

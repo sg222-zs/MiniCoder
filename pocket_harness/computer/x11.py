@@ -16,6 +16,7 @@ disabled, the X server itself crashed, and with it goes everything that is open.
 import ctypes as c
 import fcntl
 import os
+import shutil
 import subprocess
 import time
 from contextlib import contextmanager
@@ -26,9 +27,11 @@ from . import ComputerError
 from .pictures import Sight, Window
 
 ENVIRONMENT = {
+    "ACCESSIBILITY_ENABLED": "1",  # for Chrome and Electron, see start()
     "GDK_CORE_DEVICE_EVENTS": "1", "QT_XCB_NO_XI2": "1",  # with these GTK 3, and the wheel in Qt, take sent events
     "DESKTOP_STARTUP_ID": "pocket-harness_TIME1",  # started long ago: so the window manager leaves the keyboard to the user's window
 }
+_HANDLERS: list = []
 UNICODE = 0x1000000  # + the character: a key symbol for each
 KEYS = {
     "ctrl": "Control_L", "control": "Control_L", "alt": "Alt_L", "shift": "Shift_L", "super": "Super_L", "meta": "Super_L", "win": "Super_L",
@@ -110,6 +113,7 @@ class Desktop(Sight):
             "XCompositeRedirectWindow": (None, _D, _W, _I), "XCompositeNameWindowPixmap": (_W, _D, _W)})
         self._failed = 0
         self._handler = c.CFUNCTYPE(c_int, c_void_p, _P(_Error))(self._on_error)  # Xlib's own one ends the process
+        _HANDLERS.append(self._handler)  # X calls the latest one also when its Desktop is gone
         self.x.XSetErrorHandler(c.cast(self._handler, c_void_p))
         self.display = self.x.XOpenDisplay(None)
         if not self.display:
@@ -308,7 +312,12 @@ class Desktop(Sight):
             time.sleep(0.03)
 
     def start(self, entry: dict) -> None:
-        subprocess.Popen(entry["command"], start_new_session=True, cwd=Path.home(), env={**os.environ, **ENVIRONMENT}, stdin=subprocess.DEVNULL,
+        """Chrome and Electron tell what is in their windows only if they are asked to when they start. Never switch it on for the whole
+        desktop (org.a11y.Status): the user's own programs would become slower, and the setting stays."""
+        command = entry["command"]
+        if is_chromium(command[0]):
+            command = [command[0], "--force-renderer-accessibility", *command[1:]]
+        subprocess.Popen(command, start_new_session=True, cwd=Path.home(), env={**os.environ, **ENVIRONMENT}, stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def keeps_front(self) -> bool:
@@ -645,6 +654,13 @@ class Desktop(Sight):
 def spare_keys(symbols: dict[int, list[int]]) -> list[int]:
     """Never one that means something to the user: the keys for volume and media have symbols above those of Unicode."""
     return [k for k in sorted(symbols, reverse=True) if not any(on := symbols[k]) or (UNICODE < on[0] <= UNICODE + 0x10FFFF and set(on) <= {on[0], 0})]
+
+
+def is_chromium(program: str) -> bool:
+    """Is it Chrome, or made with Electron? By a file that lies next to all of them."""
+    found = shutil.which(program)
+    folder = Path(found).resolve().parent if found else None
+    return folder is not None and any((place / "chrome_100_percent.pak").is_file() for place in (folder, folder.parent))
 
 
 def _program(pid: int) -> str:
