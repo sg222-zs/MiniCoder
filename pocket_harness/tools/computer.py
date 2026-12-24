@@ -32,7 +32,9 @@ MAX_TEXT = 5_000
 MAX_WAIT = 120  # seconds
 MAX_STEPS = 20
 OTHER_NAMES = {"from_x": "x", "from_y": "y", "start_x": "x", "start_y": "y", "end_x": "to_x", "end_y": "to_y",
-               "key": "text", "keys": "text", "seconds": "count", "duration": "count"}  # what models also call them
+               "key": "text", "keys": "text", "seconds": "count", "duration": "count", "from_ref": "ref", "start_ref": "ref"}  # what models also call them
+OTHER_ACTIONS = {"press_key": "key", "press": "key", "keypress": "key", "hotkey": "key", "left_click": "click", "tap": "click", "type_text": "type", "input": "type",
+                 "fill": "type", "move": "hover", "mouse_move": "hover", "left_click_drag": "drag"}  # not for open and apps: permissions.py goes by those names
 # Who can type here can run anything, or read what must stay secret. They ask every time. The Explorer of Windows is one: its address bar takes commands
 SENSITIVE = ("terminal", "xterm", "urxvt", "konsole", "kitty", "alacritty", "wezterm", "ghostty", "tilix", "terminator", "guake", "tilda", "yakuake",
              "ptyxis", "console", "conhost", "openconsole", "cmd", "powershell", "pwsh", "windowsterminal", "regedit", "taskmgr", "mmc", "applicationframehost",
@@ -190,7 +192,7 @@ class ComputerTool(Tool):
         "click: text or ref if the element has a name, else x,y, from 0 to 1000 across and down the whole window: point at the middle of it directly, do not work it out from pixels. "
         "A pink ring shows where a click went. type: to fill a field give field, ref or x,y with it, no click before: it replaces what is there; without, it types where the cursor is. "
         "submit=true presses Return after it: a message is written and sent in one step. key: ctrl+s, Return; several with spaces. scroll: direction and count. "
-        "drag: x,y to to_x,to_y, also for sliders. hover: for menus that open under the pointer. "
+        "drag: x,y or ref to to_x,to_y, also for sliders. hover: for menus that open under the pointer. "
         "wait: until the window has changed and is still again, count: at most so many seconds. Better give wait with the action itself, so a question to a chat and its answer are "
         "one call: type with submit=true, wait=60. For work that takes longer, action=wait with ref: until this is gone, like the button that stops an answer; or with text: until "
         "the window says it. read: all text of the window without a picture, also what is scrolled out of sight, like a long answer, in one call; with text only the lines that "
@@ -225,6 +227,7 @@ class ComputerTool(Tool):
         try:
             if action == "screenshot":  # what other tools of this kind call it
                 action = "look" if isinstance(window, int) else "apps"
+            action = OTHER_ACTIONS.get(action, action)
             if action == "apps":
                 return self._apps()
             if action == "open":
@@ -274,7 +277,7 @@ class ComputerTool(Tool):
         if not isinstance(steps, list) or not steps or len(steps) > MAX_STEPS or not all(isinstance(s, dict) for s in steps):
             raise ComputerError(f'steps needs a list of 1 to {MAX_STEPS} actions, like {{"action": "click", "ref": "e7"}}')
         plan = []
-        for n, step in enumerate(steps, 1):
+        for n, step in enumerate(({**s, "action": OTHER_ACTIONS.get(str(s.get("action")), s.get("action"))} for s in steps), 1):
             if step.get("action") in ("look", "read", "screenshot") and len(steps) > 1:
                 continue  # the window is shown at the end, and what it says in between is told as well
             given = {k: v for k, v in self._named(step).items() if k not in ("action", "window", "takeover")}
@@ -299,8 +302,8 @@ class ComputerTool(Tool):
         named = action in ("click", "hover") and not (given.get("ref") or has_place)
         if named and not text.strip():
             raise ComputerError(f"{action} needs a ref, x and y, or text: the name of the element")
-        if action == "drag" and not (has_place and isinstance(given.get("to_x"), int) and isinstance(given.get("to_y"), int)):
-            raise ComputerError("drag needs x, y, to_x and to_y")
+        if action == "drag" and not ((has_place or given.get("ref")) and isinstance(given.get("to_x"), int) and isinstance(given.get("to_y"), int)):
+            raise ComputerError("drag needs x and y or a ref, and to_x and to_y")
         if action in ("type", "key") and not text:
             raise ComputerError(f"{action} needs text")
         if len(text) > MAX_TEXT:

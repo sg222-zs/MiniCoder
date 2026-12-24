@@ -26,7 +26,7 @@ from collections import deque
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from ..shell import kill_tree, spawn_shell
+from ..shell import kill_tree, read_text, spawn_shell
 from .chrome import BrowserError
 
 FILES = (".minicoder/launch.json", ".claude/launch.json")
@@ -49,6 +49,7 @@ class Server:
     def __init__(self, command: str, cwd: str, port: int | None, env: dict[str, str]):
         self.command, self.cwd, self.port = command, cwd, port
         self.asked, self.instead_of = command, None  # before it got another port, see elsewhere()
+        self.replaced: str | None = None  # the address of the one before, which had to end for this one
         self.url: str | None = None
         self.stopped = False  # by us
         self.lines: deque[str] = deque(maxlen=MAX_LOG)
@@ -78,7 +79,7 @@ class Server:
     def _read(self) -> None:
         with contextlib.suppress(OSError, ValueError):
             for raw in self._process.stdout:
-                line = _ANSI.sub("", raw.decode("utf-8", "replace")).rstrip()
+                line = _ANSI.sub("", read_text(raw)).rstrip()
                 self.lines.append(line[:2000])
                 if self.url is None and (found := _ADDRESS.search(line)):
                     self.url = re.sub(r"//(0\.0\.0\.0|\[::\])", "//localhost", found[0]).rstrip(".,;")
@@ -224,13 +225,14 @@ class Servers:
         with self._lock:
             old = self._servers.get(owner)
             if old is None or not old.running or (old.asked, old.cwd) != (command, cwd):
+                ended = old.url if old is not None and old.running and old.asked != command else None
                 if old is not None:
                     old.stop()
                 asked, taken = command, None
                 if move:
                     command, port, taken = elsewhere(command, port)
                 old = self._servers[owner] = Server(command, cwd, port, env or {})
-                old.asked, old.instead_of = asked, taken
+                old.asked, old.instead_of, old.replaced = asked, taken, ended
                 threading.Thread(target=self._mourn, args=(old,), daemon=True).start()
         self._changed()
         try:

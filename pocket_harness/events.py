@@ -10,7 +10,9 @@ that as plain dicts (see docs/mini桌面版方案.md section 4):
                      that the model was given before its first reply
     message_added    id, text, attachments: a message that the user sent while the turn ran has joined it
     text_delta       text
-    reasoning_delta  text
+    reasoning_delta  text. late: the reply had begun already, but this belongs to the thinking before it
+    call_delta       name, about (a file, an address, or ""), chars: the model is writing this call. Only for the
+                     moment: it is in no record, and tool_started comes when the call is complete
     tool_started     call_id, name, arguments
     tool_finished    call_id, name, status, result, duration_ms, and attachments: pictures it opened
     usage            one per model reply: token totals, how full the context is, the

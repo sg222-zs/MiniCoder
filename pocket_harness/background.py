@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .notes import is_note
+from .shell import read_text
 
 DEFAULT_TIMEOUT = 600
 MAX_RUNNING = 4
@@ -69,10 +70,10 @@ def read_log(path: Path, head: int = NOTICE_HEAD, tail: int = NOTICE_TAIL) -> st
         size = path.stat().st_size
         with path.open("rb") as f:
             if size <= head + tail:
-                return f.read().decode("utf-8", "replace").strip()
-            first = f.read(head).decode("utf-8", "replace")
+                return read_text(f.read()).strip()
+            first = read_text(f.read(head), cut="end")
             f.seek(size - tail)
-            last = f.read().decode("utf-8", "replace")
+            last = read_text(f.read(), cut="begin")
     except OSError as e:
         return f"(log unreadable: {e})"
     return f"{first.strip()}\n\n... truncated ({size} bytes total) ...\n\n{last.strip()}"

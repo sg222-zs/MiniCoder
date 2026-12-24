@@ -290,7 +290,10 @@ class Computer:
             elif action == "hover":
                 d.hover(target, *(self._place(target, ref) if ref else self._point(target, x, y)) or (0, 0))
             elif action == "drag":
-                d.drag(target, self._point(target, x, y), self._point(target, to_x, to_y))
+                start = self._place(target, ref) if ref else self._point(target, x, y)
+                if start is None:
+                    raise ComputerError(f"{ref} is not in sight: scroll to it first")
+                d.drag(target, start, self._point(target, to_x, to_y))
 
     def _by_events(self, window) -> bool:
         """On Linux Chrome takes sent events in the background, and pages know what to do with a real click: many menus open only then. On
@@ -426,7 +429,8 @@ def serve() -> None:
         except ComputerError as e:
             answer = {"error": str(e)}
         except Exception as e:  # noqa: BLE001 -- the answer has to come, whatever it is
-            answer = {"error": f"{type(e).__name__}: {e}"}
+            answer = {"error": f"{type(e).__name__}: {e}. This is a fault of the tool. What you asked for may have been done all the same: "
+                               "see with action=look before you do it again"}
         print(json.dumps(answer), file=answers, flush=True)
     if computer is not None:
         computer.desktop.park()

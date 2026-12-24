@@ -141,7 +141,7 @@ def programs() -> Iterator[tuple[dict, set[str]]]:
 
 def find_program(name: str) -> dict:
     """The entry of the menu with this name, file or command."""
-    wanted, near, all_names = name.strip().casefold(), {}, set()
+    wanted, near, all_names = re.sub(r"\s*\(also .*\)$", "", name.strip()).casefold(), {}, set()  # as action=apps lists it
     for found, names in programs():
         if wanted in names:
             return found

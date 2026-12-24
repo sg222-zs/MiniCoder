@@ -21,6 +21,7 @@ from typing import ClassVar
 from ..attachments import ToolResult, failed
 from ..outputs import fit
 from ..sandbox import HostRunner, Runner, SandboxError
+from ..shell import read_text
 from .base import Tool
 
 # Track cwd across commands (Claude Code does this too). Thread-local, so that
@@ -51,7 +52,7 @@ OUTSIDE_PARAMETER = {
 _BOUNDARY_SIGNS = re.compile(
     r"Read-only file system|EROFS|Operation not permitted|Permission denied|Network is unreachable|resolve host|"
     r"name resolution|nodename nor servname|EAI_AGAIN|ENOTFOUND|Cannot connect to the Docker daemon|"
-    r"Access is denied|UnauthorizedAccessException|访问被拒绝|Errno 11001|getaddrinfo failed|"
+    r"Access is denied|WinError 5\]|WinError 10013|UnauthorizedAccessException|访问被拒绝|Errno 11001|getaddrinfo failed|"
     r"No such host is known|NewConnectionError|NameResolutionError|Failed to establish a new connection",
     re.IGNORECASE,
 )
@@ -166,8 +167,8 @@ class BashTool(Tool):
         # track cd commands so next command runs in the right place
         if returncode == 0:
             _update_cwd(command, cwd)
-        if "#< CLIXML" in out:
-            out = _decode_clixml(out)
+        if getattr(runner, "name", "") == "MXC":
+            out = _from_powershell(out)
         # a pipe hides the exit code: `pip install x | tail` succeeds
         sandbox_blocked = (
             self.outside is not None
@@ -187,6 +188,10 @@ class BashTool(Tool):
             out += getattr(runner, "explain", lambda _: "")(out)
         if runner is self.runner and (hidden := getattr(runner, "hides", lambda _: [])(command)):
             out += f"\n[The sandbox hides {', '.join(hidden)} from commands: that something is missing or empty there says nothing.]"
+        if getattr(runner, "ends_all", False) and _LEFT.search(_QUOTED.sub("", command)) and not re.search(r"\bwait\b", command):
+            instead = "run_in_background=true" if "run_in_background" in self.parameters["properties"] else "the foreground with a timeout that is long enough"
+            out += (f"\n[What a command starts with & ends together with the command here, also with nohup or setsid. Use {instead}, "
+                    "or preview_server for a server.]")
         if returncode != 0:  # stays last: saved conversations are judged by it, see events.py
             out += f"\n[exit code: {returncode}]"
         if len(out) > 15_000:
@@ -200,16 +205,29 @@ class BashTool(Tool):
             error_kind="sandbox" if returncode != 0 and sandbox_blocked else None,
         )
 
+_QUOTED = re.compile(r"'[^']*'|\"[^\"]*\"|<<-?\s*['\"]?(\w+)['\"]?.*?^\s*\1\s*$", re.DOTALL | re.MULTILINE)
+_HERE_DOCUMENT = re.compile(r"<<-?\s*['\"]?(\w+)['\"]?(?P<rest>[^\n]*)\n.*?^\s*\1[ \t]*$", re.DOTALL | re.MULTILINE)
+_LEFT = re.compile(r"(?<![&>|<\\])&(?![&>])")  # a job in the background, not && or 2>&1
+
 MOST = 8 << 20  # bytes of a log that are read, half from its beginning and half from its end
 
-_CLIXML_BLOCK = re.compile(r"#< CLIXML\r?\n?<Objs\b[^>]*>.*?</Objs>", re.DOTALL)
+_CLIXML_BLOCK = re.compile(r"<Objs\b[^>]*schemas\.microsoft\.com/powershell[^>]*>.*?</Objs>", re.DOTALL)
+# around the first line that a program writes to stderr, if the command joins that with stdout (2>&1): it is no error of PowerShell
+_NATIVE_ERROR = re.compile(r"^[^\n:]+ : (.*)\n(?:(?!.*FullyQualifiedErrorId).*\n){2,7}\s+\+ FullyQualifiedErrorId : NativeCommandError[ ]*(?:\n[ ]*(?=\n|\Z))?", re.MULTILINE)
 _NO_WORDS = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|[\W\d_]+")
 _COLORS = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _CLIXML_ESC = re.compile(r"_x([0-9A-Fa-f]{4})_")
 
 
+def _from_powershell(text: str) -> str:
+    """What PowerShell makes of errors, as plain text. The words of the program may stand between the mark and the block."""
+    if "#< CLIXML" in text:
+        text = _decode_clixml(re.sub(r"#< CLIXML\r?\n?", "", text))
+    return _NATIVE_ERROR.sub(r"\1", text) if "NativeCommandError" in text else text
+
+
 def _decode_clixml(text: str) -> str:
-    """Turn PowerShell -EncodedCommand CLIXML stderr blocks into plain text."""
+    """PowerShell -EncodedCommand writes its errors as CLIXML blocks."""
     def replace(match: re.Match[str]) -> str:
         raw = match.group(0)
         start = raw.find("<Objs")
@@ -233,13 +251,14 @@ def _read(log) -> str:
     try:
         size = os.path.getsize(log)
         with open(log, "rb") as f:
-            data = f.read(MOST)
-            if size > MOST:  # what matters is mostly at the end: the summary of a test run, the error of a build
+            if size <= MOST:
+                text = read_text(f.read(MOST))
+            else:  # what matters is mostly at the end: the summary of a test run, the error of a build
+                text = read_text(f.read(MOST // 2), cut="end")
                 f.seek(size - MOST // 2)
-                data = data[:MOST // 2] + f"\n\n... {size - MOST} bytes left out ...\n\n".encode() + f.read(MOST // 2)
+                text += f"\n\n... {size - MOST} bytes left out ...\n\n" + read_text(f.read(MOST // 2), cut="begin")
     except OSError as e:
         return f"(output unreadable: {e})"
-    text = data.decode("utf-8", "replace").replace("\r\n", "\n")
     return "\n".join(map(_last_frame, text.split("\n"))) if "\r" in text else text
 
 
@@ -278,10 +297,12 @@ def _split_words(statement: str) -> list[str]:
 
 
 def _split_statements(command: str) -> list[list[str]]:
-    """Split a shell command into per-statement word lists on `&&` and `;`,
-    honoring quotes. Words come back dequoted, so `cd "my dir"` arrives as
+    """Split a shell command into per-statement word lists on `&&`, `;` and the
+    ends of lines, honoring quotes. What follows `||` only runs if something failed, so
+    it is left out. Words come back dequoted, so `cd "my dir"` arrives as
     ["cd", "my dir"] and a separator inside quotes never splits."""
     statements: list[str] = []
+    spare = False  # after ||
     quote: str | None = None
     start = 0
     i = 0
@@ -293,17 +314,18 @@ def _split_statements(command: str) -> list[list[str]]:
         elif ch in ("'", '"'):
             quote = ch
         else:
-            is_and = command[i : i + 2] == "&&"
-            if ch == ";" or is_and:
+            two = command[i : i + 2] in ("&&", "||")
+            if ch in ";\n" or two:
                 statement = command[start:i]
-                if statement.strip():
+                if statement.strip() and not spare:
                     statements.append(statement)
-                i += 2 if is_and else 1
+                spare = ch == "|"
+                i += 2 if two else 1
                 start = i
                 continue
         i += 1
     tail = command[start:]
-    if tail.strip():
+    if tail.strip() and not spare:
         statements.append(tail)
     return [_split_words(statement) for statement in statements]
 
@@ -314,7 +336,7 @@ def _update_cwd(command: str, current_cwd: str):
     # previous cd landed in (not the original cwd) so `cd a && cd b` ends in a/b.
     # a parenthesized group is a subshell — `( cd a )` never changes this shell's
     # cwd, so scrub those before scanning; a bare `cd` goes home.
-    scrubbed = re.sub(r"\([^()]*\)", " ", command)
+    scrubbed = re.sub(r"\([^()]*\)", " ", _HERE_DOCUMENT.sub(lambda m: m["rest"], command))
     running = current_cwd
     changed = False
     for words in _split_statements(scrubbed):

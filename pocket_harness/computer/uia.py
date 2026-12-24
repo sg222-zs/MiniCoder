@@ -47,6 +47,11 @@ def _get(thing, index: int, *arguments, types=(), result=PTR):
     return None if failed or (result is PTR and not value.value) else value
 
 
+def _number(thing, index: int) -> int:
+    found = _get(thing, index, result=c.c_int)
+    return 0 if found is None else found.value
+
+
 class Elements:
     """Raises OSError if there is no UI Automation."""
 
@@ -94,11 +99,15 @@ class Elements:
             return [], True
         browser = self._of(top, 30).startswith("Chrome_")  # its class
         left, top_, width, height = window.box
-        for i in range(_get(many, 3, result=c.c_int).value):
+        for i in range(_number(many, 3)):
             e = _get(many, 4, i, types=(c.c_int,))
-            kind = _get(e, 53, result=c.c_int).value - 50000
-            role = NAMES[kind] if 0 <= kind < len(NAMES) else "custom"
-            r = _get(e, 75, result=w.RECT)
+            if e is None:
+                continue
+            kind, r = _get(e, 53, result=c.c_int), _get(e, 75, result=w.RECT)
+            if kind is None or r is None:  # it is gone already: a page makes its elements anew after a click
+                _call(e, 2)
+                continue
+            role = NAMES[kind.value - 50000] if 0 <= kind.value - 50000 < len(NAMES) else "custom"
             box = (r.left, r.top, r.right - r.left, r.bottom - r.top)
             x, y = box[0] + box[2] // 2, box[1] + box[3] // 2
             page |= role == "document"
@@ -219,7 +228,7 @@ class Elements:
         wanted = self._of(everything, 12, 100)
         for _ in range(10):  # a page does it a little later, or not at all
             parts = _get(pattern, 5)
-            if parts and _get(parts, 3, result=c.c_int).value and self._of(_get(parts, 4, 0, types=(c.c_int,)), 12, 100) == wanted:
+            if parts and _number(parts, 3) and (first := _get(parts, 4, 0, types=(c.c_int,))) and self._of(first, 12, 100) == wanted:
                 return True
             time.sleep(0.02)
         return False

@@ -213,7 +213,7 @@ class Browser:
             if shelf is not None:
                 shelf.ended = None  # if it does not start again, that is an error
             server = self.servers.start(owner, **arguments, move=True)
-            return {**server.state(), "log": server.tail(15), "instead_of": server.instead_of}
+            return {**server.state(), "log": server.tail(15), "instead_of": server.instead_of, "replaced": server.replaced}
         if method == "stop":
             server = self.servers.get(owner)
             if shelf is not None and server is not None and server.running and server.url:

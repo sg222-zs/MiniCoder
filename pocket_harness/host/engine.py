@@ -440,6 +440,8 @@ def coalesce(events: list[dict]) -> list[dict]:
         group = list(group)
         if kind in DELTAS:
             merged.append({**group[-1], "text": "".join(e["text"] for e in group)})
+        elif kind == "call_delta":
+            merged.append(group[-1])
         else:
             merged += group
     return merged
@@ -576,7 +578,7 @@ def save_history(session_id: str, turn: list[dict]) -> None:
     try:
         LOG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
         with (LOG_DIR / f"{session_id}.jsonl").open("a", encoding="utf-8", errors="replace") as f:
-            for event in coalesce([e for e in turn if not e["type"].startswith("side_")]):  # those are not part of the conversation
+            for event in coalesce([e for e in turn if not e["type"].startswith("side_") and e["type"] != "call_delta"]):  # those are not part of the conversation
                 f.write(json.dumps(event, ensure_ascii=False) + "\n")
     except OSError:
         pass  # the session file still has the conversation; only details are lost

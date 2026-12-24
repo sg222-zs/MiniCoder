@@ -4,12 +4,16 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
 const LAG = 0.5; // seconds: longer than most of the pauses, and than it takes to write the address of a link
+// Services often send a letter or two, and then nothing for a second. Until so much is there, or so many seconds have
+// passed, nothing is shown: of nine recorded replies, eight stopped in sight before, for 3.7 s together, and none after.
+// SETTLED is also what the last line of a turn goes by, see ThinkingStatus
+export const ENOUGH = 70, SETTLED = 1;
 const EASE = 0.2; // seconds until the pace has followed a change
 const SLOWEST = 25; // characters a second, or the last few would take forever
 const DRAW = 30; // ms between two drawings. More of them cannot be told apart, and cost as much again
 
-// Nobody sees the address of a link. Counted like words, a long one makes the text stand still
-const ADDRESS = /(?<=\])\([^()\s]*(?:\)|$)/g;
+// Nobody sees the address of a link, nor the line below the head of a table. Counted like words, a long one makes the text stand still
+const ADDRESS = /(?<=\])\([^()\s]*(?:\)|$)|\n[ \t]*\|[ \t:|-]*(?=\n|$)/g;
 
 /** How many characters of a Markdown text the reader sees come */
 export const visible = (text: string): number => [...text.matchAll(ADDRESS)].reduce((n, m) => n - m[0].length, text.length);
@@ -39,6 +43,7 @@ const still = () => document.hidden || matchMedia("(prefers-reduced-motion: redu
 export function useSmooth(text: string, live: boolean): string {
   const pace = useRef<Pace>(null!), length = useMemo(() => visible(text), [text]);
   pace.current ??= { at: live && text.length < 200 && !still() ? 0 : length, speed: 0 };
+  const born = useRef(0);
   const now = useRef({ length, live });
   now.current = { length, live };
   const [shown, setShown] = useState(Math.floor(pace.current.at));
@@ -49,9 +54,12 @@ export function useSmooth(text: string, live: boolean): string {
   useEffect(() => {
     if (!behind) return;
     let last = performance.now(), frame = 0;
+    born.current ||= last;
     const step = () => {
       const time = performance.now(), { length, live } = now.current;
-      if (time - last >= DRAW || still()) {
+      const early = live && pace.current.at === 0 && length < ENOUGH && time - born.current < SETTLED * 1000 && !still();
+      if (early) last = time;
+      else if (time - last >= DRAW || still()) {
         pace.current = still() ? { at: length, speed: 0 } : advance({ ...pace.current, at: Math.min(pace.current.at, length) }, length, (time - last) / 1000, !live);
         last = time;
         setShown(Math.floor(pace.current.at));

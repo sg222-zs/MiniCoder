@@ -52,7 +52,11 @@ class ReadFileTool(Tool):
 
             if self._images is not None and (image := open_image(p, self._images)) is not None:
                 return ToolResult(f"[Image: {image['name']}]", [image])
-            text = p.read_text(encoding="utf-8", errors="replace")
+            data = p.read_bytes()
+            wide = data[:2] in (b"\xff\xfe", b"\xfe\xff")  # UTF-16, what > writes in PowerShell 5.1
+            if not wide and b"\0" in data[:8192]:
+                return f"Error: {file_path} is no text but a binary file of {len(data):,} bytes. Use a program that knows its format"
+            text = data.decode("utf-16" if wide else "utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
             saw(p)
             lines = text.splitlines()
             total = len(lines)
@@ -70,6 +74,8 @@ class ReadFileTool(Tool):
             end = start + len(numbered)
             if total > end:
                 result += f"\n... ({total} lines total, showing {start+1}-{end}. Go on with offset={end+1})"
+            if wide:
+                result += "\n(This file is in UTF-16. edit_file and write_file write UTF-8: to change it, convert it first, or use a command)"
             return result or "(empty file)"
         except Exception as e:  # noqa: BLE001
             # boundary: the agent gets an error string, not a traceback

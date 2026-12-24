@@ -121,6 +121,8 @@ export interface Session {
   focus: string;
   /** transient upstream retry currently in progress, cleared as soon as output resumes */
   retry: LlmRetry | null;
+  /** the call that the model is writing: a long file takes a minute */
+  writing: { name: string; about: string; chars: number } | null;
   /** commands in the background */
   tasks: Task[];
   /** every command it has run, the oldest first, and every sub-agent */
@@ -142,7 +144,7 @@ export function begin(message: Extract<HostMessage, { type: "reset" }>): Session
   return {
     id: message.session_id, stream: message.stream, after: 0, cwd: message.cwd, project: message.project,
     up: false, running: false, compacting: false, stopped: null, unfinished: null, mcp: [], skills: null, mode: "review", model: "", effort: null, plan: false, planned: false,
-    sandbox: null, sandboxProblem: "", usage: null, turns: [], approvals: [], questions: [], followup: null, todos: [], focus: "", retry: null, tasks: [], asides: [], names: {},
+    sandbox: null, sandboxProblem: "", usage: null, turns: [], approvals: [], questions: [], followup: null, todos: [], focus: "", retry: null, writing: null, tasks: [], asides: [], names: {},
     commands: [], subagents: [], board: [], members: [], executor: null, engine: 0,
   };
 }
@@ -160,8 +162,12 @@ export function reduce(session: Session, events: SessionEvent[]): Session {
   return s;
 }
 
+/** after these the call that was being written is there, or will not come */
+const WRITTEN = new Set<SessionEvent["type"]>(["text_delta", "reasoning_delta", "tool_started", "usage", "llm_retry", "turn_started", "turn_finished", "ready", "engine_stopped"]);
+
 /** s, its list of turns and the last turn are ours to change; everything else is replaced */
 function apply(s: Session, e: SessionEvent): void {
+  if (s.writing && WRITTEN.has(e.type)) s.writing = null;
   switch (e.type) {
     case "pins_changed":
       s.pins = e.pins;
@@ -223,6 +229,10 @@ function apply(s: Session, e: SessionEvent): void {
     case "reasoning_delta":
       s.retry = null;
       grow(s, "thinking", e);
+      break;
+    case "call_delta":
+      s.retry = null;
+      s.writing = { name: e.name, about: e.about, chars: e.chars };
       break;
     case "tool_started":
       s.retry = null;
@@ -449,8 +459,13 @@ function note(s: Session, e: SessionEvent, text: Note): void {
   items(s).push({ kind: "note", key: e.seq, ...text });
 }
 
-function grow(s: Session, kind: "text" | "thinking", e: { seq: number; text: string }): void {
-  const list = items(s), last = list.at(-1);
+function grow(s: Session, kind: "text" | "thinking", e: { seq: number; text: string; late?: boolean }): void {
+  const list = items(s), last = list.at(-1), before = list.at(-2);
+  if (e.late && last?.kind === "text") { // or it would cut a word in two
+    if (before?.kind === "thinking") list[list.length - 2] = { ...before, text: before.text + e.text };
+    else list.splice(-1, 0, { kind, key: e.seq, text: e.text });
+    return;
+  }
   if (last?.kind === kind) list[list.length - 1] = { ...last, text: last.text + e.text };
   else list.push({ kind, key: e.seq, text: e.text });
 }

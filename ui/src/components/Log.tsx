@@ -2,6 +2,7 @@ import { t } from "../i18n.ts";
 import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { apart } from "../diff.ts";
 import type { Arguments, Change, Decision, Memory, PluginParts } from "../protocol.ts";
+import { ENOUGH, SETTLED } from "../smooth.ts";
 import { app, NO_FILES, useApp, type Prefs } from "../store.ts";
 import type { AddedMessage, Item, LlmRetry, Session, Tool, Turn } from "../state.ts";
 import { act, ago, alwaysLabel, changed, describe, duration, edited, failureKind, finder, isQuietTool, onDesktop, segments, short, shorten, spent, summary, verb, what, withoutPage, type Counted, type Segment } from "../tools.ts";
@@ -124,7 +125,7 @@ export function Log({ session }: { session: Session }) {
             return (
               <Fragment key={turn.key}>
                 <TurnView turn={turn} running={session.running && isLast} compacting={session.compacting && isLast}
-                  stopping={stopping && isLast} focus={liveFocus} retry={session.running && isLast ? session.retry : null}
+                  stopping={stopping && isLast} focus={liveFocus} retry={session.running && isLast ? session.retry : null} writing={session.running && isLast ? session.writing : null}
                   waiting={Boolean(session.approvals.length || session.questions.length)} id={id} cwd={cwd} names={names} steps={steps}
                   last={isLast} undo={!session.running && !session.compacting && session.up && i === undoable} known={isLast ? files.turn : undefined} />
                 {i === forkedAfter && <ForkedHere />}
@@ -204,7 +205,7 @@ function Quote({ within }: { within: React.RefObject<HTMLDivElement | null> }) {
   );
 }
 
-const TurnView = memo(({ turn, running, compacting, stopping, waiting, focus, retry, steps, last, known, undo, ...about }: { turn: Turn; running: boolean; compacting: boolean; stopping: boolean; waiting: boolean; focus: string; retry: LlmRetry | null; steps: Prefs["steps"]; last: boolean; known?: Change[]; undo: boolean } & About) => {
+const TurnView = memo(({ turn, running, compacting, stopping, waiting, focus, retry, writing, steps, last, known, undo, ...about }: { turn: Turn; running: boolean; compacting: boolean; stopping: boolean; waiting: boolean; focus: string; retry: LlmRetry | null; writing: Session["writing"]; steps: Prefs["steps"]; last: boolean; known?: Change[]; undo: boolean } & About) => {
   const { remarks, text } = useMemo(() => apart(turn.user?.text ?? ""), [turn.user?.text]);
   const [workedOpen, setWorkedOpen] = useState(false);
   const [stepsOpen, setStepsOpen] = useState(false);
@@ -248,18 +249,19 @@ const TurnView = memo(({ turn, running, compacting, stopping, waiting, focus, re
       {list.map((s, i) => row(s, running && i === list.length - 1))}
       {stopping && (running || compacting) ? <p className="status working live-line"><span>{t`正在停止…`}</span></p>
         : compacting ? <p className="status working live-line"><span>{t`正在压缩对话，可能要一两分钟…`}</span></p>
-        : running && <ThinkingStatus retry={retry} items={turn.items} waiting={waiting} />}
+        : running && <ThinkingStatus retry={retry} writing={writing} items={turn.items} waiting={waiting} />}
       {!running && turn.user && <After turn={turn} id={about.id} cwd={about.cwd} last={last} known={known} undo={undo} />}
     </section>
   );
 });
 
+const WRITES = new Set(["write_file", "edit_file"]);
 const THINKING_SILENT_S = 8; // seconds without new reasoning tokens before treating the stream as waiting
-const TEXT_SILENT_S = 5; // seconds without new answer tokens before showing a waiting indicator
+const TEXT_SILENT_S = 2; // seconds without new answer tokens before saying what goes on. Some services keep the rest of a sentence until the call after it is written
 
 /** The last line of a turn that runs. It keeps its place when it has nothing to say: if it came and went
  * with every call, the whole conversation would go up and down with it. waiting: for the user */
-function ThinkingStatus({ retry, items, waiting }: { retry: LlmRetry | null; items: Item[]; waiting: boolean }) {
+function ThinkingStatus({ retry, writing, items, waiting }: { retry: LlmRetry | null; writing: Session["writing"]; items: Item[]; waiting: boolean }) {
   const last = items.at(-1);
   const thinking = last?.kind === "thinking" ? last : null;
   const streamingText = last?.kind === "text" ? last : null;
@@ -291,12 +293,19 @@ function ThinkingStatus({ retry, items, waiting }: { retry: LlmRetry | null; ite
       : retry.reason === "rate_limit" ? t`触发限流，正在第 ${attempt}/${most} 次重试…`
       : t`服务暂不可用，正在第 ${attempt}/${most} 次重试…`;
     if (elapsed >= 3) note = t`已等待 ${elapsed} 秒`;
+  } else if (writing) {
+    const file = writing.about.split(/[\\/]/).pop() ?? "";
+    label = !WRITES.has(writing.name) ? t`正在准备下一步…` : file ? t`正在写 ${file}…` : t`正在写文件…`;
+    if (writing.chars >= 400) note = t`${writing.chars.toLocaleString()} 字符`;
   } else if (thinking) {
     preview = thinking.text.trim().split(/\r?\n/).findLast((line) => line.trim())?.trim().slice(0, 72) ?? "";
     note = silent >= THINKING_SILENT_S ? t`已等待 ${silent} 秒` : elapsed >= 3 ? t`已思考 ${elapsed} 秒` : "";
   } else {
-    if (waiting || (streamingText && !calling && silent < TEXT_SILENT_S)) return <p className="status live-line" aria-hidden="true" />;
+    // its first letters are not shown yet, see smooth.ts: without this, there would be nothing at all for a moment
+    const begins = streamingText && contentLen < ENOUGH && now - stateRef.current.startedAt < SETTLED * 1000;
+    if (waiting || (streamingText && !begins && !calling && silent < TEXT_SILENT_S)) return <p className="status live-line" aria-hidden="true" />;
     if (calling) label = t`正在执行…`;
+    else if (streamingText && !begins) label = t`正在准备下一步…`; // in the middle of a sentence it does not think
     if (silent >= 3) note = t`已等待 ${silent} 秒`;
   }
   return (

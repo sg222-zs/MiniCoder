@@ -33,7 +33,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Protocol
 
-from .shell import forget, kill_tree, run_shell, spawn_shell
+from .shell import forget, kill_tree, read_text, run_shell, spawn_shell
 
 # Every container this module starts carries these labels, so a later run
 # can find (and remove) containers whose owning process died without cleanup.
@@ -65,16 +65,8 @@ class HostRunner:
     description_note = ""
 
     def run(self, command: str, cwd: str, timeout: int) -> subprocess.CompletedProcess:
-        return run_shell(
-            command,
-            check=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            cwd=cwd,
-        )
+        done = run_shell(command, check=False, capture_output=True, timeout=timeout, cwd=cwd)
+        return subprocess.CompletedProcess(command, done.returncode, read_text(done.stdout).replace("\r", "\n"), read_text(done.stderr).replace("\r", "\n"))
 
     def spawn(
         self, command: str, cwd: str, timeout: int, stdout, stderr=subprocess.STDOUT,
@@ -100,6 +92,7 @@ class InterruptibleRunner:
         self.description_note = getattr(inner, "description_note", "")
         self.hides = getattr(inner, "hides", lambda command: [])
         self.explain = getattr(inner, "explain", lambda output: "")
+        self.ends_all = getattr(inner, "ends_all", False)
         self._running: dict[int, Callable[[], None]] = {}
         self._stopped = False
 
@@ -154,7 +147,7 @@ class InterruptibleRunner:
 
 def _text(file) -> str:
     file.seek(0)
-    return file.read().decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+    return read_text(file.read()).replace("\r", "\n")
 
 
 def _is_within(path: str, root: str) -> bool:

@@ -100,8 +100,7 @@ export function reader(): (text: string) => Part[] {
 /** The text of an unfinished block, with what it leaves open closed or not shown yet. */
 export function mended(source: string): string {
   const end = source.lastIndexOf("\n") + 1, line = source.slice(end);
-  // the head of a table is one only with the line below it
-  if (/^\s*\|[^\n]*(\n[\s|:-]*)?$/.test(source)) return "";
+  if (/^\s*\|[^\n]*(\n[\s|:-]*)?$/.test(source)) return tableHead(source.split("\n", 1)[0]!);
   if (/^\s*([-*+]|\d{1,9}[.)]|#{1,6}|>)?\s*$/.test(line)) return source.slice(0, end); // a mark without its words
   let rest = line.replace(/!?\[([^[\]\n]*)(\](\([^()\s]*)?)?$/, "$1"); // a link without its address
   const ticks = rest.split("`").length - 1;
@@ -112,6 +111,15 @@ export function mended(source: string): string {
     else rest = rest.replace(/(\s)\*$/, "$1"); // the first half of **
   }
   return source.slice(0, end) + rest;
+}
+
+/** The head of a table is one only with the line below it, which nobody sees. Without that line here, the text would stand still
+ * until it has come: half a second in every table. */
+function tableHead(line: string): string {
+  if (!/^\s*\|\s+[^\s|]/.test(line)) return ""; // |x| in a sentence, or no word yet
+  const begun = line.trimEnd(), at = begun.match(/^.*(?<!\\)\|/)![0].length;
+  const head = at === begun.length ? begun : `${begun.slice(0, at)} ${mended(begun.slice(at).trimStart()) || " "} |`;
+  return `${head}\n${"|---".repeat(head.split(/(?<!\\)\|/).length - 2)}|`;
 }
 
 const blocks = (lines: string[]) => parse(lines.join("\n")).map((b) => b.block);

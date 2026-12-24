@@ -127,7 +127,10 @@ interface Events {
   /** taken_back: so many characters that were shown come again, from the beginning of the reply */
   llm_retry: { attempt: number; max_attempts: number; reason: string; taken_back?: { text: number; thinking: number } };
   text_delta: { text: string };
-  reasoning_delta: { text: string };
+  /** late: the reply had begun already, but this belongs to the thinking before it */
+  reasoning_delta: { text: string; late?: boolean };
+  /** the model is writing this call. about: a file, an address, or "". chars: so many so far */
+  call_delta: { name: string; about: string; chars: number };
   tool_started: { call_id: string; name: string; arguments: Arguments };
   tool_finished: {
     call_id: string; name: string; status: ToolStatus; result: string; duration_ms: number | null; attachments?: Attachment[];

@@ -22,7 +22,13 @@ _NOWHERE = re.compile(r"(?<![\w'\"])([12]|&)?>{1,2}\s*/dev/null(?![\w/])")
 _NOT_HERE = re.compile(r"CommandNotFoundException|is not recognized as the name of a cmdlet|InvalidEndOfLine|is not a valid statement separator|"
                        r"不是此版本中的有效语句分隔符|项识别为 cmdlet|NamedParameterNotFound|MissingEndCurlyBrace|RedirectionNotSupported")
 POSIX_HINT = ("\n[Commands in the sandbox are Windows PowerShell 5.1, not bash: ; and not &&, 2>$null, Select-Object -First 20 for head, Select-String for grep, "
-              "Get-Command for which, Get-ChildItem -Force for ls -la. Bash works only with outside_sandbox=true. To read or search files take read_file, grep and glob.]")
+              "Get-Command for which, Get-ChildItem -Force for ls -la. Double quotes inside python -c \"...\" get lost, also with \\: "
+              "give the script as @'...'@ | python -, with both marks on lines of their own. Bash works only with outside_sandbox=true. To read or search files take read_file, grep and glob.]")
+_NO_NETWORK = re.compile(r"WinError 10013|WSAEACCES")
+NETWORK_HINT = ("\n[The sandbox has no network, not even to 127.0.0.1: what preview_server runs is only there for the browser tools, and for commands with outside_sandbox=true.]")
+# pytest 7 looks for packages in all folders above a test, up to the root of the drive, which the sandbox closes
+_ROOT = re.compile(r"ERROR collecting(?s:.*)WinError 5\].*'[A-Za-z]:(?:\\)+'")
+ROOT_HINT = "\n[That is pytest before version 8, which looks into the root of the drive, and the sandbox closes that. With --doctest-modules it does not: add that.]"
 
 
 def _clean_path(path: Path | str) -> Path:
@@ -156,7 +162,7 @@ class MxcSandbox(LocalSandbox):
 
     def explain(self, output: str) -> str:
         """For a command that has failed: what the model has to know."""
-        return POSIX_HINT if _NOT_HERE.search(output) else ""
+        return "".join(hint for sign, hint in ((_NOT_HERE, POSIX_HINT), (_NO_NETWORK, NETWORK_HINT), (_ROOT, ROOT_HINT)) if sign.search(output))
 
     def _lend(self, command: str, private: Path) -> str:
         """The command, with copies of the files it may read and cannot: uploads, pictures, skills and plugins lie in ~/.minicoder, which is
@@ -209,6 +215,8 @@ class MxcSandbox(LocalSandbox):
         argv = [str(shell), "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
         env = [f"{key}={os.environ[key]}" for key in ("SystemRoot", "PATH", "PATHEXT", "ComSpec") if key in os.environ]
         env += [f"{key}={private}" for key in ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP")]
+        # PowerShell keeps a list of its modules, and has put that into the project once
+        env += [f"PSModuleAnalysisCachePath={private / 'ModuleAnalysisCache'}", "PYTHONIOENCODING=utf-8"]
         return {
             "version": "1.0.0", "containment": "processcontainer",
             "fallback": {"allowDaclMutation": False}, "ui": {"disable": False},

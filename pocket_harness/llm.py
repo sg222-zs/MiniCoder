@@ -149,6 +149,34 @@ class LLMResponse:
         return msg
 
 
+class LateThinking(str):
+    """A piece of thinking that came when the reply had begun already: some services send its end after the first
+    letters. It belongs to the thinking before, and must not cut the reply in two."""
+
+
+_ABOUT = re.compile(r'"(?:file_path|path|url|query)"\s*:\s*("(?:[^"\\]|\\.)*")')
+
+
+class CallReport:
+    """Tells of a call while the model still writes it: a long file takes a minute, and nothing was to be seen of it."""
+
+    EVERY = 0.25  # seconds
+
+    def __init__(self, tell, names: dict[str, str]):
+        self._tell, self._names, self._next = tell, names, 0.0
+
+    def grown(self, call: dict) -> None:
+        if self._tell is None or not call["name"] or (now := time.monotonic()) < self._next:
+            return
+        self._next = now + self.EVERY
+        found = _ABOUT.search(call["args"][:4000])
+        try:
+            about = restore(json.loads(found[1]), self._names) if found else ""
+        except ValueError:
+            about = ""
+        self._tell(call["name"], about[:300], len(call["args"]))
+
+
 def _counted(callback, shown: dict, kind: str):
     def show(text: str) -> None:
         shown[kind] += len(text)
@@ -293,6 +321,7 @@ class LLM:
     # searchsource.py. on_server_search(search): it has searched. on_server_search_lost(reason): it refused the tool
     server_search: dict | None = None
     on_server_search = None
+    on_call = None  # (name, what it is about, characters so far): a call that is being written, see CallReport
     on_server_search_lost = None
     # on_retry(attempt, max_attempts, reason): transient network/server retry during chat. With a fourth
     # argument, {"text", "thinking"}: so many characters were shown already, and come again from the beginning
@@ -802,12 +831,14 @@ class LLM:
         looped, checked, thought = False, 0, 0
         searches: dict[str, dict] = {}
         spoken, silent = Restoring(names or {}), Restoring(names or {})
+        report = CallReport(self.on_call, names or {})
 
         def think(piece: str, kept: bool) -> None:
             if piece and kept:
                 reasoning_parts.append(piece)
             if piece and on_reasoning:
-                on_reasoning(piece)
+                # one that thinks between two parts of its reply says so with blocks, and there it stays where it is
+                on_reasoning(LateThinking(piece) if said and kept and not blocks and not details else piece)
 
         def say(piece: str) -> None:
             if piece:
@@ -900,6 +931,7 @@ class LLM:
                                 tc_map[idx]["name"] = tc_delta.function.name
                             if tc_delta.function.arguments:
                                 tc_map[idx]["args"] += tc_delta.function.arguments
+                            report.grown(tc_map[idx])
             think(silent.rest(), reasoning_parts is not None)
             say(spoken.rest())
         except BaseException:

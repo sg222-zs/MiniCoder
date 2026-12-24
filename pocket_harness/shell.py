@@ -58,12 +58,46 @@ def _git_bash() -> str | None:
     return None
 
 
+_CODE_PAGE = "mbcs" if os.name == "nt" else "utf-8"  # mbcs: that of the system, whatever it is
+_CUT = {"begin": re.compile(rb"\A[\x80-\xbf]{1,3}"),
+        "end": re.compile(rb"(?:[\xc2-\xdf]|[\xe0-\xef][\x80-\xbf]?|[\xf0-\xf4][\x80-\xbf]{0,2})\Z")}
+
+
+def read_text(data: bytes, cut: str = "", other: str = "") -> str:
+    """What a command has written. Mostly UTF-8, but on Windows many programs write in the code page of the
+    system (GBK in China), also into the same output: so line by line. cut: where
+    it was cut from a longer one, maybe within a letter: "begin" or "end". other: the code page, for the tests."""
+    if cut:
+        data = _CUT[cut].sub(b"", data)
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        other = other or _CODE_PAGE
+        text = "".join(_line(line, other) for line in data.splitlines(keepends=True))
+    return text.replace("\r\n", "\n")
+
+
+def _line(line: bytes, other: str) -> str:
+    for encoding in ("utf-8", other):
+        with contextlib.suppress(UnicodeDecodeError):
+            return line.decode(encoding)
+    return line.decode("utf-8", "replace")
+
+
+def _speaking_utf8(env: dict[str, str] | None) -> dict[str, str]:
+    """Python on Windows writes into a pipe in the code page of the system, and what it cannot say there is an error.
+    Only its output: how a script opens files stays as it is for the user."""
+    return {"PYTHONIOENCODING": "utf-8", **(os.environ if env is None else env)}
+
+
 def run_shell(command: str, check: bool = False, **kwargs) -> subprocess.CompletedProcess:
     """Run one POSIX command string, via Git Bash on Windows when present.
 
     The list form bypasses cmd.exe entirely; without Git Bash we fall back
     to the platform default (cmd.exe on Windows, /bin/sh elsewhere).
     """
+    if os.name == "nt":
+        kwargs["env"] = _speaking_utf8(kwargs.get("env"))
     bash = _git_bash()
     if bash is not None:
         return subprocess.run([bash, "-c", _posixify_drive_paths(command)], shell=False, check=check, **kwargs)
@@ -78,6 +112,7 @@ def spawn_shell(command: str | list[str], **kwargs) -> subprocess.Popen:
     else:
         # held until it is in its job, so that nothing it starts can be outside
         kwargs["creationflags"] = kwargs.get("creationflags", 0) | _CREATE_SUSPENDED
+        kwargs["env"] = _speaking_utf8(kwargs.get("env"))
     bash = None if isinstance(command, list) else _git_bash()
     if isinstance(command, list):
         proc = subprocess.Popen(command, **kwargs)

@@ -131,6 +131,7 @@ class LocalSandbox:
     cannot confine commands; afterwards a command runs confined or not at all."""
 
     name = "bubblewrap"
+    ends_all = True  # what a command leaves running ends with it, see _Contained
     _program = "bwrap"
 
     def __init__(self, workspace: str, protected: Callable[[], tuple[list[str], list[str]]] = lambda: ([], [])):

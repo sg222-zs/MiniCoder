@@ -273,6 +273,7 @@ def build(config: Config, session_id: str, server: Server | None = None, saved: 
         llm.on_retry = lambda attempt, max_attempts, reason, shown=None: server.events.emit(
             "llm_retry", attempt=attempt, max_attempts=max_attempts, reason=reason, **({"taken_back": shown} if shown else {}),
         )
+        llm.on_call = lambda name, about, chars: server.events.emit("call_delta", name=name, about=about, chars=chars)
         if llm.server_search is not None:
             llm.on_server_search = lambda search: show_search(server.events, search)
             def lost(reason: str) -> None:  # for this model: the next conversation need not try again

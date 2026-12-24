@@ -353,7 +353,8 @@ class PreviewServerTool(_BrowserTool):
                 raise BrowserError("start needs a command")
             result = self.link.ask("server_start", command=command, cwd=get_tracked_cwd() or os.getcwd(), port=port)
             moved = f" (port {result['instead_of']} belongs to another program, so it got this one)" if result.get("instead_of") else ""
-            return f"It runs at {result['url']}{moved}\n{result['log']}"
+            ended = f"\nThere is one server at a time: the one before, at {result['replaced']}, has ended for this one." if result.get("replaced") else ""
+            return f"It runs at {result['url']}{moved}{ended}\n{result['log']}"
         if action == "log":
             result = self.link.ask("server_log")
             return f"{'Running' if result['running'] else 'It has ended'}: {result['command']}\n{result['log'][-MAX_PAGE:]}"

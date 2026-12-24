@@ -24,7 +24,7 @@ from .goal import GoalController
 from .hooks import MAX_GOES_ON as HOOKS_GO_ON
 from .kernel import Hooks, Turn
 from .limits import ContextTooLong
-from .llm import LLM, purpose
+from .llm import LLM, LateThinking, purpose
 from .notes import is_note, note, quote, tell, told
 from .orchestrator import OWN_EDITS, PLANNER_OFF_PROMPT, PLANNER_PROMPT, PLANNER_REFUSAL
 from .outputs import fit
@@ -345,7 +345,7 @@ class Agent:
 
     def _also_emit(self, type: str, callback):
         def forward(text):
-            self.events.emit(type, text=text)
+            self.events.emit(type, text=str(text), **({"late": True} if isinstance(text, LateThinking) else {}))
             if callback:
                 callback(text)
         return forward
