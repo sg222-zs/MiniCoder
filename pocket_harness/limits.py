@@ -7,7 +7,7 @@ refusal, send again, and remember it:
 
     ~/.minicoder/limits.json    {"host model": {"output": 8192, "context": 131072, "checked": ...}}
 
-It also keeps which levels of thinking a service has named for a model, see effort.py.
+It also keeps which levels of thinking a service has named for a model, and how it is told not to think (`off`), see effort.py.
 
 Two numbers:
 - output:  the largest max_tokens, so the longest single reply
@@ -80,6 +80,8 @@ def recall(key: str, known: dict | None = None) -> dict:
     if not isinstance(entry, dict) or not isinstance(entry.get("checked"), (int, float)) or time.time() - entry["checked"] > ASK_AGAIN:
         return {}
     found = {name: entry[name] for name in ("output", "context") if isinstance(entry.get(name), int) and entry[name] > 0}
+    if isinstance(entry.get("off"), str):
+        found["off"] = entry["off"]
     return {**found, "efforts": entry["efforts"]} if isinstance(entry.get("efforts"), list) else found
 
 

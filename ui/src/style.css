@@ -476,8 +476,12 @@ button.line:hover { box-shadow: inset 3px 0 var(--accent); }
 .menu .pop h3 { min-height: 30px; padding: 4px 10px; font-size: .8125rem; }
 .menu .pop section > h3 { font-size: .75rem; }
 .menu .pop h3 button { color: var(--dim); }
-.menu .pop .edit { opacity: 0; }
-.menu .pop section:is(:hover, :focus-within) .edit { opacity: 1; }
+.menu .pop h3 > span:not(.info) { display: flex; margin-left: auto; }
+.menu .pop [role=radio]:disabled { cursor: default; }
+.menu .pop .services { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; padding: 7px 4px; border-top: 1px solid var(--line); }
+.menu .pop .services button { display: block; width: auto; min-height: 0; max-width: 100%; padding: 3px 10px; overflow: hidden; border-color: transparent; border-radius: 999px; background: none; color: var(--dim); text-overflow: ellipsis; white-space: nowrap; }
+.menu .pop .services button:hover { color: var(--text); }
+.menu .pop .services button[aria-selected=true] { background: var(--raise); color: var(--text); font-weight: 500; }
 .menu .spent {
   position: absolute; right: 0; bottom: calc(100% + 10px); z-index: 20; width: min(300px, calc(100vw - 48px)); padding: 8px 6px 10px;
   border: 1px solid var(--line-strong); border-radius: 14px; background: var(--popover); backdrop-filter: blur(20px) saturate(140%); box-shadow: var(--shadow), var(--highlight); color: var(--text); font-size: .8125rem;

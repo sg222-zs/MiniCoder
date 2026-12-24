@@ -38,7 +38,7 @@ drive it this way, see start.py for how it is started.
     {"type": "set_executor", "model": "…"}        a second model that carries out what the main one plans (orchestrator.py), null: none.
                                                   With "effort" and "service" if they are not those of the conversation. Event: executor_changed
     {"type": "board_post", "text": "@api …"}      to the members of the swarm that runs, see swarm.py
-    {"type": "set_effort", "effort": "high"}       how long the model thinks, from the next call on: low, medium, high or xhigh. Event:
+    {"type": "set_effort", "effort": "high"}       how long the model thinks, from the next call on: off, low, medium, high or xhigh. Event:
         effort_changed (chosen, used, levels), see effort.py. ready and model_changed say the same as `effort`
     {"type": "remember", "text": "..."}            keep this in the memory, at once and beside a turn that runs (/remember).
         Event: memory_saved (name, kind, store, file, description, body), which also follows when a turn has

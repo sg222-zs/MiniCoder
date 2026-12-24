@@ -74,6 +74,7 @@ def _abort_client(client) -> None:
             close()
 
 from . import cachelog, effort, limits, vision
+from .addresses import Restoring, restore, shorten
 from .attachments import images, to_api
 from .context import _approx_tokens, estimate_tokens
 from .errors import APIConnectionError, APIError, APITimeoutError, BadRequestError, InternalServerError, RateLimitError
@@ -524,7 +525,7 @@ class LLM:
             return True
         return False
 
-    def _remember(self, model: str, **found: int) -> None:
+    def _remember(self, model: str, **found) -> None:
         limits.remember(self._key(model), **found)
         self._limits = {**self._limits, model: {**self._known(model), **found}}
 
@@ -545,12 +546,14 @@ class LLM:
     def _thinking(self, model: str) -> dict:
         """The same as fields of the request."""
         around = self.effort == "xhigh" and getattr(_purpose, "name", "chat") not in FULL_EFFORT
-        return effort.parameters(self._level(model, "high" if around else ""), model, self.protocol, self._key(model).split(" ")[0])
+        return effort.parameters(self._level(model, "high" if around else ""), model, self.protocol, self._key(model).split(" ")[0], self._known(model).get("off"))
 
     def effort_state(self) -> dict:
-        """chosen: by the user. used: what this model calls it, "" if it is not asked for. levels: those of the model, null if unknown."""
-        levels = self.efforts()
-        return {"chosen": self.effort or effort.USUAL, "used": self._level(self.model), "levels": None if levels is None else list(levels)}
+        """chosen: by the user. used: what this model calls it, "" if it is not asked for. levels: those of the model, null if unknown.
+        ignored: it was told not to think, and does."""
+        levels, used = self.efforts(), self._level(self.model)
+        ignored = used == "none" and self._known(self.model).get("off") == "ignored"
+        return {"chosen": self.effort or effort.USUAL, "used": used, "levels": None if levels is None else list(levels), **({"ignored": True} if ignored else {})}
 
     def _learn_effort(self, params: dict, exc: BadRequestError) -> bool:
         """Was it refused because of the thinking? True: corrected, and remembered for the next time."""
@@ -567,11 +570,20 @@ class LLM:
             return True
         sent = [name for name in effort.NAMES if name in params]
         thinking = params.get("output_config") or (params.get("extra_body") or {}).get("reasoning") or {}
-        asked = params.get("reasoning_effort") or thinking.get("effort", "")
+        level = effort.nearest(self.effort, self.efforts(model)) if self.effort == "off" else ""
+        asked = params.get("reasoning_effort") or thinking.get("effort", "") or level
         # some name only the value, in quotes
         if not sent or not re.search(rf"effort|thinking|reasoning|['\"`]{asked}['\"`]", message, re.IGNORECASE):
             return False
+        if asked == "none" and self._known(model).get("off") == "reasoning":  # it only does not know this other way to say it
+            self._remember(model, off="ignored")
+            for name in sent:
+                del params[name]
+            params.update(self._thinking(model))
+            return True
         levels = effort.named_in(message, asked)
+        if asked == "none" and not levels:  # it always thinks. How long, it can still be told
+            levels = [known for known in self.efforts(model) or () if known != asked]
         self._remember(model, efforts=levels)
         for name in sent:
             del params[name]
@@ -712,6 +724,7 @@ class LLM:
         models. What has to go along with the following requests is kept:
         reasoning_content for DeepSeek and Kimi, for others see _with_thoughts().
         """
+        messages, names = shorten(messages)
         models = (self.model, *(m for m in self.fallback_models if m != self.model))
         for model_index, model in enumerate(models):
             params: dict = {
@@ -743,6 +756,7 @@ class LLM:
                     continue
                 raise
 
+            quiet, off = self._level(model) == "none", self._known(model).get("off")
             cachelog.sent(params)
             if model_index and getattr(self, "on_fallback", None):
                 self.on_fallback(model)
@@ -750,7 +764,10 @@ class LLM:
                 self._check_cancelled()
                 shown = {"text": 0, "thinking": 0}
                 try:
-                    return self._drain(stream, _counted(on_token, shown, "text"), _counted(on_reasoning, shown, "thinking"), model=model, asked=lambda params=params: estimate_request(params)[0])
+                    reply = self._drain(stream, _counted(on_token, shown, "text"), _counted(on_reasoning, shown, "thinking"), model=model, names=names, asked=lambda params=params: estimate_request(params)[0])
+                    if quiet and (reply.reasoning_content or "").strip() and self._known(model).get("off") == off != "ignored":
+                        self._remember(model, off=effort.after_thinking(off, self.protocol, self._key(model).split(" ")[0]))
+                    return reply
                 except Exception as e:
                     self._check_cancelled()
                     if attempt == 2 or not LLM._is_transient_error(e):
@@ -760,8 +777,8 @@ class LLM:
                     self._before_retry(attempt, 2, e, shown)
                 stream = self._create_stream(params)
 
-    def _drain(self, stream, on_token, on_reasoning, model: str | None = None, asked=lambda: 0) -> LLMResponse:
-        """Consume one stream into an LLMResponse. asked(): the estimated input, for a stream stopped early."""
+    def _drain(self, stream, on_token, on_reasoning, model: str | None = None, asked=lambda: 0, names: dict | None = None) -> LLMResponse:
+        """Consume one stream into an LLMResponse. names: see addresses.py. asked(): the estimated input, for a stream stopped early."""
         content_parts: list[str] = []
         reasoning_parts: list[str] | None = None
         blocks, details, signatures, said = [], [], {}, 0
@@ -771,6 +788,19 @@ class LLM:
         cached = finish = served = None
         looped, checked, thought = False, 0, 0
         searches: dict[str, dict] = {}
+        spoken, silent = Restoring(names or {}), Restoring(names or {})
+
+        def think(piece: str, kept: bool) -> None:
+            if piece and kept:
+                reasoning_parts.append(piece)
+            if piece and on_reasoning:
+                on_reasoning(piece)
+
+        def say(piece: str) -> None:
+            if piece:
+                content_parts.append(piece)
+                if on_token:
+                    on_token(piece)
 
         _, streams, lock = self._cancel_state()
         stream_key = id(stream)
@@ -807,11 +837,9 @@ class LLM:
                 if reasoning_content is not None:
                     if reasoning_parts is None:
                         reasoning_parts = []
-                    reasoning_parts.append(reasoning_content)
                     thought += len(reasoning_content)
-                reasoning = reasoning_content or getattr(delta, "reasoning", None)
-                if reasoning and on_reasoning:
-                    on_reasoning(reasoning)
+                if reasoning := reasoning_content or getattr(delta, "reasoning", None):
+                    think(silent.add(reasoning), bool(reasoning_content))
 
                 # searches that the service has made: DeepSeek's server_tool_calls, or what anthropic_api.py found
                 found_searches = [deepseek_search(call) for step in getattr(delta, "server_tool_calls", None) or ()
@@ -832,10 +860,9 @@ class LLM:
 
                 # accumulate text
                 if getattr(delta, "content", None):
-                    content_parts.append(delta.content)
+                    think(silent.rest(), reasoning_parts is not None)
                     said += len(delta.content)
-                    if on_token:
-                        on_token(delta.content)
+                    say(spoken.add(delta.content))
 
                 # a reply that repeats itself would go on until max_tokens, minutes and many tokens later
                 grown = said + thought
@@ -860,6 +887,8 @@ class LLM:
                                 tc_map[idx]["name"] = tc_delta.function.name
                             if tc_delta.function.arguments:
                                 tc_map[idx]["args"] += tc_delta.function.arguments
+            think(silent.rest(), reasoning_parts is not None)
+            say(spoken.rest())
         except BaseException:
             with contextlib.suppress(Exception):
                 stream.close()
@@ -874,7 +903,7 @@ class LLM:
         parsed: list[ToolCall] = []
         for idx in sorted(tc_map):
             raw = tc_map[idx]
-            text, problem = raw["args"].strip() or "{}", ""
+            text, problem = restore(raw["args"].strip(), names or {}) or "{}", ""
             try:
                 args = json.loads(text)
                 if not isinstance(args, dict):

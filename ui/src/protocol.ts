@@ -39,11 +39,12 @@ export interface FollowupSuggestion {
   actions: FollowupAction[];
 }
 /** How long the model thinks before it answers */
-export type Effort = "low" | "medium" | "high" | "xhigh";
+export type Effort = "off" | "low" | "medium" | "high" | "xhigh";
 /** What a model has. They are not the same for all, see pocket_harness/effort.py */
-export type Level = Effort | "max";
-/** used: what the model calls the chosen one, "" if it is not asked for. levels: null, if nobody knows; []: there is no choice */
-export interface EffortState { chosen: Effort; used: Level | ""; levels: Level[] | null }
+export type Level = Exclude<Effort, "off"> | "max" | "none";
+/** used: what the model calls the chosen one, "" if it is not asked for. levels: null, if nobody knows; []: there is no choice; without "none": it always thinks.
+ * ignored: it was told not to think, and does */
+export interface EffortState { chosen: Effort; used: Level | ""; levels: Level[] | null; ignored?: true }
 export type Review = "allow" | "block" | "error";
 export type Status = "starting" | "running" | "waiting" | "idle" | "stopped";
 export type Decision = "once" | "always" | "deny";
