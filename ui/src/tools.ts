@@ -50,7 +50,7 @@ const isDesktop = (args: Arguments) => args.action === "apps" || typeof args.win
 /** A step of computer */
 export function onDesktop(args: Arguments, element?: string): string {
   if (Array.isArray(args.steps)) return t`${args.steps.length} 步：${args.steps.map((step) => onDesktop((step ?? {}) as Arguments)).join(t`，`)}`;
-  const name = element?.match(/'(.*)'/)?.[1] ?? "";
+  const name = element?.match(/'(.*)'/)?.[1] ?? (typeof args.field === "string" ? args.field : "");
   const text = typeof args.text !== "string" ? "" : args.action === "type" ? t`“${args.text}”` : args.text;
   return [t(DESKTOP[String(args.action)] ?? String(args.action)), text, name && (text ? t`（${name}）` : t`“${name}”`)].filter(Boolean).join(" ");
 }

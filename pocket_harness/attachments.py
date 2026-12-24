@@ -39,6 +39,9 @@ from .notes import quote
 UPLOADS = Path.home() / ".minicoder" / "uploads"
 MAX_IMAGE = 5_000_000  # bytes. Every picture is sent again with every request, and uploads are slow
 MAX_IMAGES_SENT = 5_000_000  # all pictures of one request together
+# and how many. A relay of DeepSeek takes out all but the latest 8 without a word (2026-12-24): what the model believes to have seen
+# is gone then, and with every new picture the cache ends at the one that has just gone
+MAX_PICTURES, KEPT_PICTURES = 8, 4
 MAX_DOCUMENT = 50_000_000
 MAX_COUNT = 10  # per message
 MAX_OPENED = 20_000  # characters of documents that go along with a message, as much as read_document shows at once
@@ -311,20 +314,24 @@ def images(message: dict) -> list[dict]:
 _LOCAL = frozenset({"added", "user_quotes", "source_id", "task_scope", "pins", "pin_change"})
 
 
-def to_api(messages: list[dict], blind: bool = False, refused: dict[str, str] | None = None) -> tuple[list[dict], set[str]]:
+def to_api(messages: list[dict], blind: bool = False, refused: dict[str, str] | None = None, apart: bool = False) -> tuple[list[dict], set[str]]:
     """The messages as the API wants them, and the paths of the pictures in them.
     Documents stand in front of what the user wrote about them.
 
     A picture that cannot go along is replaced by the reason, so that the model
     says so instead of guessing: the model is `blind`, the service `refused` this
-    one ({path: why}, or noted in the attachment), or they have used up the room."""
+    one ({path: why}, or noted in the attachment), or they have used up the room.
+    apart: pictures of tool results follow in a message of the user, see vision.py."""
     if not any(m.get("attachments") for m in messages):  # nearly always
         marked = any(not _LOCAL.isdisjoint(m) for m in messages)
         return ([_unmarked(m) for m in messages] if marked else messages), set()
     refused, sent, out = refused or {}, set(), []
-    crowded = set() if blind else _no_room(messages, refused)
+    crowded, later = set() if blind else _no_room(messages, refused), []
     for n, message in enumerate(messages):
         parts, missing = [], []
+        if later and message["role"] != "tool":  # nothing may come between the results of one reply
+            out.append(_apart(later))
+            later = []
         for k, a in enumerate(images(message)):
             path, data, why = a["path"], b"", ""
             if blind:
@@ -347,9 +354,17 @@ def to_api(messages: list[dict], blind: bool = False, refused: dict[str, str] | 
         if message.get("attachments"):
             text = "\n\n".join([*document_texts(message), "\n".join([message["content"], *missing])])
             message = {k: v for k, v in message.items() if k != "attachments"}
+            if apart and parts and message["role"] == "tool":
+                text += "\n[The pictures of this result come after the results]"
+                later += parts
+                parts = []
             message["content"] = [{"type": "text", "text": text}, *parts] if parts else text
         out.append(_unmarked(message))
-    return out, sent
+    return [*out, _apart(later)] if later else out, sent
+
+
+def _apart(pictures: list[dict]) -> dict:
+    return {"role": "user", "content": [{"type": "text", "text": "[The pictures of the tool results above, in their order. This is not a message from the user]"}, *pictures]}
 
 
 def _no_room(messages: list[dict], refused: dict[str, str]) -> set[tuple[int, int]]:
@@ -366,6 +381,12 @@ def _no_room(messages: list[dict], refused: dict[str, str]) -> set[tuple[int, in
             with contextlib.suppress(OSError):  # it is gone
                 kept.append((n, k, os.path.getsize(a["path"])))
                 used += kept[-1][2]
+        of_tools = [picture for picture in kept if messages[picture[0]].get("role") == "tool"]
+        if len(kept) > MAX_PICTURES and of_tools and of_tools[0][0] < n:  # those of the user stay, and those just added
+            for picture in [p for p in of_tools if p[0] < n][:len(kept) - KEPT_PICTURES]:
+                kept.remove(picture)
+                out.add(picture[:2])
+                used -= picture[2]
         if used > MAX_IMAGES_SENT:
             while used > (MAX_IMAGES_SENT // 2 if kept[0][0] < n else MAX_IMAGES_SENT):  # those just added stay if they can
                 *place, size = kept.pop(0)

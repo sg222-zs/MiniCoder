@@ -29,8 +29,9 @@ def summary(tool: Tool, limit: int = 80) -> str:
 
 def placeholder(tool: Tool) -> dict:
     """What stands for a deferred tool in the requests, before and after it is loaded."""
+    how = f"Call it at once, there is no need to load it: {tool.first_call}. The result tells the rest" if tool.first_call else "Load first"
     return {"type": "function", "function": {
-        "name": tool.name, "description": f"{summary(tool)} (Load first{', or call it at once: ' + tool.first_call if tool.first_call else ''}.)",
+        "name": tool.name, "description": f"{summary(tool)} ({how}.)",
         "parameters": {"type": "object", "properties": {}, "additionalProperties": True}}}
 
 

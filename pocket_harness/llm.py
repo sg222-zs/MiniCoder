@@ -637,10 +637,22 @@ class LLM:
         self._sees = {**self._sees, model: sees}
         return sees
 
-    def _read_number(self, model: str) -> bool | None:
+    def _pictures_apart(self, model: str) -> bool:
+        """Do pictures of tool results have to follow in a message of the user? Anthropic has a place for them."""
+        if self.protocol == "anthropic":
+            return False
+        key = self._key(model)
+        if (there := vision.recall(key, tool=True)) is None:
+            there = self._read_number(model, tool=True)
+            if there is None:
+                there = bool(self._read_number(model, tool=True))
+            vision.remember(key, there, tool=True)
+        return not there
+
+    def _read_number(self, model: str, tool: bool = False) -> bool | None:
         """None: it names another number, so it has misread or made one up."""
-        messages, number = vision.question()
-        params = {"model": model, "messages": messages, "stream": True, **self.extra, "stream_options": {"include_usage": True}}
+        messages, number = vision.question(tool)
+        params = {"model": model, "messages": messages, "stream": True, **self.extra, "stream_options": {"include_usage": True}, **({"tools": [vision.TOOL]} if tool else {})}
         try:
             with purpose("vision test"):
                 reply = self._drain(self._create_stream(params), None, None, model=model)
@@ -656,7 +668,8 @@ class LLM:
         time. So the new ones are taken out, for good, and the request is repeated."""
         model = params["model"]
         blind = any(map(images, messages)) and not self.can_see(model)
-        params["messages"], sent = to_api(messages, blind)
+        apart = not blind and any(m["role"] == "tool" and images(m) for m in messages) and self._pictures_apart(model)
+        params["messages"], sent = to_api(messages, blind, apart=apart)
         if blind and model not in self._told:
             self._told |= {model}
             self._tell_hidden(model, "blind")
@@ -665,7 +678,7 @@ class LLM:
         except BadRequestError as e:
             why = " ".join(str(e).split())[:300]
             for suspects in _suspects(messages, sent - self._accepted):
-                params["messages"], sent = to_api(messages, blind, dict.fromkeys(suspects, why))
+                params["messages"], sent = to_api(messages, blind, dict.fromkeys(suspects, why), apart)
                 params["stream_options"] = {"include_usage": True}  # _create_stream may have given it up
                 with contextlib.suppress(BadRequestError):
                     stream = self._create_stream(params)

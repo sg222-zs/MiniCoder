@@ -142,6 +142,7 @@ class _BrowserTool(Tool):
 
 class BrowserOpenTool(_BrowserTool):
     name = "browser_open"
+    first_call = 'url="http://localhost:8000", with screenshot=true to see it, and wait=3 to let it run for so many seconds first'
     description = (
         "Use Chrome for local previews, interaction or JavaScript only. Prefer web_fetch for reading. Use it to try out a web "
         "app you work on, and for pages that web_fetch cannot read. Elements you can act on have a ref like [e7]. The user's own "
@@ -172,6 +173,7 @@ class BrowserOpenTool(_BrowserTool):
 
 class BrowserReadTool(_BrowserTool):
     name = "browser_read"
+    first_call = 'no arguments, or find="a word"'
     description = "Read the page that is open in the browser, as text with refs. Use find to see only the places you need."
     parameters: ClassVar[dict] = {
         "type": "object",
@@ -202,6 +204,7 @@ _STR = {"type": "string"}
 
 class BrowserActTool(_BrowserTool):
     name = "browser_act"
+    first_call = 'action="click", ref="e5"; or action="type", ref="e7", text="Ann"'
     description = (
         "Act on a ref, or manage tabs. text: replacement, key, option, scroll direction, wait text, size "
         "(mobile/tablet/desktop), project files (one per line), or handoff reason. "
@@ -288,6 +291,7 @@ class BrowserActTool(_BrowserTool):
 
 class BrowserScreenshotTool(_BrowserTool):
     name = "browser_screenshot"
+    first_call = "no arguments"
     description = "Take a picture of the page that is open in the browser. To check how it looks: layout, colors, charts. To read or act use the text."
     parameters: ClassVar[dict] = {
         "type": "object",
@@ -304,6 +308,7 @@ class BrowserScreenshotTool(_BrowserTool):
 
 class BrowserConsoleTool(_BrowserTool):
     name = "browser_console"
+    first_call = "no arguments"
     description = "What the page has written to the console, uncaught errors, and requests that failed, since it was opened."
     parameters: ClassVar[dict] = {
         "type": "object",
@@ -323,6 +328,7 @@ class BrowserConsoleTool(_BrowserTool):
 
 class PreviewServerTool(_BrowserTool):
     name = "preview_server"
+    first_call = 'action="start", command="python3 -m http.server 8000"'
     description = (
         "The local server of the project you work on, for the browser. start runs a command like `npm run dev` outside the sandbox, "
         "waits until it answers and tells its address, which browser_open then takes. It keeps running, also after your answer. "
@@ -346,7 +352,8 @@ class PreviewServerTool(_BrowserTool):
             if not command.strip():
                 raise BrowserError("start needs a command")
             result = self.link.ask("server_start", command=command, cwd=get_tracked_cwd() or os.getcwd(), port=port)
-            return f"It runs at {result['url']}\n{result['log']}"
+            moved = f" (port {result['instead_of']} belongs to another program, so it got this one)" if result.get("instead_of") else ""
+            return f"It runs at {result['url']}{moved}\n{result['log']}"
         if action == "log":
             result = self.link.ask("server_log")
             return f"{'Running' if result['running'] else 'It has ended'}: {result['command']}\n{result['log'][-MAX_PAGE:]}"

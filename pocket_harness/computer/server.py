@@ -9,9 +9,11 @@ import sys
 import threading
 import time
 import zlib
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 from . import ComputerError
+from .elements import FIELDS, PLAIN
 from .helper import find_program
 from .pictures import around, enlarged, news, png, replaced, ring
 
@@ -24,6 +26,8 @@ else:
 
 IDLE = 40  # seconds without an action, then see rest()
 FORGET = 600  # and then park(): the conversation is over, or left alone
+APPEARS = 2.5  # seconds for an element to be there that is called by its name
+LARGE = 1_400_000  # pixels of a window: models get larger pictures made smaller, so what has changed is also shown enlarged
 OPENING = 12  # seconds for a program to show its window
 
 
@@ -38,6 +42,7 @@ class Computer:
         self._shown: dict[int, tuple[int, int, bytes, bytes]] = {}  # window -> its last picture: width, height, a hash, and itself, packed
         self._warned: set[int] = set()  # windows where the last action was held back, see _outdated()
         self._said: dict[str, tuple[str, str]] = {}  # ref -> role and name, as the model knows it
+        self._listed: dict[int, list[tuple]] = {}  # window -> (ref, (role, name)) of what it named the last time
         self._views: dict[int, tuple[int, int, int, int]] = {}  # window -> what its last picture showed, from the window's corner
 
     @property
@@ -58,9 +63,11 @@ class Computer:
         self.desktop.clicked = None
         return self._seen(self.desktop.show(self.desktop.window(window)), self.desktop.windows(), (x, y) if x is not None and y is not None else None)
 
-    def _seen(self, window, before, closer=None) -> dict:
+    def _seen(self, window, before, closer=None, brief=False) -> dict:
         """What there is to see now. before: the windows there were, to tell which have opened. closer: a place to show enlarged.
-        Without it that is done with the place of a click that missed, and with what an action has changed."""
+        Without it that is done with the place of a click that missed, and with what an action has changed.
+        brief: no picture of the whole window if it looks as before: the model has that. (Only what has changed, if that is little, was tried:
+        the model then looked at the whole window again, and a request costs more than a picture.)"""
         now = self.desktop.windows()
         window = next((w for w in now if w.id == window.id), window)
         new = [w._asdict() for w in now if w.id not in {b.id for b in before}]
@@ -72,7 +79,7 @@ class Computer:
         same, part = old is not None and old[:3] == now_shown, None
         if closer:
             part = around(min(max(closer[0], 0), 1000) * width // 1000, min(max(closer[1], 0), 1000) * height // 1000, width, height)
-        elif old and not same and old[:2] == (width, height) and width * height > 600_000:
+        elif old and not same and old[:2] == (width, height) and width * height > LARGE:
             part = news(zlib.decompress(old[3]), pixels, width, height)
         if not same:
             self._shown[window.id] = *now_shown, zlib.compress(pixels, 1)
@@ -84,12 +91,26 @@ class Computer:
             "near": base64.b64encode(enlarged(pixels, width, part)).decode(),
             "near_at": [round(part[0] * 1000 / width), round((part[0] + part[2]) * 1000 / width), round(part[1] * 1000 / height), round((part[1] + part[3]) * 1000 / height)]}
         self._views[window.id] = left - window.box[0], top - window.box[1], width, height
-        for e in (elements := reading()):
+        self._same_refs(window.id, elements := reading())
+        for e in elements:
             x, y, w, h = e.pop("box")
             e["at"] = [round((x + w / 2 - left) * 1000 / width), round((y + h / 2 - top) * 1000 / height)]
             self._said[e["ref"]] = e["role"], e["name"]
-        return {"window": window._asdict(), "closed": False, "jumps": not self.desktop.keeps_front(), "same": same, "size": [width, height], "new": new, "elements": elements, "png": base64.b64encode(png(pixels, width, height)).decode(),
-                **near}
+        return {"window": window._asdict(), "closed": False, "jumps": not self.desktop.keeps_front(), "same": same, "size": [width, height], "new": new, "elements": elements,
+                **({} if brief and same else {"png": base64.b64encode(png(pixels, width, height)).decode()}), **near}
+
+    def _same_refs(self, window: int, elements: list[dict]) -> None:
+        """Many pages make all their elements anew when one of them changes. What has the role and name of one that is gone, both the only ones,
+        gets its ref: so it need not be told again, and what the model remembers stays true."""
+        before, now = self._listed.get(window, []), {e["ref"] for e in elements}
+        said = Counter((e["role"], e["name"]) for e in elements)
+        gone = {what: ref for ref, what in before if ref not in now and [w for _, w in before].count(what) == 1}
+        for e in elements:
+            what = e["role"], e["name"]
+            if e["name"] and said[what] == 1 and what in gone and e["ref"] not in {ref for ref, _ in before}:
+                self.elements.rename(e["ref"], gone[what])
+                e["ref"] = gone[what]
+        self._listed[window] = [(e["ref"], (e["role"], e["name"])) for e in elements]
 
     def _names(self, window):
         """A function that gives the elements. On Windows they are read while we see to the picture: most of that time is the program's."""
@@ -143,6 +164,40 @@ class Computer:
         inside = window.box[0] <= x < window.box[0] + width and window.box[1] <= y < window.box[1] + height
         return (x, y) if inside or self.desktop._popups(window) else None
 
+    def _called(self, window, name: str, field: bool = False) -> str:
+        """The ref of the element with this name. It may take a moment until it is there: a menu that opens, the next page.
+        field: to type into. Many have no name of their own, only a label to the left of them or above."""
+        end, wanted = time.monotonic() + APPEARS, " ".join(name.split()).casefold()
+        while True:
+            found = self.elements.look(window)
+            for e in found:
+                self._said[e["ref"]] = e["role"], e["name"]
+            named = [(" ".join((e["name"] or e["text"]).split()).casefold(), e) for e in found if e["box"]]
+            for fits in (lambda said: said == wanted, lambda said: said.startswith(wanted), lambda said: wanted in said):
+                hits = [e for said, e in named if fits(said)]
+                if field and hits:
+                    fields = [e for e in found if e["box"] and e["role"] in FIELDS]
+                    hits = [e for e in hits if e in fields] or [min(near, key=lambda f: _apart(hits[0]["box"], f["box"])) for near in [
+                        [f for f in fields if _apart(hits[0]["box"], f["box"]) < 400]] if near]
+                hits = [e for e in hits if e["role"] not in PLAIN and e["role"] not in ("heading", "paragraph")] or hits
+                if len(hits) == 1:
+                    return hits[0]["ref"]
+                if hits:
+                    which = ", ".join(e["ref"] + " " + e["role"] for e in hits[:6])
+                    raise ComputerError(f"{len(hits)} elements are called {name!r}: {which}. Give the ref, or x and y")
+            if not found:
+                raise ComputerError("this program does not name what is in its window: give x and y")
+            if time.monotonic() >= end:
+                raise ComputerError(f"no field in sight is called {name!r}, or has such a label" if field else f"nothing in sight is called {name!r}")
+            time.sleep(0.1)
+
+    def _texts(self, window) -> dict[str, None]:
+        """What the window says now. In its order, each once."""
+        try:
+            return {said: None for e in self.elements.look(window) if (said := (e["name"] or e["text"]).strip())}
+        except OSError:
+            return {}
+
     def act(self, window: int, wait: int = 0, **step) -> dict:
         d = self.desktop
         before = d.windows()
@@ -151,16 +206,18 @@ class Computer:
             return {**self._seen(target, before), "outdated": True}
         self._do(target, **step)
         waited = {"waited": self._changes(target, wait)} if wait else {}
-        return {**self._seen(target, before), **waited}
+        return {**self._seen(target, before, brief=True), **waited}
 
     def steps(self, window: int, steps: list[dict], takeover: bool = False) -> dict:
         """Several actions, all planned from the last picture, and one picture at the end. It stops when that plan cannot hold any more: something
-        failed, or a window has opened or closed. Tells how far it got, and which steps nothing was to be seen of."""
+        failed, or a window has opened or closed. Tells how far it got, which steps nothing was to be seen of, and what the window said in between
+        that is gone at the end: that something was not saved, for one."""
         d = self.desktop
         before = d.windows()
         target, known, done, unseen, why = d.show(d.window(window)), {w.id for w in before}, 0, [], ""
         if self._outdated(target, steps[0]):
             return {**self._seen(target, before), "outdated": True}
+        known_texts, passing = self._texts(target) if len(steps) > 1 else {}, {}
         for step in steps:
             wait = step.pop("wait", 0)
             try:
@@ -180,7 +237,13 @@ class Computer:
             if {w.id for w in d.windows()} != known:
                 why = "a window has opened or closed"
                 break
-        return {**self._seen(target, before), "done": done, "of": len(steps), "unseen": unseen, "why": why if done < len(steps) else ""}
+            if known_texts and done < len(steps) and step["action"] != "wait":
+                texts = self._texts(target)
+                passing |= {said: done for said in texts if said not in known_texts and said not in passing}
+                known_texts |= texts
+        seen = self._seen(target, before, brief=True)
+        last = {(e["name"] or e["text"]).strip() for e in seen["elements"]}
+        return {**seen, "passing": [[n, said[:200]] for said, n in passing.items() if said not in last][:12], "done": done, "of": len(steps), "unseen": unseen, "why": why if done < len(steps) else ""}
 
     def _outdated(self, window, step: dict) -> bool:
         """Has the place that the model points at changed since the picture it knows? The user had a look at the window, and with that a menu has
@@ -197,10 +260,10 @@ class Computer:
         self._warned.add(window.id)
         return True
 
-    def _do(self, target, action: str, ref=None, x=None, y=None, to_x=None, to_y=None, text="", button="left", count=1, direction="down",
+    def _do(self, target, action: str, ref=None, name="", field="", x=None, y=None, to_x=None, to_y=None, text="", button="left", count=1, direction="down",
             takeover=False, submit=False) -> None:
         d = self.desktop
-        d.clicked, ref = None, self._there(target, ref)
+        d.clicked, ref = None, self._called(target, name or field, bool(field)) if name or field else self._there(target, ref)
         if WINDOWS and action == "click" and not (ref or takeover) and button == "left" and count == 1 and d.ignores(target):
             ref = self.elements.at(*self._point(target, x, y), "press")  # it takes no click there, but what is at this place can be pressed by name
         # what works by name needs no event at all
@@ -273,7 +336,7 @@ class Computer:
         d = self.desktop
         d.clicked = None
         before, target = d.windows(), d.show(d.window(window))
-        return {"waited": self._wait(target, count, ref, text), **self._seen(target, before)}
+        return {"waited": self._wait(target, count, ref, text), **self._seen(target, before, brief=True)}
 
     def _wait(self, window, count: int, ref: str | None = None, text: str = "") -> bool:
         return self._until(window, count, ref, text) if ref or text else self._changes(window, count)
@@ -323,6 +386,15 @@ class Computer:
         d.loaded(new[-1], most=10, active=active)
         new = [w for w in d.windows() if w.id not in known] or new
         return self._seen(new[-1], before) | {"new": [w._asdict() for w in new[:-1]]}
+
+
+def _apart(label: tuple[int, int, int, int], field: tuple[int, int, int, int]) -> float:
+    """How far a field is from its label: to the right in the same row, or below it. Elsewhere it belongs to another one."""
+    x, y, wide, high = label
+    left, top, _, tall = field
+    if top < y + high and y < top + tall and left >= x:
+        return left - x - wide
+    return top - y - high + 20 if 0 <= top - y - high < 60 and left < x + max(wide, 60) else 1e6
 
 
 def serve() -> None:

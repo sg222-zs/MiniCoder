@@ -33,6 +33,7 @@ FILES = (".minicoder/launch.json", ".claude/launch.json")
 READY = 60  # seconds for a server to say where it is. The first build can take long
 MAX_LOG = 400  # lines
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_NUMBER = re.compile(r"(?<![\w.])(\d{4,5})(?![\w.])")  # what may be a port in a command
 _ADDRESS = re.compile(r"https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\])(?::(\d+))?(?:/[^\s'\"<>()]*)?")
 # kills the server if we are gone without having said so: then its stdin ends
 _WATCH = """\
@@ -47,6 +48,7 @@ if not said:
 class Server:
     def __init__(self, command: str, cwd: str, port: int | None, env: dict[str, str]):
         self.command, self.cwd, self.port = command, cwd, port
+        self.asked, self.instead_of = command, None  # before it got another port, see elsewhere()
         self.url: str | None = None
         self.stopped = False  # by us
         self.lines: deque[str] = deque(maxlen=MAX_LOG)
@@ -129,6 +131,19 @@ def port_of(url: str) -> int:
     return urlsplit(url).port or (443 if url.startswith("https") else 80)
 
 
+def elsewhere(command: str, port: int | None) -> tuple[str, int | None, int | None]:
+    """The command with a free port in place of one that another program uses, and which one that was. Models nearly always begin with 8000: the error
+    cost them a step, and now and then they opened what somebody else shows there. Only if the command itself names the port."""
+    for number in dict.fromkeys(n for n in (port, *map(int, _NUMBER.findall(command))) if n is not None and 1024 <= n < 65536):
+        named = re.compile(rf"(?<![\w.]){number}(?![\w.])")
+        if named.search(command) and listens(number):
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                free = s.getsockname()[1]
+            return named.sub(str(free), command), free if port in (number, None) else port, number
+    return command, port, None
+
+
 def listens(port: int) -> bool:
     for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
         with contextlib.suppress(OSError), socket.socket(family) as s:
@@ -204,14 +219,18 @@ class Servers:
         self._servers: dict[str, Server] = {}
         self._lock = threading.Lock()
 
-    def start(self, owner: str, command: str, cwd: str, port: int | None = None, env: dict[str, str] | None = None) -> Server:
-        """Returns once it answers. One that runs already with the same command stays."""
+    def start(self, owner: str, command: str, cwd: str, port: int | None = None, env: dict[str, str] | None = None, move: bool = False) -> Server:
+        """Returns once it answers. One that runs already with the same command stays. move: to another port if this one is taken."""
         with self._lock:
             old = self._servers.get(owner)
-            if old is None or not old.running or (old.command, old.cwd) != (command, cwd):
+            if old is None or not old.running or (old.asked, old.cwd) != (command, cwd):
                 if old is not None:
                     old.stop()
+                asked, taken = command, None
+                if move:
+                    command, port, taken = elsewhere(command, port)
                 old = self._servers[owner] = Server(command, cwd, port, env or {})
+                old.asked, old.instead_of = asked, taken
                 threading.Thread(target=self._mourn, args=(old,), daemon=True).start()
         self._changed()
         try:

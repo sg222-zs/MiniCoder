@@ -18,6 +18,7 @@ LAYOUT = frozenset({"panel", "filler", "scroll pane", "viewport", "split pane", 
                     "scroll bar", "grouping", "application", "frame", "window", "unknown", "invalid", "internal frame", "menu bar", "tool bar", "page tab list"})
 TEXTS = frozenset({"text", "entry", "password text", "terminal", "paragraph", "document text", "spin button", "editbar", "document frame"})
 SCROLLS = frozenset({"scroll pane", "viewport", "document web", "document frame", "list box", "table", "tree table", "tree"})
+FIELDS = frozenset({"entry", "password text", "spin button", "editbar", "edit", "combo box", "document text", "terminal"})  # to type into, on both systems
 PLAIN = frozenset({"static", "label", "text", "image", "icon"})  # nothing to act on
 
 
@@ -141,6 +142,11 @@ class Elements:
             self._names[node] = ref = f"e{len(self._names) + 1}"
             self._refs[ref] = (node, role)
         return self._names[node]
+
+    def rename(self, ref: str, old: str) -> None:
+        """The element gets the ref of one that is gone."""
+        self._refs[old] = self._refs.pop(ref)
+        self._names[self._refs[old][0]] = old
 
     def find(self, ref: str) -> int | None:
         return self._refs.get(ref, (None, ""))[0]

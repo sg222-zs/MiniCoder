@@ -157,6 +157,14 @@ class Elements:
         self._refs[ref] = e, role
         return ref
 
+    def rename(self, ref: str, old: str) -> None:
+        """The element gets the ref of one that is gone."""
+        if old in self._refs:
+            _call(self._refs[old][0], 2)
+        self._refs[old] = self._refs.pop(ref)
+        self._names.update({id: old for id, one in self._names.items() if one == ref})
+        self._places[:] = [(old if one == ref else one, box, uses) for one, box, uses in self._places]
+
     def find(self, ref: str):
         return self._refs.get(ref, (None, ""))[0]
 

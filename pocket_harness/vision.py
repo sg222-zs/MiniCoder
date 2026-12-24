@@ -3,6 +3,9 @@
 Some services do not report an error when a model cannot: deepseek-v4-pro drops
 the picture and answers as if there had been none. So before the first picture,
 each model is asked to read a number from one. The answer is remembered.
+
+And some that can lose those in the results of tools: chat completions have only text there, so a relay of
+OpenAI's models drops them (2026-12-24). That is asked as well, and then they follow in a message of the user.
 """
 
 import base64
@@ -23,15 +26,20 @@ _DIGITS = ("111101101101111", "010110010010111", "111001111100111", "11100111100
 _SCALE, _MARGIN = 16, 24
 
 
-def question() -> tuple[list[dict], str]:
-    """A message with a picture of a number, and the number."""
+def question(tool: bool = False) -> tuple[list[dict], str]:
+    """A message with a picture of a number, and the number. tool: in the result of a tool."""
     number = str(random.randint(1000, 9999))
     url = "data:image/png;base64," + base64.b64encode(number_png(number)).decode()
-    return [{"role": "user", "content": [
-        {"type": "text", "text": "Which number does the picture show? Reply with its digits only, "
-                                 "or with 'none' if there is no picture."},
-        {"type": "image_url", "image_url": {"url": url}},
-    ]}], number
+    asked = "Which number does the picture show? Reply with its digits only, or with 'none' if there is no picture."
+    picture = {"type": "image_url", "image_url": {"url": url}}
+    if tool:
+        call = {"id": "call_1", "type": "function", "function": {"name": "show_picture", "arguments": "{}"}}
+        return [{"role": "user", "content": f"Call show_picture once. {asked}"}, {"role": "assistant", "content": None, "reasoning_content": "", "tool_calls": [call]},
+                {"role": "tool", "tool_call_id": "call_1", "content": [{"type": "text", "text": "The picture:"}, picture]}], number
+    return [{"role": "user", "content": [{"type": "text", "text": asked}, picture]}], number
+
+
+TOOL = {"type": "function", "function": {"name": "show_picture", "description": "Shows a picture", "parameters": {"type": "object", "properties": {}}}}
 
 
 def number_png(number: str) -> bytes:
@@ -52,9 +60,11 @@ def number_png(number: str) -> bytes:
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(b"".join(rows))) + chunk(b"IEND", b"")
 
 
-def recall(model: str) -> bool | None:
+def recall(model: str, tool: bool = False) -> bool | None:
     """What we know about this model; None means nothing, or nothing recent."""
     entry = read_json(VISION_FILE).get(model)
+    if tool:
+        return entry["in_tools"] if isinstance(entry, dict) and isinstance(entry.get("in_tools"), bool) else None
     if not isinstance(entry, dict) or not isinstance(entry.get("sees"), bool):
         return None
     checked = entry.get("checked")
@@ -62,5 +72,7 @@ def recall(model: str) -> bool | None:
     return entry["sees"] if entry["sees"] or fresh else None
 
 
-def remember(model: str, sees: bool) -> None:
-    write_json(VISION_FILE, {**read_json(VISION_FILE), model: {"sees": sees, "checked": int(time.time())}})
+def remember(model: str, sees: bool, tool: bool = False) -> None:
+    known = read_json(VISION_FILE)
+    entry = known.get(model) if isinstance(known.get(model), dict) else {}
+    write_json(VISION_FILE, {**known, model: {**entry, **({"in_tools": sees} if tool else {"sees": sees, "checked": int(time.time())})}})
