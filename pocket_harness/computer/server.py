@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from . import ComputerError
 from .elements import FIELDS, PLAIN
 from .helper import find_program
-from .pictures import around, enlarged, news, png, replaced, ring
+from .pictures import around, cut, enlarged, news, png, replaced, ring
 
 if WINDOWS := sys.platform == "win32":
     from .uia import Elements
@@ -58,9 +58,18 @@ class Computer:
         """For Windows: the processes that have started this one"""
         return self.desktop.above(pid)
 
-    def look(self, window: int, x: int | None = None, y: int | None = None) -> dict:
-        """x, y: this place also enlarged."""
+    def look(self, window: int, x: int | None = None, y: int | None = None, to_x: int | None = None, to_y: int | None = None, only: bool = False) -> dict:
+        """x, y: this place also enlarged. only: just the picture, of the part from there to to_x, to_y or of all of it, with every pixel."""
         self.desktop.clicked = None
+        if only:
+            target = self.desktop.show(self.desktop.window(window))
+            pixels, (_, _, width, height) = self.desktop.picture(target)
+            x, y, to_x, to_y = (min(max(edge, 0), 1000) for edge in ((x, y, to_x, to_y) if None not in (x, y, to_x, to_y) else (0, 0, 1000, 1000)))
+            left, right, top, bottom = min(x, to_x) * width // 1000, max(x, to_x) * width // 1000, min(y, to_y) * height // 1000, max(y, to_y) * height // 1000
+            if right - left < 8 or bottom - top < 8:
+                raise ComputerError("this part is too small: x, y is one corner and to_x, to_y the other, from 0 to 1000")
+            return {"window": target._asdict(), "size": [right - left, bottom - top],
+                    "png": base64.b64encode(png(cut(pixels, width, (left, top, right - left, bottom - top)), right - left, bottom - top)).decode()}
         return self._seen(self.desktop.show(self.desktop.window(window)), self.desktop.windows(), (x, y) if x is not None and y is not None else None)
 
     def _seen(self, window, before, closer=None, brief=False) -> dict:
@@ -73,6 +82,8 @@ class Computer:
         new = [w._asdict() for w in now if w.id not in {b.id for b in before}]
         if window not in now:
             return {"window": window._asdict(), "closed": True, "new": new, "elements": []}
+        if window.hidden:  # the user has put it away in the meantime: there would be nothing but its title
+            window = self.desktop.show(window)
         reading = self._names(window)
         pixels, (left, top, width, height) = self.desktop.picture(window)
         old, now_shown = self._shown.get(window.id), (width, height, hashlib.blake2b(pixels).digest())

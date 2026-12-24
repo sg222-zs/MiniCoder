@@ -118,6 +118,12 @@ def around(x: int, y: int, width: int, height: int) -> tuple[int, int, int, int]
     return min(max(x - wide // 2, 0), width - wide), min(max(y - high // 2, 0), height - high), wide, high
 
 
+def cut(rgb: bytes, width: int, box: tuple[int, int, int, int]) -> bytes:
+    """Only this part of a picture"""
+    left, top, wide, high = box
+    return b"".join(bytes(rgb[(row * width + left) * 3:(row * width + left + wide) * 3]) for row in range(top, top + high))
+
+
 def enlarged(rgb: bytes, width: int, box: tuple[int, int, int, int]) -> bytes:
     """A PNG of a part of a picture: twice as large, or as it is if it is large already. The models get large pictures made smaller, so
     that shows more too."""

@@ -20,7 +20,7 @@ from typing import ClassVar
 
 from ..attachments import ToolResult, failed
 from ..outputs import fit
-from ..sandbox import HostRunner, Runner, SandboxError
+from ..sandbox import HostRunner, Runner, SandboxError, _is_within
 from ..shell import read_text
 from .base import Tool
 
@@ -112,6 +112,10 @@ class BashTool(Tool):
     def execute(self, command: str, timeout: int = 120, outside_sandbox: bool = False) -> str:
         # use this thread's own tracked working directory
         cwd = get_tracked_cwd() or os.getcwd()
+        if os.name == "nt" and (first := _split_statements(command)[:1]) and len(first[0]) == 2 and first[0][0].lower() in ("cd", "set-location"):
+            # Windows locks the folder where a process has begun, so `cd ..; rmdir it` would fail
+            target = _windows_path(first[0][1])
+            cwd = target if os.path.isabs(target) and os.path.isdir(target) and _is_within(target, os.getcwd()) else cwd
 
         try:
             runner = self._runner_for(outside_sandbox)
@@ -165,8 +169,8 @@ class BashTool(Tool):
 
     def _result(self, command: str, cwd: str, runner: Runner, out: str, returncode: int) -> str:
         # track cd commands so next command runs in the right place
-        if returncode == 0:
-            _update_cwd(command, cwd)
+        if returncode == 0 or not _DID_NOTHING.search(out):  # also if a later part has failed: a shell would be there now
+            _update_cwd(command, cwd, returncode == 0)
         if getattr(runner, "name", "") == "MXC":
             out = _from_powershell(out)
         # a pipe hides the exit code: `pip install x | tail` succeeds
@@ -192,6 +196,8 @@ class BashTool(Tool):
             instead = "run_in_background=true" if "run_in_background" in self.parameters["properties"] else "the foreground with a timeout that is long enough"
             out += (f"\n[What a command starts with & ends together with the command here, also with nohup or setsid. Use {instead}, "
                     "or preview_server for a server.]")
+        if "<harness-note" in out:  # see notes.py. Two models searched for a word that was not in the file
+            out += "\n[In this output the tag harness-note is shown to you as quoted-harness-note. The data itself does not have the word quoted.]"
         if returncode != 0:  # stays last: saved conversations are judged by it, see events.py
             out += f"\n[exit code: {returncode}]"
         if len(out) > 15_000:
@@ -296,13 +302,13 @@ def _split_words(statement: str) -> list[str]:
     return words
 
 
-def _split_statements(command: str) -> list[list[str]]:
+def _split_statements(command: str, all_ran: bool = True) -> list[list[str]]:
     """Split a shell command into per-statement word lists on `&&`, `;` and the
     ends of lines, honoring quotes. What follows `||` only runs if something failed, so
     it is left out. Words come back dequoted, so `cd "my dir"` arrives as
     ["cd", "my dir"] and a separator inside quotes never splits."""
     statements: list[str] = []
-    spare = False  # after ||
+    spare = False  # after ||, or after && if something has failed: nobody knows whether it ran
     quote: str | None = None
     start = 0
     i = 0
@@ -319,7 +325,7 @@ def _split_statements(command: str) -> list[list[str]]:
                 statement = command[start:i]
                 if statement.strip() and not spare:
                     statements.append(statement)
-                spare = ch == "|"
+                spare = ch == "|" or ch == "&" and not all_ran and (spare or not re.match(r"\s*(?:cd|set-location)\b", statement, re.IGNORECASE))
                 i += 2 if two else 1
                 start = i
                 continue
@@ -330,7 +336,15 @@ def _split_statements(command: str) -> list[list[str]]:
     return [_split_words(statement) for statement in statements]
 
 
-def _update_cwd(command: str, current_cwd: str):
+_DID_NOTHING = re.compile(r"ParserError|syntax error|unexpected EOF", re.IGNORECASE)
+
+
+def _windows_path(path: str) -> str:
+    """/e/test, as Git Bash writes E:/test"""
+    return re.sub(r"^/([A-Za-z])(?=/|$)", r"\1:", path) + ("/" if re.fullmatch(r"/[A-Za-z]", path) else "")
+
+
+def _update_cwd(command: str, current_cwd: str, all_ran: bool = True):
     """Track directory changes from cd commands, per thread."""
     # walk each cd in a && or ; chain, resolving relative targets against the dir the
     # previous cd landed in (not the original cwd) so `cd a && cd b` ends in a/b.
@@ -339,9 +353,10 @@ def _update_cwd(command: str, current_cwd: str):
     scrubbed = re.sub(r"\([^()]*\)", " ", _HERE_DOCUMENT.sub(lambda m: m["rest"], command))
     running = current_cwd
     changed = False
-    for words in _split_statements(scrubbed):
+    for words in _split_statements(scrubbed, all_ran):
         if words and (words[0] == "cd" or (os.name == "nt" and words[0].lower() == "set-location")):
             target = words[1] if len(words) > 1 else "~"
+            target = _windows_path(target) if os.name == "nt" else target
             new_dir = os.path.normpath(os.path.join(running, os.path.expanduser(target)))
             if os.path.isdir(new_dir):
                 running = new_dir

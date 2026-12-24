@@ -31,6 +31,7 @@ import hashlib
 import io
 import os
 import re
+import time
 import zipfile
 from pathlib import Path
 
@@ -42,6 +43,7 @@ MAX_IMAGES_SENT = 5_000_000  # all pictures of one request together
 # and how many. A relay of DeepSeek takes out all but the latest 8 without a word (2026-12-24): what the model believes to have seen
 # is gone then, and with every new picture the cache ends at the one that has just gone
 MAX_PICTURES, KEPT_PICTURES = 8, 4
+KEPT_WINDOWS = 2  # of a window (tools/computer.py) only the last ones say how it is now: so the old ones go less often, and the cache holds longer
 MAX_DOCUMENT = 50_000_000
 MAX_COUNT = 10  # per message
 MAX_OPENED = 20_000  # characters of documents that go along with a message, as much as read_document shows at once
@@ -311,7 +313,16 @@ def images(message: dict) -> list[dict]:
 # -- requests ---------------------------------------------------------------------------
 
 
-_LOCAL = frozenset({"added", "user_quotes", "source_id", "task_scope", "pins", "pin_change"})
+def stamp(messages: list[dict]) -> None:
+    """When each one came, for those that are new since the last time: called before and after each step of a turn. None: nobody knows."""
+    now = int(time.time())
+    for m in reversed(messages):
+        if "at" in m:
+            break
+        m["at"] = now
+
+
+_LOCAL = frozenset({"added", "user_quotes", "source_id", "task_scope", "pins", "pin_change", "at"})
 
 
 def to_api(messages: list[dict], blind: bool = False, refused: dict[str, str] | None = None, apart: bool = False) -> tuple[list[dict], set[str]]:
@@ -383,7 +394,8 @@ def _no_room(messages: list[dict], refused: dict[str, str]) -> set[tuple[int, in
                 used += kept[-1][2]
         of_tools = [picture for picture in kept if messages[picture[0]].get("role") == "tool"]
         if len(kept) > MAX_PICTURES and of_tools and of_tools[0][0] < n:  # those of the user stay, and those just added
-            for picture in [p for p in of_tools if p[0] < n][:len(kept) - KEPT_PICTURES]:
+            windows = all(images(messages[p[0]])[p[1]].get("name") == "window.png" for p in of_tools)
+            for picture in [p for p in of_tools if p[0] < n][:len(kept) - (KEPT_WINDOWS if windows else KEPT_PICTURES)]:
                 kept.remove(picture)
                 out.add(picture[:2])
                 used -= picture[2]

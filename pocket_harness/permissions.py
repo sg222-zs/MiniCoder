@@ -383,8 +383,15 @@ class Permission:
         """The user agrees to each program, also in auto mode, like in Codex and Claude Code. A yes holds for the
         conversation, but not for programs that could do or show anything (tools.computer.SENSITIVE), and
         borrowing the user's mouse is a question of its own."""
-        if arguments.get("action") == "apps":
+        from .tools.computer import OTHER_ACTIONS  # it imports this module
+        if OTHER_ACTIONS.get(arguments.get("action"), arguments.get("action")) == "apps":
             return None  # titles only
+        if arguments.get("save"):
+            file = {"file_path": str(arguments["save"])}
+            if (refusal := self._forbidden("write_file", file)) is not None:
+                return refusal
+            if self.outside("write_file", file) or self._is_control_file("write_file", file):
+                return "Permission denied: save needs a place in the working directory."
         link = self.computer
         if link is not None and link.app(arguments) is None:
             return None  # there is no such program or window, and the tool says so

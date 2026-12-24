@@ -11,12 +11,15 @@ An extension is then taken into the running conversation, see extend().
 """
 
 import contextlib
+import os
+import time
+import zipfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import ClassVar
 
-from .. import mcp, plugins
-from ..attachments import failed
+from .. import export, mcp, plugins
+from ..attachments import failed, stamp
 from ..browser.chrome import BrowserError
 from .base import Tool
 
@@ -61,8 +64,8 @@ class Link:
 
 def problem(arguments: dict) -> str | None:
     action = arguments.get("action")
-    if action not in ("about", "install", "set"):
-        return "action is about, install or set"
+    if action not in ("about", "install", "set", "export"):
+        return "action is about, install, set or export"
     if action == "install" and not (isinstance(arguments.get("source"), str) and arguments["source"].strip()):
         return "install needs a source: an address on GitHub, a folder, or an MCP server"
     if action == "install" and not (isinstance(arguments.get("names", []), list) and all(isinstance(n, str) for n in arguments.get("names") or [])):
@@ -75,26 +78,31 @@ def problem(arguments: dict) -> str | None:
 class HarnessTool(Tool):
     name = "pocket_harness"
     description = (
-        "This program itself: install plugins, skills, MCP servers; its features. Use it when the user wants something installed "
+        "This program itself: export this conversation as a file, install plugins, skills, MCP servers; its features. Use it when the user wants the chat, its record or your thinking "
+        "as a file or archive, when the user wants something installed "
         "or connected here, asks what you or this program can do, or needs a feature that is off, like memory, the browser or "
         "using desktop programs. about: a short guide, and what is on now. install: from `source`. set: switch a feature. "
+        "export: this conversation with thinking, calls, results, pictures and times, as a zip file in the project; never put that together yourself. "
         "The user is asked by the program, so do not ask first, and do not look for the program's files yourself."
     )
-    first_call = 'action="about", or action="install" with source="https://github.com/owner/repo"'
+    first_call = 'action="export" (this chat with thinking, results and times as a zip; also timezone), action="about", or action="install" with source="https://github.com/owner/repo"'
     parameters: ClassVar[dict] = {
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["about", "install", "set"]},
+            "action": {"type": "string", "enum": ["about", "install", "set", "export"]},
             "source": {"type": "string", "description": "install: a GitHub address, a folder, the address of an MCP server, or its JSON"},
             "names": {"type": "array", "items": {"type": "string"}, "description": "install: which ones, if there are several"},
             "name": {"type": "string", "enum": list(SWITCHES), "description": "set: the feature"},
             "value": {"type": "boolean", "description": "set: on or off"},
+            "path": {"type": "string", "description": "export: the .zip file. Default: conversation-DATE.zip"},
+            "timezone": {"type": "string", "description": "export: for the times, like America/New_York or -05:00. Default: that of this computer"},
         },
         "required": ["action"],
     }
 
-    def __init__(self, link: Link):
+    def __init__(self, link: Link, session_id: str = ""):
         self.link = link
+        self._session_id = session_id
         self._agent = None  # set by Agent.__init__
 
     def execute(self, **arguments) -> str:
@@ -124,6 +132,21 @@ class HarnessTool(Tool):
         self.link.ask("set", name=name, value=on)
         return (f"{name} is {'on' if on else 'off'} now. It holds from the user's next message on, also in this conversation: finish what can be done "
                 "without it, and tell the user to go on with a message if the rest needs it.")
+
+    def _export(self, arguments: dict) -> str:
+        agent, here = self._agent, Path.cwd().resolve()
+        tz = export.zone(str(arguments.get("timezone") or ""))
+        target = (here / Path(arguments.get("path") or f"conversation-{time.strftime('%Y%m%d-%H%M%S')}.zip").expanduser()).resolve()
+        if target.suffix.lower() != ".zip" or not target.is_relative_to(here) or ".git" in target.relative_to(here).parts:
+            return failed("Error: path has to be a .zip file in the working directory")
+        if target.exists() and not zipfile.is_zipfile(target):
+            return failed(f"Error: {target} is there already, and is something else")
+        stamp(agent.messages)
+        found = export.write(target, agent.messages, self._session_id, agent.llm.model, os.getcwd(), tz)
+        missing = f" {found['without_time']} older ones have no time: it was not recorded then." if found["without_time"] else ""
+        return (f"Written: {target}, {found['bytes']:,} bytes. conversation.md to read, conversation.json with the same as data, files/ with {found['files']} pictures and other files. "
+                f"{found['messages']} messages, {found['thinking']} with thinking, {found['calls']} calls, up to this call; from {found['from']} to {found['to']}.{missing} "
+                "It is complete, so no need to check it. It has all that was said and read here, also paths and pictures of the screen: say so if it is for others.")
 
     def _install(self, arguments: dict) -> str:
         found = self.link.look(arguments)

@@ -235,7 +235,7 @@ def build(config: Config, session_id: str, server: Server | None = None, saved: 
         tools.append(HistorySearch(server.history_search))
     if server and os.getenv("MINICODER_HOST_HARNESS") == "1":
         permission.harness = HarnessLink(lambda method, arguments: server.browse(method, arguments, kind="harness"))
-        tools.append(HarnessTool(permission.harness))
+        tools.append(HarnessTool(permission.harness, session_id))
     if config.browser:
         if server is not None and os.getenv("MINICODER_HOST_BROWSER"):
             call = server.browse  # the Host has the browser, and the user sees it in a panel
@@ -343,6 +343,8 @@ def build(config: Config, session_id: str, server: Server | None = None, saved: 
     if saved is not None:
         agent.task = saved.task
         agent.messages = saved.messages
+        for m in agent.messages:  # of those from before the times were kept nobody knows
+            m.setdefault("at", None)
         with contextlib.suppress(ValueError):
             agent.answered_at = time.mktime(time.strptime(saved.saved_at, "%Y-%m-%d %H:%M:%S"))
         agent.session_id = saved.session_id
@@ -378,6 +380,7 @@ def autosave(agent: Agent, session_id: str, unfinished: str | None = None) -> st
     Returns the session ID, or None if nothing was saved."""
     if not agent.messages and not _session_path(session_id).exists():  # all was taken back: that is worth saving
         return None
+    attachments.stamp(agent.messages)
     try:
         return save_session(agent.messages, agent.llm.model, session_id, cwd=os.getcwd(), unfinished=unfinished,
                             task=agent.run.update() if agent.run else agent.task)

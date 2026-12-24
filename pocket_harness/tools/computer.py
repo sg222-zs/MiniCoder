@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import ClassVar
 
 from ..attachments import ToolResult, store
+from ..checkpoints import record, wrote
 from ..computer import ComputerError
 from ..computer.helper import Helper, find_program, programs
 from ..outputs import fit
@@ -34,7 +35,7 @@ MAX_STEPS = 20
 OTHER_NAMES = {"from_x": "x", "from_y": "y", "start_x": "x", "start_y": "y", "end_x": "to_x", "end_y": "to_y",
                "key": "text", "keys": "text", "seconds": "count", "duration": "count", "from_ref": "ref", "start_ref": "ref"}  # what models also call them
 OTHER_ACTIONS = {"press_key": "key", "press": "key", "keypress": "key", "hotkey": "key", "left_click": "click", "tap": "click", "type_text": "type", "input": "type",
-                 "fill": "type", "move": "hover", "mouse_move": "hover", "left_click_drag": "drag"}  # not for open and apps: permissions.py goes by those names
+                 "fill": "type", "move": "hover", "mouse_move": "hover", "left_click_drag": "drag", "list": "apps", "windows": "apps", "list_apps": "apps"}  # not for open: permissions.py goes by that name
 # Who can type here can run anything, or read what must stay secret. They ask every time. The Explorer of Windows is one: its address bar takes commands
 SENSITIVE = ("terminal", "xterm", "urxvt", "konsole", "kitty", "alacritty", "wezterm", "ghostty", "tilix", "terminator", "guake", "tilda", "yakuake",
              "ptyxis", "console", "conhost", "openconsole", "cmd", "powershell", "pwsh", "windowsterminal", "regedit", "taskmgr", "mmc", "applicationframehost",
@@ -188,7 +189,7 @@ class ComputerTool(Tool):
         "Every call shows the window afterwards, so look is not needed: check there that it worked, also what you did not touch. "
         "open shows a program of the menu (text: its name) and starts it if it is not open; no need for apps before. If the user names a program, open it by that name first. "
         "apps lists the windows, and the programs there are. look shows one window: a picture, and refs like [e7] where the program names its elements; with x,y that place comes "
-        "enlarged too, never cut pictures with other tools. "
+        "enlarged too. "
         "click: text or ref if the element has a name, else x,y, from 0 to 1000 across and down the whole window: point at the middle of it directly, do not work it out from pixels. "
         "A pink ring shows where a click went. type: to fill a field give field, ref or x,y with it, no click before: it replaces what is there; without, it types where the cursor is. "
         "submit=true presses Return after it: a message is written and sent in one step. key: ctrl+s, Return; several with spaces. scroll: direction and count. "
@@ -197,7 +198,8 @@ class ComputerTool(Tool):
         "one call: type with submit=true, wait=60. For work that takes longer, action=wait with ref: until this is gone, like the button that stops an answer; or with text: until "
         "the window says it. read: all text of the window without a picture, also what is scrolled out of sight, like a long answer, in one call; with text only the lines that "
         "contain it, and their refs, to find something in a long list. "
-        "If the user wants to see the window, write ![...](name of the picture) in the answer, that is all; only if they ask for a file, copy ~/.minicoder/uploads/*/name. "
+        "If the user wants to see the window, write ![...](name of the picture) in the answer, that is all. For a file, or only a part of the window: look with save=\"name.png\", and "
+        "x,y to to_x,to_y as its corners; never cut pictures with other tools. "
         "If a choice has another name there than the user said, like Light for low, take the one that is meant and say so in the answer; do not try the others. Ask the user before "
         "you send, buy or delete something they have not asked for. takeover borrows the user's mouse and keyboard for one call: only if a program ignores the normal way."
     )
@@ -211,7 +213,7 @@ class ComputerTool(Tool):
             "button": {"type": "string", "enum": ["left", "right", "middle"]},
             "count": {"type": "integer", "minimum": 1, "maximum": MAX_WAIT, "description": "Clicks (2: double click), steps to scroll, seconds to wait. Default 1, 5, 15"},
             "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
-            "to_x": {"type": "integer"}, "to_y": {"type": "integer"}, "submit": {"type": "boolean"},
+            "to_x": {"type": "integer"}, "to_y": {"type": "integer"}, "save": {"type": "string"}, "submit": {"type": "boolean"},
             "wait": {"type": "integer", "minimum": 1, "maximum": MAX_WAIT}, "takeover": {"type": "boolean"},
             "steps": {"type": "array", "maxItems": MAX_STEPS, "items": {"type": "object"},
                       "description": 'Each like a call, without window: [{"action": "type", "field": "Name", "text": "Ann"}, {"action": "click", "text": "Language"}, {"action": "click", "text": "French"}, {"action": "click", "text": "Save"}]'},
@@ -243,6 +245,8 @@ class ComputerTool(Tool):
             text = text or str(arguments.pop("text", "") or "")
             if action == "read":
                 return self._read(window, text.strip())
+            if action == "look" and arguments.get("save"):
+                return self._save(window, str(arguments["save"]), {k: arguments[k] for k in ("x", "y", "to_x", "to_y") if isinstance(arguments.get(k), int)})
             if action == "look":
                 place = {k: arguments[k] for k in ("x", "y") if isinstance(arguments.get(k), int)}
                 return self._shown(self.link.ask("look", window=window, **(place if len(place) == 2 else {})), True)
@@ -255,6 +259,23 @@ class ComputerTool(Tool):
             return self._shown(self.link.ask("act", action=action, window=window, **self._checked(action, text, arguments)), False)
         except ComputerError as e:
             return f"Error: {e}"
+
+    def _save(self, window: int, file: str, part: dict) -> str:
+        """A picture for the user as a file. Models did that with a program of their own, ten calls to cut one out."""
+        path = Path(file).expanduser().resolve()  # that it lies in the working directory is seen to by permissions.py
+        if path.suffix.lower() != ".png":
+            raise ComputerError("save needs the name of a .png file")
+        if len(part) not in (0, 4):
+            raise ComputerError("a part needs x, y and to_x, to_y: two corners, from 0 to 1000")
+        result = self.link.ask("look", window=window, only=True, **part)
+        self.link.last = window
+        picture = base64.b64decode(result["png"])
+        record(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(picture)
+        wrote(path, picture)
+        said = "Saved to {}, {} x {} pixels. This is what it shows; if it is not the right part, save again with other corners.".format(path, *result["size"])
+        return ToolResult(said, [store(picture, path.name, self._folder)])
 
     @staticmethod
     def _named(given: dict) -> dict:

@@ -9,8 +9,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 
+from . import powershell
 from .local_sandbox import LocalSandbox
 from .sandbox import InterruptibleRunner, SandboxError
 from .shell import kill_tree, spawn_shell
@@ -21,13 +23,32 @@ MAX_LENT = 100_000_000  # bytes of one folder
 _NOWHERE = re.compile(r"(?<![\w'\"])([12]|&)?>{1,2}\s*/dev/null(?![\w/])")
 _NOT_HERE = re.compile(r"CommandNotFoundException|is not recognized as the name of a cmdlet|InvalidEndOfLine|is not a valid statement separator|"
                        r"不是此版本中的有效语句分隔符|项识别为 cmdlet|NamedParameterNotFound|MissingEndCurlyBrace|RedirectionNotSupported")
-POSIX_HINT = ("\n[Commands in the sandbox are Windows PowerShell 5.1, not bash: ; and not &&, 2>$null, Select-Object -First 20 for head, Select-String for grep, "
-              "Get-Command for which, Get-ChildItem -Force for ls -la. Double quotes inside python -c \"...\" get lost, also with \\: "
-              "give the script as @'...'@ | python -, with both marks on lines of their own. Bash works only with outside_sandbox=true. To read or search files take read_file, grep and glob.]")
+POSIX_HINT = ("\n[Commands in the sandbox are Windows PowerShell 5.1. Of bash only &&, ||, <<'EOF', python -c, head, tail and 2>/dev/null are understood: "
+              "Select-String for grep, Get-Command for which, Get-ChildItem -Force for ls -la. Bash itself works only with outside_sandbox=true. "
+              "To read or search files take read_file, grep and glob.]")
+MAX_LINE = 20_000  # characters of a command line. Windows takes 32,767, and what is longer is cut off without a word
+_FIRST = re.compile(r"\bselect(?:-object)?\b[^|;\n]*-f(?:irst)?\b", re.IGNORECASE)
 _NO_NETWORK = re.compile(r"WinError 10013|WSAEACCES")
 NETWORK_HINT = ("\n[The sandbox has no network, not even to 127.0.0.1: what preview_server runs is only there for the browser tools, and for commands with outside_sandbox=true.]")
 # pytest 7 looks for packages in all folders above a test, up to the root of the drive, which the sandbox closes
 _ROOT = re.compile(r"ERROR collecting(?s:.*)WinError 5\].*'[A-Za-z]:(?:\\)+'")
+# so it gets this along, and the hint is for those that switch plugins off
+PYTEST_ROOT = """import pathlib
+
+_is_dir = pathlib.Path.is_dir
+
+
+def is_dir(self, *args, **options):
+    try:
+        return _is_dir(self, *args, **options)
+    except PermissionError:
+        return False
+
+
+pathlib.Path.is_dir = is_dir
+"""
+_NOT_WRITABLE = re.compile(r"(?:PermissionError|UnauthorizedAccess|Access is denied|Access to the path|拒绝访问|访问被拒绝)[^\n]*AppData[\\/]+Local[\\/]+Temp", re.IGNORECASE)
+TEMP_HINT = "\n[The Temp folder of the user is closed here. Write into the project, or into $env:TEMP, which commands share.]"
 ROOT_HINT = "\n[That is pytest before version 8, which looks into the root of the drive, and the sandbox closes that. With --doctest-modules it does not: add that.]"
 
 
@@ -121,10 +142,8 @@ def _python_home(scripts: Path) -> Path | None:
 
 class MxcSandbox(LocalSandbox):
     description_note = (
-        " Inside MXC: use Windows PowerShell 5.1 syntax (no &&). Only the project, selected tools and private "
-        "TEMP are available; no network. TEMP changes per command (use $env:HOME to share scratch files). "
-        "To delete workspace files prefer the delete_file tool (PowerShell Remove-Item often hits Access is denied "
-        "in MXC; [IO.File]::Delete or Python os.remove/shutil.rmtree work if needed). "
+        " Inside MXC: Windows PowerShell 5.1, which here also takes &&, ||, python - <<'EOF', python -c with any quotes, head and tail; "
+        "no other Unix programs. Only the project, selected tools and $env:TEMP are available; no network. "
         "With outside_sandbox=true, the command runs on the host in Git Bash (use POSIX bash syntax, NOT PowerShell)."
     )
     expected_output = "mxc-ready"
@@ -162,7 +181,7 @@ class MxcSandbox(LocalSandbox):
 
     def explain(self, output: str) -> str:
         """For a command that has failed: what the model has to know."""
-        return "".join(hint for sign, hint in ((_NOT_HERE, POSIX_HINT), (_NO_NETWORK, NETWORK_HINT), (_ROOT, ROOT_HINT)) if sign.search(output))
+        return "".join(hint for sign, hint in ((_NOT_HERE, POSIX_HINT), (_NO_NETWORK, NETWORK_HINT), (_ROOT, ROOT_HINT), (_NOT_WRITABLE, TEMP_HINT)) if sign.search(output))
 
     def _lend(self, command: str, private: Path) -> str:
         """The command, with copies of the files it may read and cannot: uploads, pictures, skills and plugins lie in ~/.minicoder, which is
@@ -189,6 +208,15 @@ class MxcSandbox(LocalSandbox):
             command = spelled.sub(lambda _, to=target: str(to), command)
         return command
 
+    @staticmethod
+    def _keep(private: Path, text: str, suffix: str) -> str:
+        """A file that only commands see, for what does not fit into one."""
+        folder = private / "scripts"
+        folder.mkdir(exist_ok=True)
+        file = folder / f"{uuid.uuid4().hex[:8]}{suffix}"
+        file.write_text(text, encoding="utf-8", newline="\n")
+        return str(file)
+
     def request(self, command, cwd, timeout):
         if self._tmp is None:
             raise SandboxError("MXC is not running")
@@ -201,22 +229,35 @@ class MxcSandbox(LocalSandbox):
         if private.resolve() != private or Path(self._tmp).is_relative_to(self.workspace):
             raise SandboxError("MXC requires a private temporary directory outside the workspace")
         command = self._lend(_NOWHERE.sub(lambda m: f"{'*' if m[1] == '&' else m[1] or ''}>$null", command), private)
+        command = powershell.translate(command, lambda text, suffix: self._keep(private, text, suffix))
         system = Path(os.environ["SystemRoot"]) / "System32"
         shell = system / "WindowsPowerShell" / "v1.0" / "powershell.exe"
         script = ("[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
                   "$OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
                   "$ProgressPreference = 'SilentlyContinue'\n"
+                  # it reads files in the code page of the system, and what is Chinese in UTF-8 becomes nonsense
+                  "foreach ($__c in 'Get-Content', 'Select-String', 'Import-Csv', 'Out-File') { $PSDefaultParameterValues[$__c + ':Encoding'] = 'utf8' }\n"
+                  + powershell.prelude(command) +
                   "$LASTEXITCODE = 0\n"
                   + command +
-                  "\n$__mc_ok = $?\n"
+                  "\n$__mc_ok = $? -and ($__ok -ne $false)\n"
+                  # -First ends the program before it as soon as it has enough: that is no failure
+                  + ("if ($LASTEXITCODE -eq -1) { exit 0 }\n" if _FIRST.search(command) else "") +
                   "if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
                   "if (-not $__mc_ok) { exit 1 }")
         encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
         argv = [str(shell), "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
+        if len(encoded) > MAX_LINE:
+            file = self._keep(private, script, ".txt")
+            argv = [*argv[:-2], "-Command", f". ([ScriptBlock]::Create([IO.File]::ReadAllText({powershell.quoted(file)})))"]
         env = [f"{key}={os.environ[key]}" for key in ("SystemRoot", "PATH", "PATHEXT", "ComSpec") if key in os.environ]
         env += [f"{key}={private}" for key in ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP")]
         # PowerShell keeps a list of its modules, and has put that into the project once
         env += [f"PSModuleAnalysisCachePath={private / 'ModuleAnalysisCache'}", "PYTHONIOENCODING=utf-8"]
+        extra = private / "python"
+        extra.mkdir(exist_ok=True)
+        (extra / "pocket_harness_root.py").write_text(PYTEST_ROOT, encoding="utf-8")
+        env += [f"PYTHONPATH={extra}", "PYTEST_PLUGINS=pocket_harness_root"]
         return {
             "version": "1.0.0", "containment": "processcontainer",
             "fallback": {"allowDaclMutation": False}, "ui": {"disable": False},

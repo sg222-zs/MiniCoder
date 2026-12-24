@@ -11,13 +11,16 @@ nothing. The desktop shell puts the Host into one more job, which ends all of
 it when the program ends in any way, see desktop/src/job.rs.
 """
 
+import atexit
 import contextlib
 import os
 import re
 import shutil
 import signal
 import subprocess
+import tempfile
 import threading
+import uuid
 from functools import lru_cache
 
 # Drive-letter span: `C:\Users\...` up to a shell metacharacter. Escapes like
@@ -90,6 +93,26 @@ def _speaking_utf8(env: dict[str, str] | None) -> dict[str, str]:
     return {"PYTHONIOENCODING": "utf-8", **(os.environ if env is None else env)}
 
 
+MAX_LINE = 6_000  # characters. Of a script of 16,000 only the first part arrived in Git Bash, and it ran
+
+
+def _for_bash(command: str) -> list[str]:
+    command = _posixify_drive_paths(command)
+    if len(command) <= MAX_LINE:
+        return ["-c", command]
+    file = os.path.join(_scripts(), f"{uuid.uuid4().hex[:8]}.sh")
+    with open(file, "w", encoding="utf-8", newline="\n") as f:
+        f.write(command)
+    return [file]
+
+
+@lru_cache(maxsize=1)
+def _scripts() -> str:
+    folder = tempfile.mkdtemp(prefix="pocket-harness-")
+    atexit.register(shutil.rmtree, folder, True)
+    return folder
+
+
 def run_shell(command: str, check: bool = False, **kwargs) -> subprocess.CompletedProcess:
     """Run one POSIX command string, via Git Bash on Windows when present.
 
@@ -100,7 +123,7 @@ def run_shell(command: str, check: bool = False, **kwargs) -> subprocess.Complet
         kwargs["env"] = _speaking_utf8(kwargs.get("env"))
     bash = _git_bash()
     if bash is not None:
-        return subprocess.run([bash, "-c", _posixify_drive_paths(command)], shell=False, check=check, **kwargs)
+        return subprocess.run([bash, *_for_bash(command)], shell=False, check=check, **kwargs)
     return subprocess.run(command, shell=True, check=check, **kwargs)
 
 
@@ -117,7 +140,7 @@ def spawn_shell(command: str | list[str], **kwargs) -> subprocess.Popen:
     if isinstance(command, list):
         proc = subprocess.Popen(command, **kwargs)
     elif bash is not None:
-        proc = subprocess.Popen([bash, "-c", _posixify_drive_paths(command)], shell=False, **kwargs)
+        proc = subprocess.Popen([bash, *_for_bash(command)], shell=False, **kwargs)
     else:
         proc = subprocess.Popen(command, shell=True, **kwargs)
     if os.name == "nt":

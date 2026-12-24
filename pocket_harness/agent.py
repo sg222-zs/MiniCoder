@@ -14,7 +14,7 @@ from collections import Counter, deque
 from pathlib import Path
 
 from . import checkpoints, constraints, swarm
-from .attachments import ToolResult, open_documents, public, tool_message, typed_text, user_message
+from .attachments import ToolResult, open_documents, public, stamp, tool_message, typed_text, user_message
 from .background import is_notice
 from .context import ContextManager, request_overhead
 from .effort import LEVELS
@@ -436,6 +436,7 @@ class Agent:
         """Ask the model. If the conversation is longer than it takes, make room and ask once more."""
         for attempt in range(2):
             self._tell_news()
+            stamp(self.messages)
             try:
                 resp = self.llm.chat(messages=self._full_messages(), tools=self._tool_schemas(),
                                      on_token=on_token, on_reasoning=on_reasoning, **more)
@@ -1139,6 +1140,7 @@ class Agent:
 
     def _exec_tools(self, tool_calls, on_tool=None, *, record=False) -> list[str]:
         """Run the calls of one reply and return their results in order, see execution.py."""
+        stamp(self.messages)
         return run_calls(self, tool_calls, on_tool, record=record)
 
     def _answer_pending_tool_calls(self, tool_calls):
