@@ -114,6 +114,9 @@ class LLMResponse:
     tool_calls: list[ToolCall] = field(default_factory=list)
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    cached_tokens: int | None = None  # of the prompt tokens. None: the service does not say
+    spent: dict | None = None  # what this step has taken, see Agent._ask(). It stays with the message
+    first_at: float | None = None  # time.monotonic(), when the first of it came
     reasoning_content: str | None = None
     # more of its thinking that the service wants back as it was, see LLM._with_thoughts():
     # {"of": which service and model, and "blocks", "details" or "signatures"}
@@ -146,6 +149,8 @@ class LLMResponse:
             msg["thoughts"] = self.thoughts
         if self.searches:
             msg["searches"] = self.searches
+        if self.spent:
+            msg["spent"] = self.spent
         return msg
 
 
@@ -678,6 +683,22 @@ class LLM:
             vision.remember(key, there, tool=True)
         return not there
 
+    def _pictures_at_once(self, model: str) -> int:
+        """How many pictures of one request does the model get to see? Asked once, when it matters, see vision.py."""
+        key = self._key(model)
+        if (shown := vision.at_once(key)) is None:
+            messages, numbers = vision.many()
+            try:
+                with purpose("vision test"):
+                    reply = self._drain(self._create_stream({"model": model, "messages": messages, "stream": True, **self.extra,
+                                                             "stream_options": {"include_usage": True}}), None, None, model=model)
+                shown = vision.seen_of(numbers, reply.content)
+            except BadRequestError:
+                shown = None  # it says itself that these are too many
+            shown = max(1, shown) if shown else vision.MANY
+            vision.remember_at_once(key, shown)
+        return shown
+
     def _read_number(self, model: str, tool: bool = False) -> bool | None:
         """None: it names another number, so it has misread or made one up."""
         messages, number = vision.question(tool)
@@ -698,7 +719,8 @@ class LLM:
         model = params["model"]
         blind = any(map(images, messages)) and not self.can_see(model)
         apart = not blind and any(m["role"] == "tool" and images(m) for m in messages) and self._pictures_apart(model)
-        params["messages"], sent = to_api(messages, blind, apart=apart)
+        most = self._pictures_at_once(model) if not blind and sum(len(images(m)) for m in messages) > vision.MANY else vision.MANY
+        params["messages"], sent = to_api(messages, blind, apart=apart, most=most)
         if blind and model not in self._told:
             self._told |= {model}
             self._tell_hidden(model, "blind")
@@ -707,7 +729,7 @@ class LLM:
         except BadRequestError as e:
             why = " ".join(str(e).split())[:300]
             for suspects in _suspects(messages, sent - self._accepted):
-                params["messages"], sent = to_api(messages, blind, dict.fromkeys(suspects, why), apart)
+                params["messages"], sent = to_api(messages, blind, dict.fromkeys(suspects, why), apart, most)
                 params["stream_options"] = {"include_usage": True}  # _create_stream may have given it up
                 with contextlib.suppress(BadRequestError):
                     stream = self._create_stream(params)
@@ -827,7 +849,7 @@ class LLM:
         tc_map: dict[int, dict] = {}  # index -> {id, name, arguments_str}
         prompt_tok = 0
         completion_tok = 0
-        cached = finish = served = None
+        cached = finish = served = first = None
         looped, checked, thought = False, 0, 0
         searches: dict[str, dict] = {}
         spoken, silent = Restoring(names or {}), Restoring(names or {})
@@ -871,6 +893,8 @@ class LLM:
                 if not getattr(chunk, "choices", None):
                     continue
                 delta = chunk.choices[0].delta
+                if first is None and any(getattr(delta, part, None) for part in ("content", "reasoning_content", "reasoning", "tool_calls", "thinking_block")):
+                    first = time.monotonic()
                 finish = getattr(chunk.choices[0], "finish_reason", None) or finish
 
                 # thinking models stream their chain-of-thought separately; show
@@ -973,12 +997,14 @@ class LLM:
             tool_calls=parsed,
             prompt_tokens=prompt_tok,
             completion_tokens=completion_tok,
+            cached_tokens=cached,
             reasoning_content=(
                 "".join(reasoning_parts) if reasoning_parts is not None else None
             ),
             thoughts={"of": self._source(model or self.model), **kept} if kept else None,
             cut_off=finish == "length",
             looped=looped,
+            first_at=first,
             searches=list(searches.values()),
         )
 

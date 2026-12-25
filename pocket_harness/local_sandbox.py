@@ -38,7 +38,7 @@ from pathlib import Path
 
 from . import permissions
 from .sandbox import SandboxError, _first_line
-from .shell import kill_tree
+from .shell import AS_IT_COMES, kill_tree
 
 CREDENTIALS = (
     "~/.ssh", "~/.gnupg", "~/.aws", "~/.azure", "~/.config/gcloud", "~/.kube", "~/.docker", "~/.config/gh",
@@ -212,7 +212,7 @@ class LocalSandbox:
         # count, and the accompanying values may themselves be sensitive.
         kept = {k: v for k, v in os.environ.items()
                 if not SECRET_NAMES.search(k) and not k.startswith(("GIT_CONFIG_COUNT", "GIT_CONFIG_VALUE_"))}
-        return {**kept, "TMPDIR": "/tmp"}
+        return {**kept, "TMPDIR": "/tmp", **AS_IT_COMES}
 
     def argv(self, command: str, cwd: str) -> list[str]:
         if self._tmp is None:

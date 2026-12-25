@@ -19,7 +19,7 @@ import os
 import shutil
 import subprocess
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from ctypes import POINTER, byref, c_char_p, c_int, c_long, c_uint, c_ulong, c_void_p
 from pathlib import Path
 
@@ -319,6 +319,16 @@ class Desktop(Sight):
             command = [command[0], "--force-renderer-accessibility", *command[1:]]
         subprocess.Popen(command, start_new_session=True, cwd=Path.home(), env={**os.environ, **ENVIRONMENT}, stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def runs(self, entry: dict) -> bool:
+        """Is there a process of this program of the menu, also without a window?"""
+        wanted = {Path(entry["command"][0]).name, entry["app"]}
+        for folder in Path("/proc").glob("[0-9]*"):
+            with suppress(OSError):
+                first = (folder / "cmdline").read_bytes().split(b"\0")[0].decode("utf-8", "replace")
+                if first and Path(first.split(" ")[0]).name in wanted:  # Electron writes all of it into the first
+                    return True
+        return False
 
     def keeps_front(self) -> bool:
         return True

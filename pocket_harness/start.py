@@ -59,6 +59,7 @@ from .tools.load_skill import LoadSkillTool
 from .tools.read import ReadFileTool
 from .tools.read_document import ReadDocumentTool
 from .tools.search_code import SearchCodeTool
+from .tools.wait import StopTaskTool, WaitTool
 from .tools.web_fetch import WebFetchTool
 from .tools.web_search import WebSearchTool
 from .websearch import Hit, deepseek, make_search
@@ -224,6 +225,7 @@ def build(config: Config, session_id: str, server: Server | None = None, saved: 
     if config.background:
         tools = [BackgroundBashTool(manager.runner, manager, outside, permission.confined) if t.name == "bash" else t
                  for t in tools]
+        tools += [WaitTool(), StopTaskTool()]
     # one index serves both the search tool and the startup repo map
     index = RepoIndex(os.getcwd(), visible=permission.visible) if (config.code_search or config.repo_map) else None
     if config.code_search:
@@ -342,6 +344,9 @@ def build(config: Config, session_id: str, server: Server | None = None, saved: 
     agent.mcp_servers = servers  # for the event ready: what the window shows of them (U6e)
     if saved is not None:
         agent.task = saved.task
+        if saved.goal is not None:
+            agent.goal = agent.new_goal(saved.goal["condition"])
+            agent.goal.restore(saved.goal)
         agent.messages = saved.messages
         for m in agent.messages:  # of those from before the times were kept nobody knows
             m.setdefault("at", None)
@@ -383,7 +388,8 @@ def autosave(agent: Agent, session_id: str, unfinished: str | None = None) -> st
     attachments.stamp(agent.messages)
     try:
         return save_session(agent.messages, agent.llm.model, session_id, cwd=os.getcwd(), unfinished=unfinished,
-                            task=agent.run.update() if agent.run else agent.task)
+                            task=agent.run.update() if agent.run else agent.task,
+                            goal=agent.goal.state() if agent.goal is not None and agent.goal.active else None)
     except (OSError, ValueError, TypeError) as e:
         if agent.run:
             raise RuntimeError("Task checkpoint failed. Stopping before the next action.") from e

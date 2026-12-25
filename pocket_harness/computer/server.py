@@ -28,7 +28,7 @@ IDLE = 40  # seconds without an action, then see rest()
 FORGET = 600  # and then park(): the conversation is over, or left alone
 APPEARS = 2.5  # seconds for an element to be there that is called by its name
 LARGE = 1_400_000  # pixels of a window: models get larger pictures made smaller, so what has changed is also shown enlarged
-OPENING = 12  # seconds for a program to show its window
+OPENING, STARTING = 12, 45  # seconds for a program to show its window, and as long as it is seen to run
 
 
 class Computer:
@@ -184,7 +184,7 @@ class Computer:
             for e in found:
                 self._said[e["ref"]] = e["role"], e["name"]
             named = [(" ".join((e["name"] or e["text"]).split()).casefold(), e) for e in found if e["box"]]
-            for fits in (lambda said: said == wanted, lambda said: said.startswith(wanted), lambda said: wanted in said):
+            for exact, fits in ((True, lambda said: said == wanted), (False, lambda said: said.startswith(wanted)), (False, lambda said: wanted in said)):
                 hits = [e for said, e in named if fits(said)]
                 if field and hits:
                     fields = [e for e in found if e["box"] and e["role"] in FIELDS]
@@ -194,13 +194,24 @@ class Computer:
                 if len(hits) == 1:
                     return hits[0]["ref"]
                 if hits:
-                    which = ", ".join(e["ref"] + " " + e["role"] for e in hits[:6])
-                    raise ComputerError(f"{len(hits)} elements are called {name!r}: {which}. Give the ref, or x and y")
+                    # by their numbers alone the model could not tell them apart, and clicked at a place that it had guessed
+                    which = ", ".join(f"{e['ref']} {e['role']}{'' if exact else ' ' + repr(_short(e['name'] or e['text']))}{self._at(window, e['box'])}" for e in hits[:8])
+                    more = f" and {len(hits) - 8} more" if len(hits) > 8 else ""
+                    what = f"{len(hits)} elements are called {name!r}" if exact else f"nothing is called just {name!r}, and {len(hits)} elements have it in their name"
+                    raise ComputerError(f"{what}: {which}{more}. Give the ref, or x and y")
             if not found:
                 raise ComputerError("this program does not name what is in its window: give x and y")
             if time.monotonic() >= end:
                 raise ComputerError(f"no field in sight is called {name!r}, or has such a label" if field else f"nothing in sight is called {name!r}")
             time.sleep(0.1)
+
+    def _at(self, window, box) -> str:
+        """Where in the picture its middle is, from 0 to 1000."""
+        left, top, width, height = self._views.get(window.id) or (0, 0, *window.box[2:])
+        if not width or not height:
+            return ""
+        x, y = box[0] + box[2] / 2 - window.box[0] - left, box[1] + box[3] / 2 - window.box[1] - top
+        return f" at {round(x * 1000 / width)},{round(y * 1000 / height)}"
 
     def _texts(self, window) -> dict[str, None]:
         """What the window says now. In its order, each once."""
@@ -389,17 +400,27 @@ class Computer:
         before, active = d.windows(), d.active()
         if there := [w for w in before if d.of(w, entry)]:
             return {**self._seen(d.show(there[-1]), before), "was_open": True}
-        known, end, new = {w.id for w in before}, time.monotonic() + OPENING, []
+        known, began, new, runs = {w.id for w in before}, time.monotonic(), [], True
         d.start(entry)
-        while not new and time.monotonic() < end:
-            time.sleep(0.02)
+        while not new and (passed := time.monotonic() - began) < STARTING and runs:
+            time.sleep(0.02 if passed < 2 else 0.2)
             new = [w for w in d.windows() if w.id not in known]
+            if not new and passed >= OPENING:  # a large one takes longer after a while. In vain only if it has ended
+                runs = d.runs(entry)
+        if not new and runs:
+            raise ComputerError(f"{entry['name']} runs, but has shown no window in {STARTING} seconds. It may still be busy with its start, or be only a "
+                                "symbol in the taskbar. Look again with action=apps, there is no need to start it in another way")
         if not new:
-            raise ComputerError(f"{entry['name']} was started, and no window came within {OPENING} seconds. action=apps shows what is open")
+            raise ComputerError(f"{entry['name']} was started, but after {OPENING} seconds there is neither a window nor a process of it. action=apps shows what is open")
         d.give_back(active)
         d.loaded(new[-1], most=10, active=active)
         new = [w for w in d.windows() if w.id not in known] or new
         return self._seen(new[-1], before) | {"new": [w._asdict() for w in new[:-1]]}
+
+
+def _short(name: str) -> str:
+    name = " ".join(name.split())
+    return name if len(name) <= 60 else name[:59] + "…"
 
 
 def _apart(label: tuple[int, int, int, int], field: tuple[int, int, int, int]) -> float:

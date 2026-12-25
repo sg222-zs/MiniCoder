@@ -73,6 +73,12 @@ function Efforts({ name, state, onChoose }: { name: string; state: Thinking; onC
   );
 }
 
+/** How long a model lets one wait for its first word, as this computer has seen it lately */
+const firstWord = (ms: number) => `${(ms / 1000).toFixed(ms < 9950 ? 1 : 0)}s`;
+
+/** For a service: that of its model that was used last */
+const usual = ({ speed }: Provider) => Object.values(speed ?? {}).sort((a, b) => b.at - a.at)[0];
+
 const MANY = 12; // models, from which on there is a field to search them
 
 /** The models of one service at a time, and beside the one that is pointed at, how long it thinks. */
@@ -122,6 +128,7 @@ export function ModelMenu({ session, disabled }: { session: Session | undefined;
     setSecond(false);
     setTab(undefined); // that of the model in use
     // which models the service of the environment has, nobody has asked yet
+    if (next) void app.refreshSettings().catch(() => {}); // for the times to the first word
     if (next) for (const p of providers) if (p.key && !p.models.length && state[p.id] === undefined) void load(p);
   };
   useEffect(() => { if (open) opening.current = false; }, [open]);
@@ -199,11 +206,11 @@ export function ModelMenu({ session, disabled }: { session: Session | undefined;
                     {wanted && providers.length > 1 && <h3>{nameOf(p)}</h3>}
                     {!p.key ? <p>{t`还没有 API Key`}</p> : problem === "…" ? <p className="working">{t`正在获取模型列表…`}</p> : problem ? <p className="bad">{problem}</p> : null}
                     {p.key && models.map((m) => {
-                      const its = effortOf(p.id, m), here = { provider: p.id, model: m };
+                      const its = effortOf(p.id, m), speed = p.speed?.[m], here = { provider: p.id, model: m };
                       return (
                         <button key={m} type="button" role="menuitemradio" aria-checked={second ? m === executor : current(p.id, m)} data-at={at?.provider === p.id && at.model === m || undefined} title={m}
                           onClick={() => choose(p.id, m)} onMouseEnter={() => point(here)} onFocus={() => { if (opening.current) { opening.current = false; return; } if (!second) setAt(here); }}>
-                          <span>{m}</span>{!second && its.levels?.length !== 0 && <><small>{effortName(its)}</small><i onClick={(e) => { e.stopPropagation(); setAt(here); }}><Icon name="chevron" /></i></>}
+                          <span>{m}</span>{!second && its.levels?.length !== 0 && <><small>{effortName(its)}</small></>}{speed && <small className="speed" title={t`最近一周，从发出请求到收到第一个字一般要等 ${firstWord(speed.ms)}`}>{t`首字 ${firstWord(speed.ms)}`}</small>}{!second && its.levels?.length !== 0 && <><i onClick={(e) => { e.stopPropagation(); setAt(here); }}><Icon name="chevron" /></i></>}
                         </button>
                       );
                     })}
@@ -216,7 +223,7 @@ export function ModelMenu({ session, disabled }: { session: Session | undefined;
               <div role="tablist" aria-label={t`供应商`} className="services">
                 {providers.map((p) => (
                   <button key={p.id} type="button" role="tab" aria-selected={!wanted && p === listed} tabIndex={p === listed ? 0 : -1} title={nameOf(p)}
-                    onClick={() => { setTab(p.id); setSearch(""); setAt(null); }}>{nameOf(p)}</button>
+                    onClick={() => { setTab(p.id); setSearch(""); setAt(null); }}>{nameOf(p)}{usual(p) && <small title={t`最近一周，从发出请求到收到第一个字一般要等 ${firstWord(usual(p)!.ms)}`}>{firstWord(usual(p)!.ms)}</small>}</button>
                 ))}
               </div>
             )}

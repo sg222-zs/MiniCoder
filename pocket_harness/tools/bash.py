@@ -19,6 +19,7 @@ from collections.abc import Callable
 from typing import ClassVar
 
 from ..attachments import ToolResult, failed
+from ..background import read_log
 from ..outputs import fit
 from ..sandbox import HostRunner, Runner, SandboxError, _is_within
 from ..shell import read_text
@@ -60,6 +61,7 @@ _BOUNDARY_SIGNS = re.compile(
 
 class BashTool(Tool):
     name = "bash"
+    goes_on = False  # does a command that takes longer than its timeout go on in the background? See background_bash.py
     description = (
         "Execute a shell command. Returns stdout, stderr, and exit code. "
         "Use this for running tests, installing packages, git operations, etc."
@@ -139,12 +141,12 @@ class BashTool(Tool):
 
     def _watched(self, command: str, cwd: str, timeout: int, runner: Runner) -> str:
         """Through the task list, with its output in a file as it comes. Ends when the
-        command does, or when the user moves it to the background."""
-        task = self.manager.start(command, cwd, timeout, runner, foreground=True)
+        command does, or when it goes to the background: the user moves it there, or its time is over."""
+        task = self.manager.start(command, cwd, None if self.goes_on else timeout, runner, foreground=True)
         track = getattr(runner, "track", None)  # so that stopping the turn stops it
         untrack = track(task.kill) if track is not None else None
         try:
-            moved = self.manager.wait_foreground(task)
+            moved = self.manager.wait_foreground(task, timeout if self.goes_on else None)
         except BaseException:  # the turn stops: never leave it running, nor in the list
             task.kill()
             self.manager.forget(task)
@@ -152,11 +154,17 @@ class BashTool(Tool):
         finally:
             if untrack is not None:
                 untrack()
+        if moved == "time":
+            return ToolResult(
+                f"It still runs after {timeout}s, so it goes on in the background as task {task.id}. Nothing was stopped, do not start it "
+                "again. Its result will be sent to you when it ends. Go on with work that does not depend on it, or call wait. "
+                "If it hangs or never ends by itself, like a server, stop it with stop_task.\n"
+                f"Output so far, read_file shows all of it in {task.log}:\n{read_log(task.log) or '(none yet)'}", status="ok", background_id=task.id)
         if moved:
             return ToolResult(
                 f"The user moved this command to the background as task {task.id}. Its result will be sent to you "
                 "automatically when it ends: do not sleep or poll for it. Continue with work that does not depend "
-                f"on it, or end your turn if there is none. Output so far: {task.log}", background_id=task.id)
+                f"on it, or call wait if there is none. Output so far: {task.log}", background_id=task.id)
         self.manager.forget(task)
         if getattr(runner, "stopped", False):
             raise KeyboardInterrupt  # the turn was stopped, as InterruptibleRunner.run does
@@ -169,7 +177,13 @@ class BashTool(Tool):
 
     def _result(self, command: str, cwd: str, runner: Runner, out: str, returncode: int) -> str:
         # track cd commands so next command runs in the right place
-        if returncode == 0 or not _DID_NOTHING.search(out):  # also if a later part has failed: a shell would be there now
+        elsewhere = ""
+        if (now := getattr(runner, "ended_in", lambda: None)()) is not None and os.path.isdir(now):  # the shell has said it itself
+            if runner.may_start(now):
+                set_tracked_cwd(now)
+            elif not _same(now, cwd):
+                elsewhere = f"\n[This ended in {now}. No command can start there, so the next one starts in {cwd}.]"
+        elif returncode == 0 or not _DID_NOTHING.search(out):  # also if a later part has failed: a shell would be there now
             _update_cwd(command, cwd, returncode == 0)
         if getattr(runner, "name", "") == "MXC":
             out = _from_powershell(out)
@@ -196,6 +210,7 @@ class BashTool(Tool):
             instead = "run_in_background=true" if "run_in_background" in self.parameters["properties"] else "the foreground with a timeout that is long enough"
             out += (f"\n[What a command starts with & ends together with the command here, also with nohup or setsid. Use {instead}, "
                     "or preview_server for a server.]")
+        out += elsewhere
         if "<harness-note" in out:  # see notes.py. Two models searched for a word that was not in the file
             out += "\n[In this output the tag harness-note is shown to you as quoted-harness-note. The data itself does not have the word quoted.]"
         if returncode != 0:  # stays last: saved conversations are judged by it, see events.py
@@ -336,7 +351,12 @@ def _split_statements(command: str, all_ran: bool = True) -> list[list[str]]:
     return [_split_words(statement) for statement in statements]
 
 
+_UNKNOWN = "\0"  # stands for what a group in parentheses would give
 _DID_NOTHING = re.compile(r"ParserError|syntax error|unexpected EOF", re.IGNORECASE)
+
+
+def _same(one: str, other: str) -> bool:
+    return os.path.normcase(os.path.realpath(one)) == os.path.normcase(os.path.realpath(other))
 
 
 def _windows_path(path: str) -> str:
@@ -350,16 +370,26 @@ def _update_cwd(command: str, current_cwd: str, all_ran: bool = True):
     # previous cd landed in (not the original cwd) so `cd a && cd b` ends in a/b.
     # a parenthesized group is a subshell — `( cd a )` never changes this shell's
     # cwd, so scrub those before scanning; a bare `cd` goes home.
-    scrubbed = re.sub(r"\([^()]*\)", " ", _HERE_DOCUMENT.sub(lambda m: m["rest"], command))
-    running = current_cwd
+    scrubbed, before = _HERE_DOCUMENT.sub(lambda m: m["rest"], command), None
+    while scrubbed != before:  # from the innermost group on
+        scrubbed, before = re.sub(r"\([^()]*\)", _UNKNOWN, scrubbed), scrubbed
+    running: str | None = current_cwd  # None: it went somewhere that only the shell knows, like `cd "$(mktemp -d)"`
     changed = False
     for words in _split_statements(scrubbed, all_ran):
         if words and (words[0] == "cd" or (os.name == "nt" and words[0].lower() == "set-location")):
+            if len(words) < 2 and words[0] != "cd":
+                continue  # Set-Location alone stays where it is
             target = words[1] if len(words) > 1 else "~"
             target = _windows_path(target) if os.name == "nt" else target
-            new_dir = os.path.normpath(os.path.join(running, os.path.expanduser(target)))
+            if _UNKNOWN in target or re.search(r"[$`%]", target):
+                running = None
+                continue
+            target = os.path.expanduser(target)
+            if running is None and not os.path.isabs(target):
+                continue
+            new_dir = os.path.normpath(os.path.join(running or "", target))
             if os.path.isdir(new_dir):
                 running = new_dir
                 changed = True
-    if changed:
+    if changed and running is not None:
         _local.cwd = running

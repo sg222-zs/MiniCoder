@@ -1,13 +1,14 @@
 // Everything the page knows, and everything it can do. The components draw
 // `state` and call the methods; they neither keep conversations nor talk to the
 // host themselves. What a conversation looks like is in state.ts.
+import { news, storeAlerts, storedAlerts, withAlert, type Alert } from "./alerts.ts";
 import { fromHost, t, type Language } from "./i18n.ts";
 import { useSyncExternalStore } from "react";
 import { headline, withComments, withMarks, type Comment, type Mark } from "./diff.ts";
 import { isPicture, MAX_BYTES, MAX_FILES, shrink, type Added } from "./files.ts";
 import { ENVIRONMENT } from "./protocol.ts";
 import type {
-  Attachment, BrowserFrame, BrowserList, Change, Choice, Command, Decision, Effort, FollowupAction, ForkFiles, ForkPlan, HostMessage, KeepCopy, Listing, Mode, Project, ProjectSettings, ProviderForm, RewindPlan, SavedSession, Sent, SessionEvent, Settings, SettingValues, TaskOptions, Worktree,
+  Arguments, Attachment, BrowserFrame, BrowserList, Change, Choice, Command, Decision, Effort, FollowupAction, ForkFiles, ForkPlan, HostMessage, KeepCopy, Listing, Mode, Project, ProjectSettings, ProviderForm, RewindPlan, SavedSession, Sent, SessionEvent, Settings, SettingValues, TaskOptions, Worktree,
 } from "./protocol.ts";
 import { begin, reduce, type AddedMessage, type Session, type Turn } from "./state.ts";
 import { lines, shorten } from "./tools.ts";
@@ -42,6 +43,10 @@ export interface Prefs {
   theme: "system" | "light" | "dark";
   steps: "grouped" | "all";
   notifyDone: boolean;
+  /** of the system, while the window is not in front */
+  notifySystem: boolean;
+  /** in the window, about other conversations */
+  notifyBanner: boolean;
   sidebar: boolean;
   overview: boolean;
   /** pages in the browser are as wide as on a desktop, and made smaller */
@@ -87,7 +92,7 @@ export interface Term { id: number | null; shell: string; cwd: string; ended: bo
 const KEEP_OUTPUT = 2_000_000; // bytes of a terminal kept for drawing it again; older ones go
 const tabKey = (tab: Tab | null) => (tab === null || typeof tab === "string" ? tab : "file" in tab ? `/${tab.file}` : "job" in tab ? `job:${tab.job}` : `agent:${tab.agent}`);
 export const sameTab = (a: Tab | null, b: Tab | null): boolean => tabKey(a) === tabKey(b);
-export type SettingsPage = "models" | "permissions" | "behaviour" | "mcp" | "skills" | "plugins" | "rules" | "look";
+export type SettingsPage = "models" | "permissions" | "behaviour" | "mcp" | "skills" | "plugins" | "rules" | "notify" | "look";
 
 export interface State {
   connection: Connection;
@@ -113,6 +118,9 @@ export interface State {
   dragging: boolean;
   /** `finished` of a listing when the user last looked */
   seen: Record<string, number>;
+  /** what happened where the user was not looking, the latest first. banners: those that are shown over the page now */
+  alerts: Alert[];
+  banners: number[];
   /** the panel on the right, and what it shows */
   panel: Tab | null;
   /** what has a tab there. Files by the path that was asked for */
@@ -157,7 +165,7 @@ export interface State {
   prefs: Prefs;
 }
 
-const PREFS: Prefs = { theme: "dark", steps: "grouped", notifyDone: true, sidebar: true, overview: true, pageSize: "fit", browserHint: true, size: 15, font: "", mono: "", fontStyle: "sans", contrast: "normal", language: "zh", tint: "graphite", sidebarWidth: WIDTHS.sidebarWidth.usual, panelWidth: WIDTHS.panelWidth.usual };
+const PREFS: Prefs = { theme: "dark", steps: "grouped", notifyDone: true, notifySystem: true, notifyBanner: true, sidebar: true, overview: true, pageSize: "fit", browserHint: true, size: 15, font: "", mono: "", fontStyle: "sans", contrast: "normal", language: "zh", tint: "graphite", sidebarWidth: WIDTHS.sidebarWidth.usual, panelWidth: WIDTHS.panelWidth.usual };
 
 function storedPrefs(): Prefs {
   try {
@@ -189,7 +197,7 @@ export class App {
   state: State = {
     connection: { state: "connecting" }, cwd: null, listing: [], projects: null, settings: null,
     view: NEW, fresh: { project: null, worktree: false, mode: null, model: null, effort: null, executor: null }, starting: false,
-    sessions: {}, files: {}, scope: "all", drafts: storedDrafts(), outbox: {}, stopping: {}, preparing: 0, dragging: false, seen: {},
+    sessions: {}, files: {}, scope: "all", drafts: storedDrafts(), outbox: {}, stopping: {}, preparing: 0, dragging: false, seen: {}, alerts: storedAlerts(), banners: [],
     panel: null, opened: [], unfolded: {}, blank: false, aside: false, stepsCollapsed: false, large: false, focus: null, fileTarget: null, back: [], forward: [], dialog: null, viewing: null, page: "models", editing: null, creating: null, project: null, branching: null, terminals: {}, rewind: null, confirm: null, notice: null, toast: null, prefs: storedPrefs(),
   };
   readonly #listeners = new Set<() => void>();
@@ -199,6 +207,7 @@ export class App {
   #travelling = false;
   #listedBefore = false;
   #live = new Set<string>(); // conversations whose past has been replayed: what comes now is new
+  #panels = new Map<string, Pick<State, "panel" | "opened" | "large">>(); // of the conversations that are not shown
   #deleting = new Set<string>(); // sessions currently in a delete flow, to avoid duplicate dialogs/requests
   #hasty: { view: string; followUp: boolean } | null = null; // Enter was pressed while files were being prepared
   #taken: { id: string; message: { text: string; attachments: Attachment[] } } | null = null; // see askRewind()
@@ -238,6 +247,7 @@ export class App {
       clearTimeout(this.#keeping);
       this.#keeping = setTimeout(() => storeDrafts(this.state.drafts), 400);
     }
+    if (changes.alerts && changes.alerts !== this.state.alerts) storeAlerts(changes.alerts);
     this.state = { ...this.state, ...changes };
     this.#emit();
   }
@@ -345,12 +355,10 @@ export class App {
       if (got.length && got.at(-1) !== had.at(-1) && l.session_id === this.state.view) this.toast(t`已下载到 ${shorten(got.at(-1)!, l.cwd)}`);
       // what ended before this page was opened is no news
       if (!this.#listedBefore || (l.session_id === this.state.view && document.hasFocus())) seen[l.session_id] = l.finished;
-      if (!old || document.hasFocus()) continue;
-      const asks = l.status === "waiting" && old.status !== "waiting";
-      const done = l.finished > old.finished && this.state.prefs.notifyDone;
-      const heading = asks ? t`需要你确认` : l.task?.status === "attention" ? t`需要处理` : l.task?.status === "review" ? t`可验收`
-        : l.task?.status === "verified" ? t`已验收` : t`完成了`;
-      if (asks || done) this.shell?.notify(heading, this.title(l.session_id), l.session_id);
+      if (!old) continue;
+      if (old.status === "waiting" && l.status !== "waiting") this.#settle(l.session_id);
+      const found = news(old, l);
+      if (found) this.#tell(l.session_id, found);
     }
     this.#listedBefore = true;
     const known = (list: Listing[]) => list.map((l) => l.session_id + (l.preview !== null)).join(); // without a message it is in no project
@@ -363,6 +371,51 @@ export class App {
   #look(): void {
     const l = this.state.listing.find((l) => l.session_id === this.state.view);
     if (l) this.set({ seen: { ...this.state.seen, [l.session_id]: l.finished } });
+    this.#read((a) => a.session === this.state.view);
+  }
+
+  // -- notifications, see alerts.ts --------------------------------------------------------------
+
+  #tell(session: string, found: Pick<Alert, "kind" | "heading" | "text">): void {
+    const { prefs, view, alerts, banners } = this.state, front = document.hasFocus();
+    if (front && session === view) return; // they see it happen
+    if (found.kind === "done" && !prefs.notifyDone) return;
+    const one = { ...found, key: Date.now() + Math.random(), session, title: this.title(session), at: Date.now(), read: false };
+    this.set({ alerts: withAlert(alerts, one), ...(front && prefs.notifyBanner && { banners: [one.key, ...banners] }) });
+    if (!front && prefs.notifySystem) this.shell?.notify(one.heading, [one.title, one.text].filter(Boolean).join("\n"), session, one.kind === "asks");
+  }
+
+  /** What it asked is answered: nobody has to be told any more. */
+  #settle(session: string): void {
+    this.#read((a) => a.session === session && a.kind === "asks");
+  }
+
+  #read(which: (a: Alert) => boolean): void {
+    const { alerts, banners } = this.state, found = alerts.filter((a) => which(a) && (!a.read || banners.includes(a.key)));
+    if (!found.length) return;
+    this.set({ alerts: alerts.map((a) => (found.includes(a) ? { ...a, read: true } : a)), banners: banners.filter((key) => !found.some((a) => a.key === key)) });
+  }
+
+  readAlerts(): void {
+    this.#read(() => true);
+  }
+
+  clearAlerts(): void {
+    this.set({ alerts: [], banners: [] });
+  }
+
+  closeBanner(key: number): void {
+    this.set({ banners: this.state.banners.filter((k) => k !== key) });
+  }
+
+  openAlert(alert: Alert): void {
+    this.#read((a) => a.key === alert.key);
+    if (alert.session !== this.state.view) this.show(alert.session);
+  }
+
+  /** To see whether the system shows them at all */
+  tryNotification(): void {
+    this.shell?.notify(t`通知正常`, t`对话做完了，或者需要你决定时，会这样告诉你。`, this.state.view === NEW ? "" : this.state.view, false);
   }
 
   #keep(session: Session): void {
@@ -564,6 +617,8 @@ export class App {
   }
 
   #purgeSession(id: string): void {
+    this.#panels.delete(id);
+    if (this.state.terminals[id]) this.closeTerminal(id); // or its shell would run until the program ends
     const { [id]: _s, ...sessions } = this.state.sessions;
     const { [id]: _d, ...drafts } = this.state.drafts;
     const { [id]: _f, ...files } = this.state.files;
@@ -571,6 +626,7 @@ export class App {
     const { [id]: _stop, ...stopping } = this.state.stopping;
     this.set({
       sessions, drafts, files, seen, stopping,
+      alerts: this.state.alerts.filter((a) => a.session !== id),
       back: this.state.back.filter((x) => x !== id),
       forward: this.state.forward.filter((x) => x !== id),
     });
@@ -580,7 +636,12 @@ export class App {
     const from = this.state.view;
     if (from !== to && !this.#travelling) this.set({ back: [...this.state.back, from].slice(-50), forward: [] });
     sessionStorage.setItem("session", to === NEW ? "" : to);
-    this.set({ view: to, notice: null, panel: null, opened: [], blank: false, aside: false, large: false, focus: null });
+    if (from !== to) { // each conversation has its own tabs, and they are there again when the user comes back
+      const { panel, opened, large } = this.state;
+      this.#panels.set(from, { panel, opened, large });
+    }
+    const { panel, opened, large } = this.#panels.get(to) ?? { panel: null, opened: [], large: false };
+    this.set({ view: to, notice: null, panel, opened, large, blank: false, aside: false, focus: null });
     this.#look();
     if (from !== NEW && from !== to) this.transport.request("unwatch", { session_id: from }).catch(() => {});
   }
@@ -913,7 +974,7 @@ export class App {
   #fromShell(e: ShellEvent): void {
     if (e.type === "drag") this.set({ dragging: e.over });
     else if (e.type === "dropped") void this.addDropped(e.files);
-    else if (e.type === "show_session") this.show(e.session_id);
+    else if (e.type === "show_session") { if (e.session_id) this.show(e.session_id); }
     else {
       this.newChat(e.path);
       void this.refreshProjects();
@@ -996,10 +1057,22 @@ export class App {
   /** Go on with a turn that broke off (U6c). The engine tells the model what happened; what the user
    * has written meanwhile stays in the field. */
   async resume(id: string, taskId?: string): Promise<void> {
+    await this.#say(id, t`继续`, taskId);
+  }
+
+  /** Send a text of ours. What the user is writing, files included, stays in the field. */
+  async #say(id: string, text: string, taskId?: string): Promise<void> {
     const kept = this.state.drafts[id];
-    this.set({ drafts: { ...this.state.drafts, [id]: { ...NOTHING, text: t`继续` } } });
+    this.set({ drafts: { ...this.state.drafts, [id]: { ...NOTHING, text } } });
     await this.#deliver(id, undefined, false, taskId);
     if (kept && isEmpty(this.draft(id))) this.set({ drafts: { ...this.state.drafts, [id]: kept } });
+  }
+
+  /** A call that the automatic review has blocked may run after all, one time. The message tells the model, and stands in the
+   * conversation as what it is: a decision of the user. What they have written meanwhile stays in the field. */
+  async allowOnce(id: string, name: string, args: Arguments, about: string): Promise<void> {
+    if (!this.send({ type: "allow_once", session_id: id, name, arguments: args })) return;
+    await this.#say(id, t`刚才被自动审查拦下的这一步，我看过了，可以做，只这一次：${about}`);
   }
 
   /** Stop the turn, so that the messages that wait are taken up at once. */
@@ -1019,6 +1092,12 @@ export class App {
     const remember = this.draft(view).text.match(/^\/remember\s+([\s\S]+)$/)?.[1]?.trim();
     if (remember && view !== NEW) {
       if (this.send({ type: "remember", session_id: view, text: remember })) this.edit(view, { text: "" }); // memory_saved says what was kept
+      return;
+    }
+    const goal = this.draft(view).text.match(/^\/goal(?:\s+([\s\S]*))?$/);
+    if (goal && !goal[1]?.trim()) return this.toast(t`在 /goal 后面写要达到什么，例如 /goal 所有测试通过`);
+    if (goal && view !== NEW && /^(clear|off|stop|清除|取消)$/i.test(goal[1]!.trim())) {
+      if (this.send({ type: "set_goal", session_id: view, condition: null })) this.edit(view, { text: "" });
       return;
     }
     if (view !== NEW) return void (await this.#deliver(view, undefined, followUp));
@@ -1145,9 +1224,7 @@ export class App {
 
   triggerFollowup(session_id: string, action: FollowupAction): void {
     this.dismissFollowup(session_id);
-    if (!action.prompt.trim()) return;
-    this.edit(session_id, { text: action.prompt });
-    void this.submit();
+    if (action.prompt.trim()) void this.#say(session_id, action.prompt);
   }
 
   interrupt(): void {

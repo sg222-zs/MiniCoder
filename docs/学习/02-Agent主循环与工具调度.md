@@ -26,7 +26,7 @@ Agent 最核心的代码其实非常短。Pocket Harness 把**“控制流状态
 | `stream` | `_stream` | 组装请求并流式调用 LLM，发出 `reasoning_delta` / `text_delta` |
 | `run_tools` | `_execute_response` | 记录 assistant 消息、执行工具批次、检测重复失败和打圈 |
 | `cut_off` | `_cut_off` | 处理输出达到 `max_tokens` 被截断的情况（文本自动续写，工具调用丢弃并要求拆分） |
-| `finish` | `_finish_response` | 交付后台结果、页面修改自动检查（`_page_gate`）、独立验收门禁（`verification.gate`） |
+| `finish` | `gates.py` 的 `finish` | 后台命令没结束就歇着等（`rest.py` 的 `rest`，不请求模型），然后是页面修改自动检查（`page_gate`）、`/goal` 核对（`goal_gate`）或独立验收门禁（`verification.gate`） |
 
 ### 为什么要这样拆？
 
@@ -42,9 +42,9 @@ Agent 最核心的代码其实非常短。Pocket Harness 把**“控制流状态
    - 如果是**纯文本**截断，拼接已输出部分并提示模型接着写；
    - 如果是**工具调用 JSON** 截断（常见于一次 `write_file` 写超大文件），丢弃残缺调用，并提示模型拆成 `write_file` + 多次 `edit_file` 分段写（见 `CUT_CALL`）。
 2. **模型陷入死循环**：
-   - **同错重试拦截（`_notice_failures`）**：完全相同的工具调用连续失败 `SAME_FAILURES`（3）次且中间没有任何状态变更，自动注入提示让模型换思路，禁止继续撞墙。
-   - **来回打圈检测（`_goes_in_circles`）**：最近 12 次工具调用里去重后不超过 3 种（比如反复改了又撤、反复轮询），第一次发警告，第二次直接强制终止回合。
-   - **没有进展检测（`_brings_news`，同样由 `_goes_in_circles` 处理）**：连续 12 步，既没有改动，结果也都在本轮出现过（比如换着词搜索，每次都搜不到），同样先提醒、再犯就停。比较结果时忽略耗时，`3 failed in 0.21s` 和 `0.24s` 算同一个结果。
+   - **同错重试拦截（`circles.py` 的 `repeated`）**：完全相同的工具调用连续失败 `SAME_FAILURES`（3）次且中间没有任何状态变更，自动注入提示让模型换思路，禁止继续撞墙。
+   - **没有进展检测（`circles.py` 的 `look`、`brings_news`）**：一步既没有新的改动，结果也都在本轮出现过，就算没有进展，比如改了又撤、换着词搜索但每次都搜不到。连续 12、24、48 步时各提醒一次，由模型自己决定怎么办；到 60 步才停下，免得没人看着时一直花钱。跑了 10 秒以上的一步只算四分之一步，这样隔一会儿看一眼构建结果不会被当成打转。比较结果时忽略耗时，`3 failed in 0.21s` 和 `0.24s` 算同一个结果。
+   - 一轮没有步数上限，子 agent 也没有。同一张图换个名字再看，不算新内容：曾经有模型把 12 张图反复看了 200 多次。
 
 ---
 
@@ -123,7 +123,7 @@ Agent 最核心的代码其实非常短。Pocket Harness 把**“控制流状态
 
 1. `pocket_harness/kernel.py`：通读全部 93 行，建立主循环的肌肉记忆。
 2. `pocket_harness/execution.py`：重点看 `run_calls()`、`_can_join()` 和 `execute_batch()`。
-3. `pocket_harness/agent.py`：搜索 `def _refusal`、`def _notice_failures`、`def _goes_in_circles`。
+3. `pocket_harness/agent.py` 的 `def _refusal`，`pocket_harness/circles.py` 的 `repeated` 和 `look`。
 
 ---
 

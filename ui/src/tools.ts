@@ -1,7 +1,7 @@
 // What a tool call is about, in words.
 import { t } from "./i18n.ts";
 import { rows } from "./diff.ts";
-import type { Arguments, Change, ToolErrorKind } from "./protocol.ts";
+import type { Arguments, Change, ToolErrorKind, Wait } from "./protocol.ts";
 import type { Item, Tool } from "./state.ts";
 
 export function shorten(path: string, cwd: string): string {
@@ -14,6 +14,10 @@ export function what(args: Arguments, cwd: string, names: Record<string, string>
   if (typeof args.action === "string" && isDesktop(args)) return onDesktop(args);
   if (typeof args.action === "string" && args.action in HARNESS) return `${t(HARNESS[args.action]!)} ${args.source ?? args.name ?? ""}`.trim();
   if (typeof args.action === "string") return args.action in SERVER ? `${t(SERVER[args.action]!)} ${args.command ?? ""}`.trim() : act(args);
+  if (Object.keys(args).length && Object.keys(args).every((k) => WAITS.has(k)) && !(Object.keys(args).length === 1 && args.task)) {
+    return waitsFor({ ...args, tasks: args.task ? [{ id: String(args.task), command: String(args.task) }] : [] } as Partial<Wait>, cwd)
+      || (args.until ? String(args.until) : t`${Number(args.seconds)} 秒`);
+  }
   if (Array.isArray(args.questions)) {
     const labels = args.questions
       .map((q) => (q && typeof q === "object" ? String((q as Record<string, unknown>).header || (q as Record<string, unknown>).question || "").trim() : ""))
@@ -25,6 +29,14 @@ export function what(args: Arguments, cwd: string, names: Record<string, string>
     ?? (Array.isArray(args.tasks) ? args.tasks.map((t) => t?.name ?? t?.task ?? t?.content).join(", ") : Object.values(args)[0]);
   if (typeof value !== "string") return value === undefined ? "" : JSON.stringify(value);
   return names[value.split(/[\\/]/).pop()!] ?? shorten(value, cwd);
+}
+
+const WAITS = new Set(["task", "text", "file", "seconds", "until"]);
+
+/** What a wait is for, see pocket_harness/tools/wait.py. Nothing: only for a time */
+export function waitsFor({ tasks = [], text, file }: Partial<Wait>, cwd: string): string {
+  const where = file ? shorten(file, cwd) : tasks.map((x) => x.command.replace(/\s+/g, " ")).join(t`、`);
+  return text ? t`${where} 里出现“${text}”` : where;
 }
 
 const HARNESS: Record<string, string> = { about: "看有哪些功能", install: "安装", set: "开关" };
@@ -66,6 +78,8 @@ export function duration(ms: number | null): string {
   return ms < 60_000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.floor(ms / 60_000)}m${Math.round((ms % 60_000) / 1000)}s`;
 }
 
+export const spentFor = (seconds: number) => (seconds < 60 ? t`${Math.round(seconds)} 秒` : t`${Math.floor(seconds / 60)} 分 ${Math.round(seconds % 60)} 秒`);
+
 const KINDS: Record<string, string> = {
   read_file: "read", read_document: "read", grep: "search", glob: "search", search_code: "search", edit_file: "edit", write_file: "edit", delete_file: "edit",
   browser_open: "browser", browser_read: "browser", browser_act: "browser", browser_screenshot: "browser", browser_console: "browser", preview_server: "browser",
@@ -75,6 +89,7 @@ const WORDS: Record<string, (n: number) => string> = {
   bash: (n) => t`运行 ${n} 条命令`, web_fetch: (n) => t`打开 ${n} 个网页`, web_search: (n) => t`联网搜索 ${n} 次`,
   browser: (n) => t`操作浏览器 ${n} 次`, computer: (n) => t`操作桌面程序 ${n} 次`, agent: (n) => t`派出 ${n} 个子任务`, todo_write: () => t`更新计划`, load_skill: (n) => t`加载 ${n} 个技能`,
   ask_user: (n) => t`确认问题 ${n} 次`, suggest_next: () => t`准备后续建议`, pocket_harness: () => t`查看或设置程序功能`,
+  wait: (n) => t`等待 ${n} 次`, stop_task: (n) => t`停止 ${n} 条后台命令`,
 };
 
 const SANDBOX_ERR = /\[This ran in the (?:MXC )?sandbox\.|^Error: sandbox:|Access is denied|UnauthorizedAccessException|访问被拒绝|Errno 11001|No such host is known|NewConnectionError|Read-only file system|EROFS/i;
@@ -116,6 +131,17 @@ export type Segment = { type: "item"; item: Item } | { type: "steps"; key: numbe
 
 /** Tools whose updates are shown in dedicated UI cards rather than inline tool rows. */
 export const isQuietTool = (item: Item): boolean => item.kind === "tool" && item.name === "todo_write";
+
+/** What the automatic review has blocked in a turn, and what has not been done after that. Each once */
+export function blocked(items: Item[]): Tool[] {
+  const same = (tool: Tool) => `${tool.name} ${JSON.stringify(tool.arguments)}`, open = new Map<string, Tool>();
+  for (const item of items) {
+    if (item.kind !== "tool") continue;
+    if (item.status === "denied" && item.review?.decision === "block") open.set(same(item), item);
+    else if (item.status === "ok") open.delete(same(item));
+  }
+  return [...open.values()];
+}
 
 /** Neighbouring calls, with the thoughts between them, become one line. */
 /** few: how many calls make a group */
@@ -191,6 +217,7 @@ const VERBS: Record<string, string> = {
   bash: "运行", git: "Git 操作", web_fetch: "打开网页", web_search: "联网搜索", agent: "子任务", todo_write: "更新计划", load_skill: "使用技能",
   browser_open: "浏览器打开", browser_read: "读取页面", browser_act: "操作页面", browser_screenshot: "页面截图", browser_console: "查看控制台", preview_server: "本地服务", computer: "桌面程序",
   ask_user: "询问确认", suggest_next: "后续建议", pocket_harness: "程序功能",
+  wait: "等待", stop_task: "停止后台命令",
 };
 export const verb = (name: string) => t(VERBS[name] ?? name);
 

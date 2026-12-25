@@ -1,19 +1,21 @@
-"""The bash tool with run_in_background. Replaces BashTool when
-MINICODER_BACKGROUND is on; without it the original schema is untouched."""
+"""The bash tool whose commands can go on beside the conversation: run_in_background, and a
+command in the foreground that takes longer than its timeout is not killed, see background.py.
+Replaces BashTool unless MINICODER_BACKGROUND=0. Its companions are in wait.py."""
 
 import os
 from typing import ClassVar
 
 from ..attachments import ToolResult, failed
-from ..background import DEFAULT_TIMEOUT, BackgroundError, BackgroundManager
+from ..background import BackgroundError, BackgroundManager
 from ..sandbox import Runner, SandboxError
 from .bash import BashTool, get_tracked_cwd
 
 
 class BackgroundBashTool(BashTool):
+    goes_on = True
     description = BashTool.description + (
-        " Set run_in_background for a slow command that finishes by itself (test suite, "
-        "build, install) when you have other work to do meanwhile; it is not for servers."
+        " A command that takes longer than its timeout is not stopped: it goes on in the background and you hear of its end. "
+        "Set run_in_background for a slow one (test suite, build, install) when you have other work to do meanwhile. Not for servers."
     )
     parameters: ClassVar[dict] = {
         "type": "object",
@@ -21,7 +23,7 @@ class BackgroundBashTool(BashTool):
             "command": BashTool.parameters["properties"]["command"],
             "timeout": {
                 "type": "integer",
-                "description": f"Timeout in seconds (default 120, or {DEFAULT_TIMEOUT} in the background)",
+                "description": "Seconds to wait before it goes on in the background (default 120). With run_in_background: seconds until it is stopped (default: never)",
             },
             "run_in_background": {
                 "type": "boolean",
@@ -44,12 +46,13 @@ class BackgroundBashTool(BashTool):
         # stays inside it: it ends at some later moment, not in call order
         cwd = get_tracked_cwd() or os.getcwd()
         try:
-            task = self.manager.start(command, cwd, timeout or DEFAULT_TIMEOUT, self._runner_for(outside_sandbox))
+            task = self.manager.start(command, cwd, timeout, self._runner_for(outside_sandbox))
         except (BackgroundError, SandboxError, OSError) as e:
             return failed(f"Error: background task not started: {e}")
+        limit = f" (stopped after {timeout}s)" if timeout else ""
         return ToolResult(
-            f"Started background task {task.id} (timeout {task.timeout}s). Its result will be sent to you "
+            f"Started background task {task.id}{limit}. Its result will be sent to you "
             "automatically when it ends: do not sleep or poll for it, and do not report it as done before "
-            "then. Continue with work that does not depend on it, or end your turn if there is none. "
-            f"Output so far: {task.log}", background_id=task.id,
+            "then. Continue with work that does not depend on it, or call wait if there is none. "
+            f"Output so far: read_file {task.log}", background_id=task.id,
         )

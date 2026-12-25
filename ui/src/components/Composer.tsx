@@ -12,6 +12,10 @@ import { Suggestions, useSuggestions } from "./Suggest.tsx";
 /** Shift+Tab goes through these. Not "full", which must be chosen on purpose */
 const CYCLE: Choice[] = ["review", "auto", "plan"];
 
+const GOAL_STATE = {
+  active: "目标", checking: "正在核对目标", met: "目标达到了", needs_user: "目标等你决定", impossible: "目标做不到", blocked: "目标卡住了", error: "目标没能核对",
+} as const;
+
 /** For the conversation that is shown, or for a new one. */
 export function Composer({ children }: { children?: ReactNode }) {
   const view = useApp((s) => s.view), session = useSession();
@@ -26,7 +30,7 @@ export function Composer({ children }: { children?: ReactNode }) {
   const field = useRef<HTMLTextAreaElement>(null), chooser = useRef<HTMLInputElement>(null);
   const isNew = view === NEW, running = Boolean(session?.running || session?.compacting), up = isNew ? !starting : Boolean(session?.up);
 
-  const mode: Choice = isNew ? fresh.mode ?? settings?.values.mode ?? "review" : session?.plan ? "plan" : session?.mode ?? "review";
+  const mode: Choice = isNew ? fresh.mode ?? settings?.values.mode ?? "auto" : session?.plan ? "plan" : session?.mode ?? "review";
   const [at, setAt] = useState(0), cursor = useRef<number | null>(null);
   const write = (text: string, to: number) => { cursor.current = to; setAt(to); app.edit(view, { text }); };
   const suggestions = useSuggestions(draft.text, at, session, write);
@@ -54,7 +58,7 @@ export function Composer({ children }: { children?: ReactNode }) {
     field.current?.focus();
   };
   // while it runs, what is written waits, and joins the turn at its next step (see Queued)
-  const task = draft.task, latest = session?.task;
+  const task = draft.task, latest = session?.task, over = session?.goal?.status === "met" || session?.goal?.status === "impossible";
   const report = latest?.verification;
   useEffect(() => {
     if (latest?.status !== "verified" || !up) return;
@@ -82,6 +86,14 @@ export function Composer({ children }: { children?: ReactNode }) {
           ))}
         </details>
       ) : null}
+      {session?.goal && (
+        <div className="run-status goal" role="status">
+          <strong className={session.goal.status === "met" ? "good" : ""}>{t(GOAL_STATE[session.goal.status])}</strong>
+          <span title={`${session.goal.condition}${session.goal.reason && `\n\n${session.goal.reason}`}`}>{session.goal.condition}</span>
+          {session.goal.checks > 0 && <small>{t`检查 ${session.goal.checks} 次`}</small>}
+          <button type="button" className="quiet" title={over ? "" : t`不再核对，正在做的不会停`} onClick={() => app.send({ type: "set_goal", session_id: view, condition: null })}>{over ? t`收起` : t`取消目标`}</button>
+        </div>
+      )}
       {session?.planned && !sending && (
         <div className="plan-ready" role="group" aria-label={t`计划写好了`}>
           <p><Icon name="plan" /><strong>{t`计划写好了，要执行吗？`}</strong></p>
@@ -133,13 +145,13 @@ export function Composer({ children }: { children?: ReactNode }) {
           <label className="acceptance">{t`检查命令`}<input maxLength={1000} value={task.check_command ?? ""} placeholder={t`可选，例如 python -m pytest -q`}
             onChange={e => app.edit(view, { task: { ...task, check_command: e.target.value } })} /></label>
           {(task.acceptance.trim() || task.check_command?.trim()) && <small>{t`独立验收与修复共用任务预算。检查命令需在工作目录执行成功，仍受权限限制。`}</small>}
-          {task.unattended && <small>{t`仅限本地操作。命令需要离线沙箱，需要审批的操作会直接拒绝。`}</small>}
+          {task.unattended && <small>{t`不会停下来问你：有风险的操作由模型审查。付款、发送、登录和找不回来的删除一律留给你，最后告诉你。`}</small>}
         </div>
       )}
       <div className={children ? "outer with" : "outer"}>
       {children}
       <div className="box" onMouseDown={(e) => {
-        if (e.target !== e.currentTarget) return; // the space around the text belongs to it
+        if ((e.target as Element).closest("button, textarea, input, [role=menu], [role=dialog], .pop, .suggestions, .file, .thumb")) return; // the space around the text belongs to it
         e.preventDefault();
         field.current!.focus();
       }}>

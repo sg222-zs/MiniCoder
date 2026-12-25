@@ -5,6 +5,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { app, explain, useApp } from "../store.ts";
 import type { Task } from "../protocol.ts";
 import type { Command, Session, Tool } from "../state.ts";
+import { spentFor } from "../tools.ts";
 import { forgetStyles, withStyles } from "../xtermStyles.ts";
 import { Icon, useCopied } from "./bits.tsx";
 import { Ansi } from "./Colored.tsx";
@@ -96,10 +97,14 @@ function useSeconds(task: Task | undefined): number {
   return task.seconds + (running && task.at ? (Date.now() - task.at) / 1000 : 0);
 }
 
-function JobRow({ session, task }: { session: Session; task: Command }) {
-  const seconds = useSeconds(task), running = task.status === "running" && !task.gone;
+/** The same command as the engine lists it now: only there is since when its seconds count */
+const clocked = (session: Session, task: Command | undefined): Task | undefined => session.tasks.find((x) => `${session.engine}:${x.id}` === task?.key) ?? task;
+
+/** said: its last line, where there is room for it */
+export function JobRow({ session, task, said }: { session: Session; task: Command; said?: string }) {
+  const seconds = useSeconds(clocked(session, task)), running = task.status === "running" && !task.gone;
   const state = running ? `${task.foreground ? "" : t`后台 · `}${spentFor(seconds)}` : t(STATUS[task.status] ?? task.status);
-  const inner = <><Icon name="terminal" /><code>{task.command}</code><small>{state}</small></>;
+  const inner = <><Icon name="terminal" /><code>{task.command}</code>{said && <span className="said-last">{said}</span>}<small>{state}</small></>;
   return (
     <div className="job" data-running={running || undefined}>
       {task.gone ? <span className="open" title={t`这条命令属于之前那次运行，输出已经不在了`}>{inner}</span> : (
@@ -161,7 +166,7 @@ export function JobView({ session, job, command }: { session: Session; job: stri
     return () => { alive = false; clearInterval(timer); };
   }, [session.id, job, running]);
   useLayoutEffect(() => { if (pinned.current && box.current) box.current.scrollTop = box.current.scrollHeight; }, [text, filter]);
-  const seconds = useSeconds(task), foreground = Boolean(task?.foreground);
+  const seconds = useSeconds(clocked(session, task)), foreground = Boolean(task?.foreground);
   const state = isServer ? (running ? t`运行中` : t`已经退出`) : task ? (running ? spentFor(seconds) : t(STATUS[task.status] ?? task.status)) : t`已结束`;
   const stop = () => (isServer ? void app.transport.request("server_stop", { session_id: session.id }).catch(console.warn) : app.send({ type: "stop_task", session_id: session.id, id: job }));
   const shown = text && filter.trim() ? text.split("\n").filter((l) => l.toLowerCase().includes(filter.trim().toLowerCase())).join("\n") : text;
@@ -198,4 +203,3 @@ export function JobView({ session, job, command }: { session: Session; job: stri
 }
 
 const STATUS: Record<string, string> = { completed: "已完成", failed: "失败了", "timed out": "超时了", "stopped by the user": "已停止" };
-const spentFor = (seconds: number) => (seconds < 60 ? t`${Math.round(seconds)} 秒` : t`${Math.floor(seconds / 60)} 分 ${Math.round(seconds % 60)} 秒`);

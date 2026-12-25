@@ -14,6 +14,7 @@ address from there would send a key to a stranger.
 
 import json
 import os
+import threading
 import uuid
 from pathlib import Path
 
@@ -39,8 +40,8 @@ VARIABLES = {
     "ask_timeout": "MINICODER_ASK_TIMEOUT", **SWITCHES,
 }
 DEFAULTS = {
-    "search": "auto", "mode": "review", "max_context": 512_000, "ask_mode": "auto", "ask_timeout": 60,
-    **dict.fromkeys(SWITCHES, False), "skills": True, "browser_check": True, "suggest_next": True, "efforts": {},
+    "search": "auto", "mode": "auto", "max_context": 512_000, "ask_mode": "auto", "ask_timeout": 60,
+    **dict.fromkeys(SWITCHES, False), "skills": True, "background": True, "browser_check": True, "suggest_next": True, "efforts": {},
     "disabled_skills": [], "disabled_plugins": [],
 }
 CONTEXT = (16_000, 2_000_000)  # tokens. With less there is no room for the tools and a few files
@@ -69,20 +70,24 @@ def read() -> dict:
     return values
 
 
+_lock = threading.Lock()  # between reading and writing the file
+
+
 def save(changes: dict) -> None:
     """Raises ValueError or OSError with a text for the user."""
     if not isinstance(changes, dict) or not changes.keys() <= DEFAULTS.keys():
         raise ValueError("unknown setting")
-    values = {**read(), **{name: _checked(name, value) for name, value in changes.items()}}
-    # only what is different, so that a default that changes later reaches everybody who has not chosen
-    values = {name: value for name, value in values.items() if value != DEFAULTS[name]}
-    # Preserve explicit opt-out even when False is the static default.
-    old = _stored()
-    if "web" in changes or "web" in old:
-        values["web"] = changes.get("web", old.get("web"))
-    else:
-        values.pop("web", None)
-    _replace(FILE, json.dumps(values, ensure_ascii=False, indent=2) + "\n")
+    with _lock:
+        values = {**read(), **{name: _checked(name, value) for name, value in changes.items()}}
+        # only what is different, so that a default that changes later reaches everybody who has not chosen
+        values = {name: value for name, value in values.items() if value != DEFAULTS[name]}
+        # Preserve explicit opt-out even when False is the static default.
+        old = _stored()
+        if "web" in changes or "web" in old:
+            values["web"] = changes.get("web", old.get("web"))
+        else:
+            values.pop("web", None)
+        _replace(FILE, json.dumps(values, ensure_ascii=False, indent=2) + "\n")
 
 
 def _checked(name: str, value):

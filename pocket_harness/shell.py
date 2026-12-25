@@ -61,6 +61,10 @@ def _git_bash() -> str | None:
     return None
 
 
+# Python keeps back what it prints into a file, until it is a few thousand characters: the window would show nothing of
+# a script that runs, and nobody could wait for a line of it
+AS_IT_COMES = {"PYTHONUNBUFFERED": "1"}
+
 _CODE_PAGE = "mbcs" if os.name == "nt" else "utf-8"  # mbcs: that of the system, whatever it is
 _CUT = {"begin": re.compile(rb"\A[\x80-\xbf]{1,3}"),
         "end": re.compile(rb"(?:[\xc2-\xdf]|[\xe0-\xef][\x80-\xbf]?|[\xf0-\xf4][\x80-\xbf]{0,2})\Z")}
@@ -137,6 +141,7 @@ def spawn_shell(command: str | list[str], **kwargs) -> subprocess.Popen:
         kwargs["creationflags"] = kwargs.get("creationflags", 0) | _CREATE_SUSPENDED
         kwargs["env"] = _speaking_utf8(kwargs.get("env"))
     bash = None if isinstance(command, list) else _git_bash()
+    kwargs["env"] = {**AS_IT_COMES, **(os.environ if kwargs.get("env") is None else kwargs["env"])}
     if isinstance(command, list):
         proc = subprocess.Popen(command, **kwargs)
     elif bash is not None:

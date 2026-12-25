@@ -11,12 +11,12 @@ elsewhere) stop for a yes first. ~/.minicoder/permissions.json refines that with
 
 How often the user is asked depends on the mode, which can change at any time:
 
-    review  the default. Files in the working directory are changed without asking,
+    review  files in the working directory are changed without asking,
             except those that act later (CONTROL_FILES), and bash does not ask while
             it runs in a sandbox, unless it destroys a lot. Leaving the sandbox asks
             the user, never a model. Without any sandbox, only commands that
             obviously just look run without a question
-    auto    what is left is judged by a model instead of the user (review.py). It
+    auto    the default of the window. What is left is judged by a model instead of the user (review.py). It
             comes back to the user after several refusals, for an ask rule, and
             for the few things in _only_the_user()
     full    asks for nothing and uses no sandbox (--yes). Nothing is held back but
@@ -65,11 +65,12 @@ import os
 import re
 import sys
 import threading
+import time
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
-from . import trust
+from . import evidence, trust
 from .memory import looks_secret
 from .review import Verdict
 from .sandbox import SandboxError
@@ -185,7 +186,7 @@ class Permission:
     why and no rule is in force; whoever passed the path has to check it."""
 
     READ_ONLY = frozenset({"read_file", "read_document", "glob", "grep", "search_code", "load_skill", "todo_write", "tool_search", "history_search",
-                           "web_search", "browser_read", "browser_screenshot", "browser_console", "ask_user", "suggest_next"})
+                           "web_search", "browser_read", "browser_screenshot", "browser_console", "ask_user", "suggest_next", "wait", "stop_task"})
     # browser_read and the like show a page that was agreed to when it was opened.
     # What plan mode and research sub-agents may use. web_fetch changes nothing
     # here either, but the address itself can carry data away, so it asks first
@@ -198,7 +199,8 @@ class Permission:
     def __init__(self, ask=None, allow_all: bool = False, persist_path: Path | None = None,
                  workspace: str | Path | None = None, readable=None, mode: str = "review"):
         # ask(tool_name, arguments) -> "once" | "always" | "deny"
-        self.unattended = False
+        self.unattended = False  # nobody can be asked: a model judges what it may (_unattended). "strict": nothing is judged, what needs a yes is refused
+        self._once: list[tuple[str, str]] = []  # calls that a review has blocked and the user has let through, each for one time
         self.team = lambda: False  # the user has asked for sub-agents: /swarm, or a second model. See start.py
         self.ask = ask
         self.mode = "full" if allow_all else mode
@@ -221,6 +223,7 @@ class Permission:
         self.reviewer = None  # review.Reviewer, who decides in auto mode instead of the user
         # on_review(tool_name, arguments, verdict): None when it begins, then the Verdict
         self.on_review = None
+        self._reviewed = threading.local()  # the latest review of this thread, see reviewed()
         self.blocked: str | None = None  # while the user is asked after refusals: the reason of the last one
         self._written: set[str] = set()  # the allow rules that the file had when we last looked
         self._reason = ""
@@ -308,15 +311,39 @@ class Permission:
         with self._lock:
             self._catch_up()
             if self.unattended:
-                return self._unattended(tool_name, arguments)
+                return self._unattended(tool_name, arguments, history)
             if tool_name == "preview_server" and arguments.get("action") != "start":
                 return None  # its own server
             return self._check(tool_name, arguments, history)
 
-    def _unattended(self, tool_name, arguments):
-        """No approval fallback, including saved broad grants and model reviews."""
+    def allow_once(self, tool_name: str, arguments: dict) -> None:
+        """The user has looked at a call that the review has blocked, and lets it through, this very one and one time."""
+        with self._lock:
+            self._once.append(_exactly(tool_name, arguments))
+
+    def _let_through(self, tool_name: str, arguments: dict) -> bool:
+        call = _exactly(tool_name, arguments)
+        if call not in self._once:
+            return False
+        self._once.remove(call)
+        return True
+
+    def _unattended(self, tool_name, arguments, history):
+        """Nobody can be asked. What is harmless runs, what may be judged by a model is judged, stricter than usual (review.UNATTENDED),
+        and what only the user can decide waits for them: the refusal says so, and the rest of the work goes on."""
         if self.allow_all or self.workspace is None:
             return "Permission denied: unattended tasks require a workspace and restricted permissions."
+        if self.unattended != "strict" and self.reviewer is not None:
+            if blocked := self._forbidden(tool_name, arguments):
+                return blocked
+            if self._stopped_by("ask", tool_name, arguments) or self._new_skill(tool_name, arguments) or self._only_the_user(tool_name, arguments) \
+                    or tool_name in ("computer", "pocket_harness") or (tool_name == "browser_act" and arguments.get("action") == "handoff"):
+                return f"Permission denied: only the user can decide about this {tool_name} call, and they are away. Go on with the rest, and tell them at the end what is left."
+            if tool_name == "preview_server" and arguments.get("action") != "start":
+                return None
+            if self._needs_no_question(tool_name, arguments):
+                return None
+            return self._review(tool_name, arguments, history)
         if blocked := self._forbidden(tool_name, arguments):
             return blocked
         if self._stopped_by("ask", tool_name, arguments) or self._new_skill(tool_name, arguments):
@@ -327,7 +354,7 @@ class Permission:
             if _is_high_risk_command(arguments.get("command")):
                 return "Permission denied: high-risk commands are not allowed during unattended tasks."
         elif tool_name not in FILE_WRITERS | {"git", "read_file", "read_document", "glob", "grep", "search_code",
-                                              "todo_write", "load_skill", "tool_search", "history_search"}:
+                                              "todo_write", "load_skill", "tool_search", "history_search", "wait", "stop_task"}:
             return "Permission denied: external actions and delegation are disabled for unattended tasks."
         if not self._needs_no_question(tool_name, arguments):
             return "Permission denied: outside unattended permissions. Report this step if it is required."
@@ -352,6 +379,8 @@ class Permission:
             if any(self._allows(rule, tool_name, arguments) and not self._too_broad(rule) for rule in self.rules["allow"]):
                 return None
             if self._reviews() and not self._only_the_user(tool_name, arguments):
+                if self._let_through(tool_name, arguments):
+                    return None
                 if tool_name == "bash" and self.only_looks(arguments.get("command"), arguments.get("outside_sandbox")):
                     return None
                 cache_key = self._session_review_key(tool_name, arguments)
@@ -455,17 +484,20 @@ class Permission:
         facts = {"working directory": str(self._base())}
         if self._is_command(tool_name):
             facts["runs in"] = "a sandbox without network that can only write in the working directory" \
-                if tool_name == "bash" and self.confined(arguments.get("outside_sandbox")) else "the user's system, unconfined"
+                if tool_name == "bash" and self.confined(arguments.get("outside_sandbox")) else "the user's system, unconfined" + (
+                    ". What needs the network can only run here, the sandbox has none" if self.sandboxed else "")
         elif tool_name == "browser_act":
             facts |= self.about(tool_name, arguments)
         elif _path_of(tool_name, arguments) is not None:
             facts["outside the working directory"] = self.outside(tool_name, arguments)
+        if there := self._evidence(tool_name, arguments):
+            facts["there now"] = there
         if self.rules["deny"]:
             facts["the user forbids"] = [str(rule) for rule in self.rules["deny"]]
         self._tell(tool_name, arguments, None)
         verdict = None
         try:
-            verdict = self.reviewer.review(tool_name, arguments, history(), facts, plan)
+            verdict = self.reviewer.review(tool_name, arguments, history(), facts, plan, **({"alone": True} if self.unattended else {}))
         finally:
             self._tell(tool_name, arguments, verdict or Verdict("error", "interrupted"))
         self._last_verdict = verdict.decision
@@ -485,7 +517,37 @@ class Permission:
             "workaround. Choose a safer way if there is one, or go on with the rest and tell the user what is left."
         )
 
+    def _named(self, tool_name: str, arguments: dict) -> list[Path]:
+        """The files and folders that exist and that this call is about."""
+        from .tools.bash import get_tracked_cwd
+        if self._is_command(tool_name):
+            command = arguments.get("command")
+            here = Path(get_tracked_cwd() or self._base())
+            return evidence.named(_normalize_command_vars(command), here, _split_tokens) if isinstance(command, str) else []
+        path = _path_of(tool_name, arguments) if tool_name in FILE_WRITERS else None
+        return [path] if path is not None and path.exists() else []
+
+    def _evidence(self, tool_name: str, arguments: dict) -> dict:
+        def readable(path: Path) -> bool:
+            call = {"file_path": str(path)}
+            return not _holds_secrets("read_file", call) and not looks_private(_resolve(path)) \
+                and self._stopped_by("deny", "read_file", call) is None and self._stopped_by("ask", "read_file", call) is None
+        try:
+            return evidence.about(self._named(tool_name, arguments), readable)
+        except (OSError, ValueError):
+            return {}
+
+    def reviewed(self) -> dict | None:
+        """What the review said of the call that this thread has just checked, and how long it took. None: there was none."""
+        found, self._reviewed.last = getattr(self._reviewed, "last", None), None
+        return found
+
     def _tell(self, tool_name: str, arguments: dict, verdict: Verdict | None) -> None:
+        if verdict is None:
+            self._reviewed.began = time.monotonic()
+        else:
+            self._reviewed.last = {"decision": verdict.decision, "reason": verdict.reason,
+                                   "ms": int((time.monotonic() - self._reviewed.began) * 1000)}
         if self.on_review is not None:
             self.on_review(tool_name, arguments, verdict)
 
@@ -514,7 +576,8 @@ class Permission:
                 return ("bash_dev", outside, core)
             # Only cache exact repeats of simple commands without expansion or redirection.
             if not re.search(r"[`$<>]|<\(|>\(", command):
-                return ("bash_exact", outside, " ".join(command.split()))
+                # what was allowed was this command with these files: a script that has changed since is another one
+                return ("bash_exact", outside, " ".join(command.split()), _state(self._named(tool_name, arguments)))
         return None
 
     def _normalize_dev_command(self, command: str) -> str | None:
@@ -984,6 +1047,26 @@ def _translate(pattern: str) -> str:
         pattern, suffix = pattern[:-3], "(?:/.*)?"
     parts = {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
     return "".join(parts.get(p) or re.escape(p) for p in re.split(r"(\*\*/|\*\*|\*|\?)", pattern) if p) + suffix
+
+
+def _exactly(tool_name: str, arguments: dict) -> tuple[str, str]:
+    return tool_name, json.dumps(arguments, sort_keys=True, ensure_ascii=False, default=str)
+
+
+def looks_private(path: Path) -> bool:
+    """Where keys and logins are: nothing of it goes to a model."""
+    from .local_sandbox import CREDENTIALS  # it imports this module
+    return any(path.is_relative_to(_resolve(Path(c).expanduser())) for c in CREDENTIALS)
+
+
+def _state(paths: list[Path]) -> tuple:
+    def of(path: Path):
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        return None if path.is_dir() else (stat.st_mtime_ns, stat.st_size)
+    return tuple((str(p), of(p)) for p in paths)
 
 
 def _is_dotenv(name: str) -> bool:

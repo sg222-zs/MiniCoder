@@ -192,7 +192,10 @@ fn read_dropped(shell: State<Shell>, id: usize) -> Result<Response, String> {
 }
 
 #[tauri::command(async)]
-fn notify(app: AppHandle, title: String, body: String, session_id: String) {
+fn notify(app: AppHandle, title: String, body: String, session_id: String, urgent: bool) {
+    if let (true, Some(window)) = (urgent, app.get_webview_window("main")) {
+        let _ = window.request_user_attention(Some(tauri::UserAttentionType::Critical));
+    }
     let mut note = notify_rust::Notification::new();
     note.summary(&title).body(&body.replace('&', "&amp;").replace('<', "&lt;")); // may contain markup on Linux
     #[cfg(target_os = "linux")]

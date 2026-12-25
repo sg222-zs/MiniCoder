@@ -248,7 +248,12 @@ class SkillLoader:
         return "\n".join(lines)
 
     def find(self, name) -> Skill | None:
-        return self.skills.get(name.strip().lower()) if isinstance(name, str) else None
+        """One that is not known may have come since: the user has copied it there while the conversation is open."""
+        if not isinstance(name, str) or not NAME_RE.match(name.strip().lower().replace(":", "")):
+            return None
+        if (name := name.strip().lower()) not in self.skills:
+            self.scan()
+        return self.skills.get(name)
 
     def called(self, text: str) -> Skill | None:
         """The skill that the user starts with this message: /name, and what it is about."""
@@ -264,7 +269,7 @@ class SkillLoader:
     def load(self, name: str, by_user: bool = False) -> str:
         skill = self.find(name)
         if skill is None:
-            available = ", ".join(n for n, s in self.skills.items() if s.by_model) or "none"
+            available = ", ".join(n for n, s in self.skills.items() if s.by_model or by_user) or "none"
             return f"Error: unknown skill '{name}'. Available: {available}"
         if not skill.by_model and not by_user:
             return f"Error: only the user can start this skill, by writing /{skill.name}. Suggest it if it fits."

@@ -41,7 +41,7 @@ import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
-from .. import attachments, limits, searchsource, trust
+from .. import attachments, limits, searchsource, tally, trust
 from .. import plugins as plugins_module
 from .. import skills as skills_module
 from ..background import read_log
@@ -70,9 +70,11 @@ from .skillimport import Import
 
 PROTOCOL_VERSION = 3
 MAX_IDLE = 4  # processes that wait although nobody looks; each takes about 30 MB
+CALM = 1 / 4  # the same, while all that comes is thinking: of that the page shows half a line. Drawing it 20 times a second took a sixth of a core
+THOUGHTS = frozenset({"reasoning_delta", "call_delta", "tasks_said"})
 FRAME = 1 / 20  # seconds between two messages about what changes all the time. The first one goes at once
 PROBE_AGAIN = 600  # seconds until a service that did not say which search it has is asked again
-FORWARDED = {"check_version", "finish_task", "user_message", "withdraw_message", "send_now", "remember", "approval_response", "question_response", "question_hold", "interrupt", "set_plan_mode", "set_mode", "set_model", "undo", "undo_turn", "stop_task", "to_background", "side_question", "rewind", "set_effort", "set_executor", "board_post", "compact"}
+FORWARDED = {"check_version", "finish_task", "user_message", "withdraw_message", "send_now", "remember", "approval_response", "question_response", "question_hold", "interrupt", "set_plan_mode", "set_mode", "set_model", "undo", "undo_turn", "stop_task", "to_background", "side_question", "rewind", "set_effort", "set_executor", "board_post", "compact", "set_goal", "allow_once"}
 
 
 class Host:
@@ -211,7 +213,8 @@ class Host:
                  **({"task": e.task} if e.task else {}),
                  "browser": self.browser.state(e.session_id),
                  "server": server.state() if (server := self.browser.servers.get(e.session_id)) is not None else None,
-                 "preview": e.preview and e.preview[:80], "finished": e.finished} for e in self.sessions.values()]
+                 "preview": e.preview and e.preview[:80], "finished": e.finished,
+                 **({"asks": e.asks} if e.status == "waiting" and e.asks else {}), **({"last": e.last} if e.last else {})} for e in self.sessions.values()]
 
     async def projects(self) -> list[dict]:
         begun = [e for e in self.sessions.values() if not e.empty]
@@ -665,6 +668,7 @@ class Host:
 
     def _settings(self) -> dict:
         store, environment, known = providers.read(), providers.from_environment(), limits.read_json(limits.FILE)
+        speed = limits.read_json(tally.FILE)
         listed = [*([environment] if environment and not store["hidden"] else []), *store["providers"]]
         active = providers.choose(store)
         shown = [{**{k: v for k, v in p.items() if k != "key"}, "key": bool(p.get("key") or self.keys.get(p["id"])),
@@ -673,6 +677,7 @@ class Host:
         for p in shown:  # how long each of its models can think. null: nobody knows
             p["efforts"] = {m: supported(m, limits.recall(limits.key_of(p["endpoint"] or p["base_url"], m), known).get("efforts"))
                             for m in dict.fromkeys([*p["models"], p["model"]]) if m}
+            p["speed"] = {m: found for m in p["efforts"] if (found := tally.recall(limits.key_of(p["endpoint"] or p["base_url"], m), speed))}
         return {**settings.describe(), "providers": shown, "active": active and active["id"],
                 "hidden": bool(environment and store["hidden"])}
 
@@ -962,6 +967,19 @@ class Client:
             # a reply comes in up to hundreds of pieces a second, and each goes through three programs
             if (early := began + FRAME - time.monotonic()) > 0:
                 await asyncio.sleep(early)
+            while (left := began + CALM - time.monotonic()) > 0 and self._only_thinks():
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self._host.bell.wait(), left)
+
+    def _only_thinks(self) -> bool:
+        """Is there something new, and nothing that somebody waits to see?"""
+        news = []
+        for engine, stream, after in self._watching.values():
+            events = engine.since(after) if stream == engine.stream else None
+            if events is None:
+                return False  # it has to start over
+            news += events
+        return bool(news) and all(e["type"] in THOUGHTS for e in news)
 
     async def _catch_up(self, session_id: str) -> None:
         if session_id not in self._watching:

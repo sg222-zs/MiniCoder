@@ -201,7 +201,7 @@ class ContextManager:
     def has_summary_prefix(cls, messages: list[dict]) -> bool:
         if len(messages) < 2 or messages[0].get("role") != "user":
             return False
-        content, answer = messages[0].get("content"), {k: v for k, v in messages[1].items() if k != "at"}
+        content, answer = messages[0].get("content"), {k: v for k, v in messages[1].items() if k not in ("at", "spent")}
         if not isinstance(content, str):
             return False
         return any(

@@ -41,6 +41,7 @@ from .changes import position
 LOG_DIR = Path.home() / ".minicoder" / "web"
 _COLORS = re.compile(r"\x1b\[[0-9;]*m")  # some libraries color even a pipe, with FORCE_COLOR set
 DELTAS = ("text_delta", "reasoning_delta", "side_delta")
+PASSING = ("call_delta", "tasks_said")  # only for the moment: they are in no record
 # Not `python -m pocket_harness`: that looks for modules in the current directory
 # first, so an openai.py in the project would run here, outside the sandbox.
 # -c does the same by putting "" in front of the path, but lets us take it out
@@ -113,6 +114,8 @@ class Engine:
         self._sent = 0  # messages that the child has not begun with
         self._approvals: set[str] = set()
         self._questions: set[str] = set()
+        self.asks: dict | None = None  # what the user is asked, in short, for a notification: {"name", "about"}
+        self.last: dict | None = None  # how the last turn ended, and how its answer begins: {"status", "text"}
         self._turn_start = 0  # index in log
         self._written = 0  # index in log: the events of the turn before it are in the record on disk
         self.before_turn: tuple | None = None  # the position() in the files when the last turn began
@@ -224,8 +227,6 @@ class Engine:
                 secrets = [self._used_settings.get(k) or os.getenv(k) for k in (*API_KEYS, "TAVILY_API_KEY")]
                 rows = await asyncio.to_thread(lookup, self.session_id, self.log.copy(), scope, event["arguments"], secrets)
                 reply["result"] = {"rows": rows}
-            elif self.task and self.task["status"] == "running" and self.task["settings"]["unattended"]:
-                raise BrowserError("Browser and search unavailable during unattended tasks")
             elif event.get("type") == "harness_request":
                 if self._harness is None:
                     raise BrowserError("this can only be done in the desktop program")
@@ -352,10 +353,12 @@ class Engine:
                 self._write_turn()
         elif kind == "approval_requested":
             self._approvals.add(event["request_id"])
+            self.asks = {"name": event["name"], "about": _short(event["arguments"])}
         elif kind == "approval_resolved":
             self._approvals.discard(event["request_id"])
         elif kind == "question_requested":
             self._questions.add(event["request_id"])
+            self.asks = {"name": "ask_user", "about": _line(next((q.get("question", "") for q in event["questions"]), ""))}
         elif kind == "question_resolved":
             self._questions.discard(event["request_id"])
         elif kind in ("tool_started", "tool_finished") and self._in_turn:
@@ -363,6 +366,7 @@ class Engine:
         elif kind == "turn_finished":
             self._in_turn = False
             self.finished = self.seq
+            self.last = {"status": event["status"], "text": _line(event.get("error") or self._answer())}
             self.used = time.monotonic()
             self._write_turn()
         elif kind in ("compact_started", "compact_finished"):
@@ -387,6 +391,16 @@ class Engine:
             self._compacting = False
         self._on_change()
 
+    def _answer(self) -> str:
+        """The last thing that the model has said in this turn."""
+        said = []
+        for e in reversed(self.log):
+            if e["type"] == "text_delta":
+                said.append(e["text"])
+            elif said or e["type"] == "turn_started":
+                break
+        return "".join(reversed(said))
+
     def since(self, after: int) -> list[dict] | None:
         """The events that a client which has read up to `after` does not have yet. None: it stopped
         in the middle of a text that was joined since, so it has to start over."""
@@ -402,6 +416,17 @@ class Engine:
         """What the running turn has added to the log since the last time goes into the record."""
         save_history(self.session_id, self.log[self._written:])
         self._written = len(self.log)
+
+
+def _line(text: str, longest: int = 140) -> str:
+    """The first line that says something, without the marks of Markdown."""
+    line = next((found for line in str(text).splitlines() if (found := " ".join(re.sub(r"^[\s>#|]+|[*`]+|^\s*[-=]{3,}\s*$", "", line).split()))), "")
+    return line if len(line) <= longest else line[:longest - 1] + "…"
+
+
+def _short(arguments: dict) -> str:
+    """What a call is about."""
+    return _line(next((v for k in ("command", "file_path", "url", "text", "name") if isinstance(v := arguments.get(k), str) and v), ""))
 
 
 def _search(arguments):
@@ -440,7 +465,7 @@ def coalesce(events: list[dict]) -> list[dict]:
         group = list(group)
         if kind in DELTAS:
             merged.append({**group[-1], "text": "".join(e["text"] for e in group)})
-        elif kind == "call_delta":
+        elif kind in PASSING:
             merged.append(group[-1])
         else:
             merged += group
@@ -578,7 +603,7 @@ def save_history(session_id: str, turn: list[dict]) -> None:
     try:
         LOG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
         with (LOG_DIR / f"{session_id}.jsonl").open("a", encoding="utf-8", errors="replace") as f:
-            for event in coalesce([e for e in turn if not e["type"].startswith("side_") and e["type"] != "call_delta"]):  # those are not part of the conversation
+            for event in coalesce([e for e in turn if not e["type"].startswith("side_") and e["type"] not in PASSING]):  # those are not part of the conversation
                 f.write(json.dumps(event, ensure_ascii=False) + "\n")
     except OSError:
         pass  # the session file still has the conversation; only details are lost

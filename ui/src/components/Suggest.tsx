@@ -23,6 +23,7 @@ const ACTIONS: Action[] = [
   { name: "分支对话", text: "从最新的位置另开一个对话，原来的保留。/branch 后面可以写名字", icon: "fork", run: () => void app.askBranch(app.state.view), only: "conversation", also: "branch" },
   { name: "固定约束", text: "发送 /pin 名称 要求，同名更新，/unpin 名称 解除", icon: "book", run: () => { app.edit(app.state.view, { text: "/pin " }); app.focusField(); }, also: "pin" },
   { name: "协作", text: "/swarm 后面写任务：几个 agent 同时做，适合能分成几块、互不依赖的工作", icon: "agent", run: () => { app.edit(app.state.view, { text: "/swarm " }); app.focusField(); }, also: "swarm" },
+  { name: "目标", text: "/goal 后面写要达到什么：一直做到达到为止，结束前由独立的模型核对", icon: "check", run: () => { app.edit(app.state.view, { text: "/goal " }); app.focusField(); }, also: "goal" },
   { name: "记住", text: "写在 /remember 后面的话会记到记忆里", icon: "book", run: () => { app.edit(app.state.view, { text: "/remember " }); app.focusField(); }, only: "conversation", also: "remember" },
   { name: "供应商", text: "添加或切换模型供应商", icon: "cube", run: () => app.openSettings("models") },
   { name: "设置", text: "权限、规则和外观", icon: "settings", run: () => app.openSettings("behaviour") },

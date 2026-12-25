@@ -38,7 +38,8 @@ export interface Shell {
   removeProvider(id: string): Promise<Settings & { busy: number }>;
   attachDropped(session_id: string, id: number): Promise<Attachment>;
   readDropped(id: number): Promise<ArrayBuffer>;
-  notify(title: string, body: string, session_id: string): void;
+  /** urgent: also in the task bar, until the window is opened */
+  notify(title: string, body: string, session_id: string, urgent: boolean): void;
   openLink(url: string): void;
   reveal(path: string): void;
   /** a terminal in the panel, in the folder where the conversation works (U13, desktop/src/pty.rs).
@@ -118,7 +119,7 @@ export class DesktopTransport extends Transport {
     removeProvider: (id) => invoke("remove_provider", { id }),
     attachDropped: (sessionId, id) => invoke("attach_dropped", { sessionId, id }),
     readDropped: (id) => invoke("read_dropped", { id }),
-    notify: (title, body, sessionId) => void invoke("notify", { title, body, sessionId }).catch(console.warn),
+    notify: (title, body, sessionId, urgent) => void invoke("notify", { title, body, sessionId, urgent }).catch(console.warn),
     openLink: (url) => void invoke("open_link", { url }).catch(console.warn),
     reveal: (path) => void invoke("reveal", { path }).catch(console.warn),
     openTerminal: (sessionId, cols, rows, output) => {

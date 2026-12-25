@@ -27,6 +27,8 @@ drive it this way, see start.py for how it is started.
     {"type": "side_question", "text": "..."}       at once, also mid-turn: answered beside the conversation, without
         tools. Events: side_started (id, text), side_delta (id, text), side_finished (id, error or null, usage)
     {"type": "approval_response", "request_id": "...", "decision": "once|always|deny"}
+    {"type": "allow_once", "name": "bash", "arguments": {...}}   a call that the review has blocked may run after all, this very one and
+        one time. The client then sends a message of the user that says so, or the model would not try it again
     {"type": "interrupt"}                          stop the running turn
     {"type": "set_plan_mode", "enabled": true}     at once, also mid-turn
     {"type": "set_mode", "mode": "review|auto|plan|full"}   from the next tool call on.
@@ -45,6 +47,7 @@ drive it this way, see start.py for how it is started.
         found something worth keeping. Or error, if memory is off or the note cannot be kept
     {"type": "mcp_reconnect", "name": "fs"}       start that MCP server again. Event: mcp_changed (servers), as `mcp` in ready
     {"type": "stop_task", "id": "bg_1"}            a command in the background
+    {"type": "set_goal", "condition": "…"}        what /goal in a message does, but without a turn. null: no goal any more. Event: goal_changed
     {"type": "to_background", "id": "bg_2"}        the bash call stops waiting for it
     {"type": "compact"}                            replace all but the end of the conversation by a summary, after the
         turns queued before it. interrupt stops it. Events: compact_started, compact_finished
@@ -173,9 +176,11 @@ class Server:
         self._agent, self._runners = agent, [r for r in runners if r is not None]
         agent.check_interrupt = self.check
         agent.incoming = self._take
+        agent.called = self._called
         agent.later = lambda job: threading.Thread(target=job, daemon=True).start()
         if agent.background is not None:
             agent.background.on_change = self._tasks_changed
+            agent.background.on_said = lambda lines: self.events.emit("tasks_said", lines=lines)
         if pins := constraints.current(agent.messages):
             info["pins"] = list(pins.values())
         if agent.task:
@@ -197,7 +202,8 @@ class Server:
         try:
             self.events.emit("ready", protocol=PROTOCOL_VERSION, model=agent.llm.model, cwd=os.getcwd(),
                              plan_mode=agent.plan_mode, mode=agent.permission.mode if agent.permission else "full",
-                             messages=len(agent.messages), uploads=str(uploads) if uploads else None, effort=self._effort(), **info)
+                             messages=len(agent.messages), uploads=str(uploads) if uploads else None, effort=self._effort(),
+                             goal=agent.goal.state() if agent.goal is not None else None, **info)
             if getattr(agent, "start_mcp", None):
                 agent.start_mcp()
             threading.Thread(target=self._read_loop, name="stdin", daemon=True).start()
@@ -222,6 +228,10 @@ class Server:
                         self.events.emit("task_updated", task=summary(agent.task))
                     if save is not None:
                         save()
+                    continue
+                if command["type"] == "save":
+                    if save is not None:
+                        self._saved(save)
                     continue
                 if command["type"] == "compact":
                     self._compact()
@@ -375,7 +385,7 @@ class Server:
             agent.task = run.data if run else None
             if run:
                 if agent.permission:
-                    agent.permission.unattended = run.unattended or run.unknown
+                    agent.permission.unattended = "strict" if run.unknown else run.unattended
                 for model in run.models:
                     model.task_budget = run
                 seconds = max(0, run.settings["timeout_s"] - run.elapsed)
@@ -463,6 +473,18 @@ class Server:
             if files is not None:
                 found.append({**command, "attachments": files})
         return found
+
+    def _called(self) -> str | None:
+        """Agent.called: what of the queue would wake a turn that rests. Not its end: the turn still finishes its work."""
+        with self._arrived:
+            for cmd in self._commands:
+                if cmd is None:
+                    return None
+                if cmd["type"] != "user_message":
+                    return "other"
+                if not cmd.get("follow_up"):
+                    return "message"
+            return "other" if self._commands else None
 
     def _withdraw(self, id) -> None:
         with self._arrived:
@@ -807,6 +829,11 @@ class Server:
             if answer is None:
                 return f"no approval is waiting under request_id {request_id!r}"
             answer.put(command["decision"])
+        elif kind == "allow_once":
+            name, arguments = command.get("name"), command.get("arguments")
+            if self._agent.permission is None or not isinstance(name, str) or not isinstance(arguments, dict):
+                return "allow_once needs a 'name' and 'arguments'"
+            self._agent.permission.allow_once(name, arguments)
         elif kind == "question_response":
             request_id = command.get("request_id")
             action = command.get("action")
@@ -893,6 +920,15 @@ class Server:
         elif kind == "stop_task":
             if self._agent.background is None or not self._agent.background.stop(str(command.get("id"))):
                 return "this command does not run any more"
+        elif kind == "set_goal":
+            condition = command.get("condition")
+            if condition is not None and (not isinstance(condition, str) or not condition.strip()):
+                return "set_goal needs a 'condition', or null for none"
+            self._agent.set_goal(condition)
+            with self._lock:
+                active = self._active
+            if not active:  # a turn saves by itself
+                self._put({"type": "save"})
         elif kind == "to_background":
             if self._agent.background is None or not self._agent.background.to_background(str(command.get("id"))):
                 return "this command does not run in the foreground any more"

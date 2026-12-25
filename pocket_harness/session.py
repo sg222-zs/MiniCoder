@@ -90,11 +90,11 @@ def _first_words(session: dict) -> str:
 
 
 def save_session(messages: list[dict], model: str, session_id: str | None = None, *, cwd: str | None = None,
-                 unfinished: str | None = None, task: dict | None = None) -> str:
+                 unfinished: str | None = None, task: dict | None = None, goal: dict | None = None) -> str:
     """Save conversation to disk. Returns the session ID.
     unfinished: "running" while a turn runs, "closed" if the program was closed before it ended (U6c)."""
     return _write_session(messages, model, _normalize_session_id(session_id), create_only=False, cwd=cwd,
-                          unfinished=unfinished, task=task)
+                          unfinished=unfinished, task=task, goal=goal)
 
 
 # session file -> (what it looked like after we wrote it, what _write_session() needs of it). A turn saves after
@@ -119,6 +119,7 @@ def _existing(path: Path) -> dict:
 def _write_session(
     messages: list[dict], model: str, session_id: str, *, create_only: bool, cwd: str | None,
     title: str | None = None, forked_from: dict | None = None, unfinished: str | None = None, task: dict | None = None,
+    goal: dict | None = None,
 ) -> str:
     """What the user has set in a saved conversation, or where it comes from, stays when it is saved again."""
     SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
@@ -136,7 +137,7 @@ def _write_session(
         "messages": messages,
     }
     kept = {name: value for name in ("pinned_at", "archived_at") if isinstance(value := existing.get(name), str)}
-    more = {"task": task, "cwd": cwd, "title": title, "forked_from": forked_from, **kept}
+    more = {"task": task, "goal": goal, "cwd": cwd, "title": title, "forked_from": forked_from, **kept}
     data |= {name: value for name, value in more.items() if value}
     if unfinished:  # a turn runs; still there when the file is read next, the program has ended in it
         data["running"] = True
@@ -145,7 +146,7 @@ def _write_session(
     if ContextManager.has_summary_prefix(messages) and (first := _first_words(existing)):
         data["first"] = first  # the list shows it, and the summary has only the latest of them
     signature = _write_file(path, data, create_only)
-    _written[path] = signature, {"first": _first_words(data), **{k: v for k, v in data.items() if k not in ("messages", "task")}}
+    _written[path] = signature, {"first": _first_words(data), **{k: v for k, v in data.items() if k not in ("messages", "task", "goal")}}
     return session_id
 
 
@@ -192,6 +193,7 @@ class SavedSession:
     unfinished: str | None = None
     archived_at: str | None = None  # taken off the list by the user, and can be brought back (U6d)
     task: dict | None = None
+    goal: dict | None = None  # goal.GoalController.state() of one that is not met yet
 
 
 class SessionFormatError(ValueError):
@@ -229,6 +231,7 @@ def read_session(session_id: str) -> SavedSession:
         ("closed" if data.get("closed") is True else "crashed") if data.get("running") is True else None,
         data["archived_at"] if isinstance(data.get("archived_at"), str) and data["archived_at"] else None,
         data["task"] if isinstance(data.get("task"), dict) else None,
+        data["goal"] if isinstance(data.get("goal"), dict) and isinstance(data["goal"].get("condition"), str) else None,
     )
 
 

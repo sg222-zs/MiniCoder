@@ -55,7 +55,26 @@ Pocket Harness 将**权限分类**和**工作区写入**彻底解耦，并按会
 
 ---
 
-## 4. 整轮撤销与快照：`snapshots.py` & `checkpoints.py`
+## 4. 等待和 `/goal`：`background.py`、`wait.py` & `goal.py`
+
+长任务里最浪费的不是干活，是**等**。只会跑命令的模型等一次构建，要反复 `sleep 30` 再看一眼，每看一眼都是一次带着整段对话的请求。
+
+```text
+bash 命令 ── timeout 内结束 ──> 结果直接返回
+         └─ 到时间还没完 ──> 不杀，转到后台，返回编号 bg_1
+                               ├─ 模型有别的事：接着做，结束时结果自动送来
+                               ├─ 下一步要用它：wait(task / text / file / seconds / until)
+                               └─ 没别的事了：直接回答。这一轮歇着，结束时再叫醒模型
+```
+
+- **为什么歇在同一轮里（`Agent._rest`），而不是另开一轮？** 撤销、分支、导出都按“用户的一句话对应一轮”计数，凭空多出一轮，这些全要改。
+- **谁能叫醒它**：命令结束、用户说话。用户排在“下一轮”的消息会让这一轮正常结束，不用等。
+- **一直不出声的命令**（10 分钟没有输出，可能是个服务）：告诉模型一次，由它决定继续等、停掉还是不管。否则一个忘了关的服务会让这一轮永远不结束。
+- **`/goal 条件`**：模型想结束时，另一次不带工具的请求只看证据，判断条件是否成立，不成立就把理由交回去。连续 5 次没达到、中间又没有任何进展，才算卡住。要用户决定的，停下来等，下一条消息接着做。
+
+---
+
+## 5. 整轮撤销与快照：`snapshots.py` & `checkpoints.py`
 
 普通的 `edit_file` 撤销很容易做（写前存一份原文件即可），但**如果 Agent 跑了一条 `bash` 命令改了或删了一堆文件，怎么撤回？**
 
@@ -66,16 +85,17 @@ Pocket Harness 将**权限分类**和**工作区写入**彻底解耦，并按会
 
 ---
 
-## 5. 关键源码导读
+## 6. 关键源码导读
 
 1. `pocket_harness/runs.py`：看 `Run`（预算、回执、重放保护）和 `WorkspaceWriter`（跨进程非阻塞文件锁与 `busy()` 探测）。
 2. `pocket_harness/agent.py`：看 `_writes_workspace()` 和 `_refusal()` 的分层并发控制。
 3. `pocket_harness/host/worktrees.py`：看 Worktree 的创建、状态检查与安全清理。
-4. `pocket_harness/snapshots.py`：看如何借助独立 Git 对象库实现无侵入整轮撤销。
+4. `pocket_harness/tools/wait.py` 和 `pocket_harness/rest.py`：看怎样等而不花 Token。
+5. `pocket_harness/snapshots.py`：看如何借助独立 Git 对象库实现无侵入整轮撤销。
 
 ---
 
-## 6. 动手试一试
+## 7. 动手试一试
 
 看工作区写锁怎样让两个托管任务互斥：
 

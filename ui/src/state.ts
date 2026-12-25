@@ -5,7 +5,7 @@
 // reduce() returns a new Session and leaves the old one as it is. Turns and items
 // that have not changed stay the same objects, so that only what is new is drawn.
 import type {
-  ApprovalRequest, Arguments, Attachment, Constraint, Decision, EffortState, FollowupSuggestion, HostMessage, McpStatus, Memory, Mode, QuestionRequest, QuestionResolutionStatus, Review, SessionEvent, Task, TaskInfo, ToolErrorKind, ToolStatus, Unfinished, Usage,
+  ApprovalRequest, Arguments, Attachment, Constraint, Decision, EffortState, FollowupSuggestion, Goal, HostMessage, McpStatus, Memory, Mode, QuestionRequest, QuestionResolutionStatus, Review, SessionEvent, Spent, Task, TaskInfo, ToolErrorKind, ToolStatus, Unfinished, Usage, Wait,
 } from "./protocol.ts";
 
 export interface Tool {
@@ -19,6 +19,9 @@ export type Note =
   | { note: "interrupted" | "max_rounds" | "cut_off" | "circling" | "history_cut" }
   | { note: "error"; text: string }
   | { note: "retry"; text: string }
+  | { note: "rest_ended" }
+  | { note: "tasks_ended"; tasks: { id: string; command: string; status: string }[] }
+  | { note: "goal"; status: Goal["status"]; reason: string }
   | { note: "compacted"; before: number; after: number; summary: boolean }
   | { note: "images_hidden"; model: string; reason: string }
   | { note: "page_checked"; url: string; errors: string }
@@ -40,6 +43,9 @@ export interface Turn {
   /** null: what comes before the first message */
   user: { text: string; attachments: Attachment[] } | null;
   items: Item[];
+  /** when it began, in ms since 1970. Not there in logs of old versions */
+  began?: number;
+  spent?: Spent;
   /** null: it is running, or was saved without */
   duration_ms: number | null;
   /** when it ended, in ms since 1970, if that is known */
@@ -123,8 +129,13 @@ export interface Session {
   retry: LlmRetry | null;
   /** the call that the model is writing: a long file takes a minute */
   writing: { name: string; about: string; chars: number } | null;
+  /** what the turn waits for, without asking the model anything meanwhile */
+  waits: Wait | null;
+  goal: Goal | null;
   /** commands in the background */
   tasks: Task[];
+  /** the last line that each running command has written, by its ID */
+  said: Record<string, string>;
   /** every command it has run, the oldest first, and every sub-agent */
   commands: Command[];
   subagents: Subagent[];
@@ -144,7 +155,7 @@ export function begin(message: Extract<HostMessage, { type: "reset" }>): Session
   return {
     id: message.session_id, stream: message.stream, after: 0, cwd: message.cwd, project: message.project,
     up: false, running: false, compacting: false, stopped: null, unfinished: null, mcp: [], skills: null, mode: "review", model: "", effort: null, plan: false, planned: false,
-    sandbox: null, sandboxProblem: "", usage: null, turns: [], approvals: [], questions: [], followup: null, todos: [], focus: "", retry: null, writing: null, tasks: [], asides: [], names: {},
+    sandbox: null, sandboxProblem: "", usage: null, turns: [], approvals: [], questions: [], followup: null, todos: [], focus: "", retry: null, writing: null, waits: null, goal: null, tasks: [], said: {}, asides: [], names: {},
     commands: [], subagents: [], board: [], members: [], executor: null, engine: 0,
   };
 }
@@ -183,14 +194,31 @@ function apply(s: Session, e: SessionEvent): void {
       s.pins = e.pins;
       s.task = e.task;
       Object.assign(s, {
-        tasks: [], // those of the process before have ended with it
+        tasks: [], said: {}, // those of the process before have ended with it
         engine: s.engine + 1,
         commands: s.commands.map((c) => ({ ...c, gone: true, ...(c.status === "running" && { status: "stopped by the user" }) })),
         subagents: s.subagents.map((a) => (a.status === "running" || a.status === "waiting" ? { ...a, status: "interrupted" } : a)),
-        up: true, running: false, compacting: false, focus: "", retry: null, stopped: null, unfinished: e.unfinished?.reason ?? null, mcp: e.mcp ?? [], skills: e.skills ?? null, plan: e.plan_mode, mode: e.mode, model: e.model, effort: e.effort ?? null, executor: null, sandbox: e.sandbox, sandboxProblem: e.sandbox_problem ?? "",
+        up: true, running: false, compacting: false, focus: "", retry: null, waits: null, goal: e.goal ?? null, stopped: null, unfinished: e.unfinished?.reason ?? null, mcp: e.mcp ?? [], skills: e.skills ?? null, plan: e.plan_mode, mode: e.mode, model: e.model, effort: e.effort ?? null, executor: null, sandbox: e.sandbox, sandboxProblem: e.sandbox_problem ?? "",
       });
       break;
+    case "goal_changed":
+      // the reason of a check stands in the conversation, for whoever looks why it goes on or has stopped. An error is said by the turn
+      if (s.goal?.status === "checking" && e.goal && e.goal.status !== "error") note(s, e, { note: "goal", status: e.goal.status, reason: e.goal.reason });
+      s.goal = e.goal;
+      break;
+    case "waiting": {
+      const { type: _type, seq: _seq, ...wait } = e;
+      s.waits = wait;
+      break;
+    }
+    case "tasks_ended":
+      note(s, e, { note: "tasks_ended", tasks: e.tasks });
+      break;
+    case "waiting_over":
+      s.waits = null;
+      break;
     case "turn_started": {
+      if (s.goal?.status === "met" || s.goal?.status === "impossible") s.goal = null; // that was before
       s.task = e.task;
       const attachments = e.attachments ?? [];
       s.running = true;
@@ -202,7 +230,7 @@ function apply(s: Session, e: SessionEvent): void {
       // a list that is done belongs to the work before
       if (isTodoSettled(s.todos)) s.todos = [];
       name(s, attachments);
-      s.turns.push({ key: e.seq, user: { text: e.text, attachments }, items: [], duration_ms: null, at: null });
+      s.turns.push({ key: e.seq, user: { text: e.text, attachments }, items: [], duration_ms: null, at: null, ...(e.at && { began: e.at * 1000 }) });
       break;
     }
     case "message_added": {
@@ -324,10 +352,12 @@ function apply(s: Session, e: SessionEvent): void {
       s.retry = null;
       s.planned = s.plan && e.status === "done";
       if (e.usage) s.usage = e.usage;
-      if (s.turns.length) Object.assign(s.turns[s.turns.length - 1]!, { status: e.status, undo: Boolean(e.undo), duration_ms: e.duration_ms ?? null, at: e.at ? e.at * 1000 : null });
+      if (s.turns.length) Object.assign(s.turns[s.turns.length - 1]!, { status: e.status, undo: Boolean(e.undo), duration_ms: e.duration_ms ?? null, at: e.at ? e.at * 1000 : null, ...(e.spent && { spent: e.spent }) });
       if (e.task?.verification && s.turns.length) s.turns[s.turns.length - 1]!.checked = e.task.verification;
       if (e.status === "error") note(s, e, { note: "error", text: e.error ?? "" });
+      else if (e.status === "interrupted" && s.waits?.rest) note(s, e, { note: "rest_ended" });
       else if (e.status !== "done") note(s, e, { note: e.status });
+      s.waits = null;
       break;
     case "turn_undone": {
       const at = s.turns.findLastIndex((t) => t.undo);
@@ -384,6 +414,9 @@ function apply(s: Session, e: SessionEvent): void {
       s.tasks = e.tasks.map((task) => ({ ...task, at: Date.now() })); // its seconds go on from here
       s.commands = remember(s.commands, s.tasks, s.engine);
       break;
+    case "tasks_said":
+      s.said = { ...s.said, ...e.lines };
+      break;
     case "subagent_started":
       s.subagents = [...s.subagents, { key: `${s.engine}:${e.id}`, id: e.id, name: e.name, task: e.task, mode: e.mode, status: "running", steps: [], duration_ms: null }];
       break;
@@ -426,7 +459,7 @@ function apply(s: Session, e: SessionEvent): void {
       if (e.usage) s.usage = e.usage;
       break;
     case "engine_stopped":
-      Object.assign(s, { up: false, running: false, compacting: false, focus: "", retry: null, tasks: [], approvals: [], questions: [], asides: s.asides.map((a) => ({ ...a, running: false })), stopped: { code: e.code, stderr: e.stderr } });
+      Object.assign(s, { up: false, running: false, compacting: false, focus: "", retry: null, waits: null, tasks: [], approvals: [], questions: [], asides: s.asides.map((a) => ({ ...a, running: false })), stopped: { code: e.code, stderr: e.stderr } });
       break;
     case "mcp_changed":
       s.mcp = e.servers;

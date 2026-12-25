@@ -33,6 +33,7 @@ const PATHS = {
   compact: "M8 1.500v4M5.800 3.500 8 5.700l2.200-2.200M8 14.500v-4M5.800 12.500 8 10.300l2.200 2.200M2.500 8h11",
   info: "M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12ZM8 7.300v3.700M8 5v.1",
   box: "M2.500 5.500 8 3l5.500 2.500v5L8 13l-5.500-2.500zM8 8v5M2.500 5.500 8 8l5.500-2.500",
+  bell: "M8 2a3.700 3.700 0 0 0-3.700 3.700c0 3.600-1.500 4.800-1.500 5.300h10.400c0-.500-1.500-1.700-1.500-5.300A3.700 3.700 0 0 0 8 2ZM6.700 13.200a1.400 1.400 0 0 0 2.600 0", pause: "M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12ZM6.500 6v4M9.500 6v4",
   plug: "M6 2v3M10 2v3M4 5h8v3a4 4 0 0 1-8 0zM8 12v2.500",
   agent: "M8 7.500a2.500 2.500 0 1 0 0-5 2.500 2.500 0 0 0 0 5ZM3 13.500c.600-2.600 2.600-4 5-4s4.400 1.400 5 4",
   done: "M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12ZM5.500 8.200l1.700 1.700 3.300-3.400", failed: "M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12ZM6 6l4 4M10 6l-4 4",
@@ -211,14 +212,22 @@ export function AddedFile({ file, onRemove }: { file: Added; onRemove?: () => vo
   return <FileCard name={file.name} note={file.size === undefined ? undefined : size(file.size)}>{remove}</FileCard>;
 }
 
-const pictures = new Map<string, Promise<string>>();
+const pictures = new Map<string, Promise<string>>(); // the latest last. Each is up to some MB of text
+const KEPT_PICTURES = 40;
+
+function picture(session: string, id: string): Promise<string> {
+  const key = `${session}/${id}`, found = pictures.get(key) ?? app.transport.picture(session, id);
+  pictures.delete(key);
+  pictures.set(key, found);
+  if (pictures.size > KEPT_PICTURES) pictures.delete(pictures.keys().next().value!);
+  return found;
+}
 
 function Picture({ session, file }: { session: string; file: Attachment }) {
   const img = useRef<HTMLImageElement>(null), button = useRef<HTMLButtonElement>(null), key = `${session}/${file.id}`;
   useEffect(() => {
-    if (!pictures.has(key)) pictures.set(key, app.transport.picture(session, file.id));
     let here = true;
-    pictures.get(key)!.then((url) => { if (here && img.current) img.current.src = url; }, () => {
+    picture(session, file.id).then((url) => { if (here && img.current) img.current.src = url; }, () => {
       pictures.delete(key);
       if (here && button.current) button.current.dataset.missing = "";
     });

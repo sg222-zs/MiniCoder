@@ -320,7 +320,7 @@ def run_long(state: dict, upto: int) -> str:
     if not program.exists():
         return "there is no self-test/long/shop.py"
     log: list[str] = []
-    with tempfile.TemporaryDirectory() as folder:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:  # a program that is wrong may still write into it
         def call(*args, bad: str | None = None) -> str:
             log.append(" ".join(json.dumps(str(a), ensure_ascii=False) if re.search(r"[\s\",]", str(a)) else str(a) for a in args))
             done = subprocess.run([sys.executable, str(program), *map(str, args)], cwd=folder, capture_output=True, timeout=60, check=False,

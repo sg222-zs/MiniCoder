@@ -282,15 +282,26 @@ class Desktop(Sight):
     def of(self, window: Window, entry: dict) -> bool:
         return super().of(window, entry) or bool(entry.get("id")) and self._store_id(window.pid).lower() == entry["id"].lower()
 
-    def above(self, pid: int) -> list[int]:
-        """The processes that have started this one, from the nearest on"""
-        one, parents = _Process(size=c.sizeof(_Process)), {}
+    def runs(self, entry: dict) -> bool:
+        """Is there a process of this program of the menu, also without a window?"""
+        app = entry["app"].lower().removesuffix(".exe") + ".exe"
+        return any(file.lower() == app or "!" in entry["id"] and self._store_id(pid).lower() == entry["id"].lower() for pid, _, file in self._processes())
+
+    @staticmethod
+    def _processes() -> list[tuple[int, int, str]]:
+        """(process, the one that has started it, its file)"""
+        one, found = _Process(size=c.sizeof(_Process)), []
         snapshot = kernel.CreateToolhelp32Snapshot(2, 0)
         more = kernel.Process32FirstW(snapshot, byref(one))
         while more:
-            parents[one.pid] = one.parent
+            found.append((one.pid, one.parent, one.file))
             more = kernel.Process32NextW(snapshot, byref(one))
         kernel.CloseHandle(snapshot)
+        return found
+
+    def above(self, pid: int) -> list[int]:
+        """The processes that have started this one, from the nearest on"""
+        parents = {one: parent for one, parent, _ in self._processes()}
         found = []
         while (pid := parents.get(pid)) and pid not in found:
             found.append(pid)
@@ -339,7 +350,8 @@ class Desktop(Sight):
         return window
 
     def start(self, entry: dict) -> None:
-        shell.ShellExecuteW(None, "open", f"shell:AppsFolder\\{entry['id']}", None, None, 4)
+        if (code := shell.ShellExecuteW(None, "open", f"shell:AppsFolder\\{entry['id']}", None, None, 4) or 0) <= 32:  # what Windows calls an error
+            raise ComputerError(f"Windows could not start {entry['name']} (error {code})")
 
     def toolkit(self, window: Window) -> str:
         """"Chromium" (also Electron), "Qt", or "" for all others"""

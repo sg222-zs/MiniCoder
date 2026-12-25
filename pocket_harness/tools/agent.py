@@ -20,19 +20,16 @@ from typing import ClassVar
 
 from .. import constraints, swarm
 from ..attachments import ToolResult
-from ..context import shorten
 from ..notes import note
 from ..orchestrator import EXECUTOR_PROMPT, HAND_BACK
 from ..subagents import Recorder
 from .base import Tool
 
 _MAX_TEAM_SIZE = 8
-MAX_ROUNDS = 40
-MAX_REPORT = 8000  # characters
 REPORT = ("You are a sub-agent: another agent has given you the task below, and gets only your last message. "
           "Do just this task. Search and read in parallel where you can, and stop when you know the answer. Then report: "
           "the conclusion first, then what it rests on, with paths and line numbers instead of copied files, and what you "
-          "could not find out or have changed. Keep it under about 500 words unless the task says otherwise.")
+          "could not find out or have changed.")
 OUT_OF_ROUNDS = "You have no more tool calls. Report now what you have found so far, and what is still open."
 
 
@@ -109,7 +106,7 @@ class AgentTool(Tool):
         parent = self._parent_agent
         tools = []
         for original in parent.tools:
-            if original.name in ("agent", "tool_search", "history_search", "pocket_harness", "ask_user", "suggest_next") or original.name.startswith(("browser_", "preview_")):
+            if original.name in ("agent", "tool_search", "history_search", "pocket_harness", "ask_user", "suggest_next", "wait", "stop_task") or original.name.startswith(("browser_", "preview_")):
                 continue  # no recursive agents, there is one page, which the main agent uses, and a search of its own
             if original.name in without or (mode == "research" and original.name not in Permission.CHANGES_NOTHING):
                 continue
@@ -125,7 +122,6 @@ class AgentTool(Tool):
             llm=parent.llm if main_model else parent.executor_llm or parent.llm,
             tools=[*tools, *more],
             max_context_tokens=parent.max_context_tokens,
-            max_rounds=MAX_ROUNDS,
             # the sub-agent answers to the same consent layer and hooks as the parent
             permission=parent.permission,
             hooks=parent.hooks,
@@ -190,7 +186,7 @@ class AgentTool(Tool):
         return Worker(agent, self._parent_agent.events, item.get("name"), item["task"], item.get("mode", "coder"), cwd)
 
     def _run_one(self, item: dict, cwd: str | None, dependency_reports: dict | None = None) -> tuple[str, str]:
-        """Its report, and how it ended: done, max_rounds, cut_off, circling or error (Agent.ended)."""
+        """Its report, and how it ended: done, cut_off, circling or error (Agent.ended)."""
         name = item.get("name")
         prompt = item["task"] if name is None else f"You are {name}.\n\n{item['task']}"
         if dependency_reports:
@@ -359,12 +355,12 @@ class Worker:
             with purpose("sub-agents"):
                 result = agent.chat(prompt, on_token=on_token, on_reasoning=on_token)
                 ended = agent.ended
-                if ended in ("max_rounds", "handed_back"):  # what it has found would be lost, and paid for again
+                if ended in ("circling", "handed_back"):  # what it has found would be lost, and paid for again
                     rounds, agent.max_rounds = agent.max_rounds, 1
                     report = agent.chat(OUT_OF_ROUNDS, on_token=on_token, on_reasoning=on_token)
                     agent.max_rounds = rounds
                     result = report if agent.ended == "done" else result
-            return shorten(result, MAX_REPORT, "Ask it for less next time"), ended
+            return result, ended  # one that is too long is cut where it joins the conversation, and is there as a file, see outputs.py
         except Exception as e:  # noqa: BLE001
             return f"Sub-agent error: {e}", "error"
         finally:

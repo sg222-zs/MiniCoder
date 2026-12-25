@@ -17,13 +17,13 @@ export const SWITCHES: [Exclude<keyof SettingValues, "mode" | "max_context" | "e
   ["computer_guard", "操作时不让窗口抢到前面", "只有这台电脑关掉了 Windows 的前台保护时才起作用：操作期间临时打开它，做完就恢复，不写进系统设置。不开的话，你打的字可能进错窗口"],
   ["memory", "记住我的偏好", "记住你的习惯和要求，所有项目都会用上。项目自己的约定在项目设置里打开"],
   ["skills", "技能", "做法固定的任务按步骤来，比如 /commit 和 /init。也使用 ~/.minicoder/skills 和项目里的技能"],
-  ["background", "后台命令", "长时间的命令放到后台，不占住对话"],
+  ["background", "后台命令", "命令到了时间不会被停掉，转到后台继续，结束时自动接着做。关掉后，到时间就停"],
   ["code_search", "代码检索", "按相关程度搜索代码，适合大的仓库"],
 ];
 
 const PAGES: [SettingsPage, string, IconName][] = [
   ["models", "模型供应商", "cube"], ["permissions", "权限", "shield"], ["behaviour", "行为", "bolt"], ["mcp", "MCP 服务器", "box"], ["skills", "技能", "plan"], ["plugins", "插件", "plug"],
-  ["rules", "规则", "book"], ["look", "界面", "look"],
+  ["rules", "规则", "book"], ["notify", "通知", "bell"], ["look", "界面", "look"],
 ];
 
 const TINTS: [Prefs["tint"], string][] = [
@@ -62,7 +62,7 @@ export function Settings() {
           <>
             <header><div><h2>{t`权限`}</h2></div></header>
             <Field label={t`默认权限模式`} hint={from("mode") ?? t`“自动”由模型审查有风险的操作，不打断你。“计划”和“完全放行”在对话里选择`}>
-              <Choice label={t`默认权限模式`} value={values.mode} disabled={Boolean(fixed.mode)} options={[["review", t`请求批准`], ["auto", t`自动`]]} onChoose={(mode) => save({ mode })} />
+              <Choice label={t`默认权限模式`} value={values.mode} disabled={Boolean(fixed.mode)} options={[["auto", t`自动`], ["review", t`请求批准`]]} onChoose={(mode) => save({ mode })} />
             </Field>
             <Permissions attempt={attempt} />
           </>
@@ -123,6 +123,19 @@ export function Settings() {
             <Rules attempt={attempt} />
           </>
         )}
+        {page === "notify" && (
+          <>
+            <header><div><h2>{t`通知`}</h2><p>{t`你没在看的对话做完了、出错了，或者在等你决定时，告诉你一声。都会记在顶栏的铃铛里`}</p></div>
+              {app.shell && <button type="button" onClick={() => app.tryNotification()}>{t`发一条试试`}</button>}</header>
+            {([["notifySystem", t`系统通知`, t`窗口不在前面时，由系统弹出。需要你决定的，任务栏也会提醒`], ["notifyBanner", t`窗口里的横幅`, t`窗口在前面、但你在看别的对话时，从右上角滑出来`],
+              ["notifyDone", t`做完了也通知`, t`关掉后，只在需要你决定、出错或停下来时通知`]] as const).map(([name, label, text]) => (name !== "notifySystem" || app.shell) && (
+              <label key={name} className="switch">
+                <span>{label}<small>{text}</small></span>
+                <input type="checkbox" role="switch" checked={prefs[name]} onChange={(e) => app.setPrefs({ [name]: e.target.checked })} />
+              </label>
+            ))}
+          </>
+        )}
         {page === "look" && (
           <>
             <header><div><h2>{t`界面`}</h2></div></header>
@@ -160,12 +173,6 @@ export function Settings() {
             <Field label={t`工具调用`}>
               <Choice label={t`工具调用`} value={prefs.steps} options={[["grouped", t`合并成一行`], ["all", t`逐条显示`]]} onChoose={(steps) => app.setPrefs({ steps })} />
             </Field>
-            {app.shell && (
-              <label className="switch">
-                <span>{t`完成时也通知`}<small>{t`窗口不在前面时。需要你确认的总会通知`}</small></span>
-                <input type="checkbox" role="switch" checked={prefs.notifyDone} onChange={(e) => app.setPrefs({ notifyDone: e.target.checked })} />
-              </label>
-            )}
           </>
         )}
       </div>

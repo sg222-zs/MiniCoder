@@ -2,12 +2,14 @@ import { setLanguage, t } from "../i18n.ts";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { app, NEW, NO_FILES, useApp, useSession, type Prefs, type Question as Asked } from "../store.ts";
 import type { Session } from "../state.ts";
+import { Banners, Bell } from "./Alerts.tsx";
 import { Aside } from "./Aside.tsx";
 import { Dialog, Icon, Viewer, type IconName } from "./bits.tsx";
 import { Composer } from "./Composer.tsx";
 import { Divider } from "./Divider.tsx";
 import { Approvals, Log, Waiting } from "./Log.tsx";
 import { Overview } from "./Overview.tsx";
+import { Behind, Blocked } from "./Pinned.tsx";
 import { Panel, Tabs } from "./Panel.tsx";
 import { Place } from "./Place.tsx";
 import { Branch } from "./Branch.tsx";
@@ -67,6 +69,7 @@ function Frame() {
         <button type="button" className="quiet" aria-label={t`后退`} title={t`上一个看过的对话`} disabled={!back} onClick={() => app.travel(-1)}><Icon name="back" /></button>
         <button type="button" className="quiet" aria-label={t`前进`} title={t`下一个看过的对话`} disabled={!forward} onClick={() => app.travel(1)}><Icon name="forward" /></button>
         <button type="button" className="quiet" aria-label={t`搜索对话`} aria-pressed={search !== null} title={t`搜索对话（Ctrl+K）`} onClick={() => (search === null ? find() : setSearch(null))}><Icon name="search" /></button>
+        <Bell />
         {session && <Heading session={session} />}
         <span className="space" />
         {session && wide && !panelOpen && (
@@ -102,6 +105,7 @@ function Frame() {
       <CreateProject />
       <ProjectSettings />
       <Confirm />
+      <Banners />
       <Toast />
     </>
   );
@@ -170,7 +174,9 @@ function Conversation({ session }: { session: Session | undefined }) {
         {session && <Approvals session={session} />}
         {session && <AskCard session={session} />}
         {session && <FollowupCard session={session} />}
+        {session && <Blocked key={`blocked ${session.id}`} session={session} />}
         {session && <StepsCard session={session} />}
+        {session && <Behind key={`behind ${session.id}`} session={session} />}
         <Composer />
       </div>
     </>
@@ -178,11 +184,11 @@ function Conversation({ session }: { session: Session | undefined }) {
 }
 
 /** To begin with. They fill the field and are sent by the user */
-const IDEAS: [IconName, string, string][] = [
-  ["book", "了解这个项目", "带我读一遍这个项目：它做什么，怎么组织的，先看哪几个文件。"],
-  ["pulse", "找出一个问题", "运行这个项目的测试或构建，找出问题，说明原因，然后修好。"],
-  ["globe", "做一个网页", "做一个网页，内容是：\n"],
-  ["plan", "先写计划", "先不要改动，给我一个计划：\n"],
+const IDEAS: [IconName, string, string, string][] = [
+  ["book", "了解这个项目", "做什么用，先看哪些文件", "带我读一遍这个项目：它做什么，怎么组织的，先看哪几个文件。"],
+  ["pulse", "找出一个问题", "跑测试，查原因，修好它", "运行这个项目的测试或构建，找出问题，说明原因，然后修好。"],
+  ["globe", "做一个网页", "做好就在右边打开看", "做一个网页，内容是：\n"],
+  ["plan", "先写计划", "只调查，不改动文件", "先不要改动，给我一个计划：\n"],
 ];
 
 function NewChat() {
@@ -199,7 +205,7 @@ function NewChat() {
         <Composer><Place /></Composer>
       </div>
       <div className="ideas">
-        {IDEAS.map(([icon, name, text]) => <button key={name} type="button" onClick={() => { app.edit(NEW, { text: t(text) }); app.focusField(); }}><Icon name={icon} /><span>{t(name)}</span></button>)}
+        {IDEAS.map(([icon, name, hint, text]) => <button key={name} type="button" onClick={() => { app.edit(NEW, { text: t(text) }); app.focusField(); }}><Icon name={icon} /><strong>{t(name)}</strong><small>{t(hint)}</small></button>)}
       </div>
     </div>
   );

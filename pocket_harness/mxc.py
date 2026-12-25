@@ -9,13 +9,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import uuid
 from pathlib import Path
 
 from . import powershell
 from .local_sandbox import LocalSandbox
-from .sandbox import InterruptibleRunner, SandboxError
-from .shell import kill_tree, spawn_shell
+from .sandbox import InterruptibleRunner, SandboxError, _is_within
+from .shell import AS_IT_COMES, kill_tree, spawn_shell
 
 EXECUTABLE = "wxc-exec.exe"
 MAX_LENT = 100_000_000  # bytes of one folder
@@ -48,6 +49,8 @@ def is_dir(self, *args, **options):
 pathlib.Path.is_dir = is_dir
 """
 _NOT_WRITABLE = re.compile(r"(?:PermissionError|UnauthorizedAccess|Access is denied|Access to the path|拒绝访问|访问被拒绝)[^\n]*AppData[\\/]+Local[\\/]+Temp", re.IGNORECASE)
+# commands do not see the programs of the user, and an empty list was taken for "it has not started"
+_PROCESSES = re.compile(r"\b(?:Get-Process|gps|tasklist|Win32_Process|wmic)\b", re.IGNORECASE)
 TEMP_HINT = "\n[The Temp folder of the user is closed here. Write into the project, or into $env:TEMP, which commands share.]"
 ROOT_HINT = "\n[That is pytest before version 8, which looks into the root of the drive, and the sandbox closes that. With --doctest-modules it does not: add that.]"
 
@@ -150,7 +153,28 @@ class MxcSandbox(LocalSandbox):
     probe = "Write-Output 'mxc-ready'"
 
     def hides(self, command: str) -> list[str]:
-        return []  # there a place is refused, not empty
+        """There a place is refused, not empty. But programs outside are just not in the list."""
+        return ["programs that run outside of it"] if _PROCESSES.search(command) else []
+
+    def may_start(self, folder: str) -> bool:
+        """Can a command begin there?"""
+        folder = os.path.realpath(folder)
+        return self.boundary.inside(folder) or self._tmp is not None and _is_within(folder, os.path.realpath(self._private()))
+
+    def ended_in(self) -> str | None:
+        """Where the latest command of this thread was at its end. None: it has not come that far, after `exit` for instance."""
+        file, self._ends.file = getattr(self._ends, "file", None), None
+        if file is None:
+            return None
+        try:
+            return file.read_text(encoding="utf-8-sig").strip() or None
+        except (OSError, UnicodeDecodeError):
+            return None
+        finally:
+            file.unlink(missing_ok=True)
+
+    def _private(self) -> Path:
+        return Path(self._tmp) / "home"
 
     def __init__(self, workspace, protected, program):
         super().__init__(workspace, protected)
@@ -159,6 +183,7 @@ class MxcSandbox(LocalSandbox):
             raise SandboxError("MXC needs an existing executable with an absolute path outside the project")
         self.name, self._program = "MXC", program
         self.tools = set()
+        self._ends = threading.local()  # the file in which a command says where it was at its end, see ended_in()
         project = Path(self.workspace)
         candidates = set()
         for name in ("python.exe", "node.exe", "git.exe"):
@@ -221,26 +246,33 @@ class MxcSandbox(LocalSandbox):
         if self._tmp is None:
             raise SandboxError("MXC is not running")
         cwd = os.path.realpath(cwd)
-        if not self.boundary.inside(cwd):
+        if not self.may_start(cwd):
             raise SandboxError("MXC needs a working directory inside the project")
         hidden, readonly = self.boundary.paths()
-        private = Path(self._tmp) / "home"
+        private = self._private()
         private.mkdir(exist_ok=True)
         if private.resolve() != private or Path(self._tmp).is_relative_to(self.workspace):
             raise SandboxError("MXC requires a private temporary directory outside the workspace")
         command = self._lend(_NOWHERE.sub(lambda m: f"{'*' if m[1] == '&' else m[1] or ''}>$null", command), private)
         command = powershell.translate(command, lambda text, suffix: self._keep(private, text, suffix))
+        temp, ends = private / "Temp", private / f"{uuid.uuid4().hex[:8]}.cwd"
+        temp.mkdir(exist_ok=True)
+        self._ends.file = ends
         system = Path(os.environ["SystemRoot"]) / "System32"
         shell = system / "WindowsPowerShell" / "v1.0" / "powershell.exe"
         script = ("[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
                   "$OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
                   "$ProgressPreference = 'SilentlyContinue'\n"
+                  # Windows gives each container a Temp of its own, whatever we say: the next command would not find what this one has put there
+                  f"$env:TEMP = $env:TMP = {powershell.quoted(str(temp))}\n"
                   # it reads files in the code page of the system, and what is Chinese in UTF-8 becomes nonsense
                   "foreach ($__c in 'Get-Content', 'Select-String', 'Import-Csv', 'Out-File') { $PSDefaultParameterValues[$__c + ':Encoding'] = 'utf8' }\n"
                   + powershell.prelude(command) +
                   "$LASTEXITCODE = 0\n"
                   + command +
                   "\n$__mc_ok = $? -and ($__ok -ne $false)\n"
+                  # the shell knows it, from the words of the command it can only be guessed (tools/bash.py)
+                  f"try {{ [IO.File]::WriteAllText({powershell.quoted(str(ends))}, (Get-Location -PSProvider FileSystem).ProviderPath) }} catch {{}}\n"
                   # -First ends the program before it as soon as it has enough: that is no failure
                   + ("if ($LASTEXITCODE -eq -1) { exit 0 }\n" if _FIRST.search(command) else "") +
                   "if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
@@ -251,9 +283,9 @@ class MxcSandbox(LocalSandbox):
             file = self._keep(private, script, ".txt")
             argv = [*argv[:-2], "-Command", f". ([ScriptBlock]::Create([IO.File]::ReadAllText({powershell.quoted(file)})))"]
         env = [f"{key}={os.environ[key]}" for key in ("SystemRoot", "PATH", "PATHEXT", "ComSpec") if key in os.environ]
-        env += [f"{key}={private}" for key in ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP")]
+        env += [f"{key}={private}" for key in ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA")] + [f"{key}={temp}" for key in ("TEMP", "TMP")]
         # PowerShell keeps a list of its modules, and has put that into the project once
-        env += [f"PSModuleAnalysisCachePath={private / 'ModuleAnalysisCache'}", "PYTHONIOENCODING=utf-8"]
+        env += [f"PSModuleAnalysisCachePath={private / 'ModuleAnalysisCache'}", "PYTHONIOENCODING=utf-8", *(f"{k}={v}" for k, v in AS_IT_COMES.items())]
         extra = private / "python"
         extra.mkdir(exist_ok=True)
         (extra / "pocket_harness_root.py").write_text(PYTEST_ROOT, encoding="utf-8")

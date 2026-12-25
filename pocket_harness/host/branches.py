@@ -184,4 +184,4 @@ def tell_original(session_id: str, files: list[str]) -> None:
     names = "\n".join(files[:50])
     told = note("undo", f"In a branch of this conversation, the user has taken the files back to how they were earlier. These are as they were then:\n{names}")
     save_session([*saved.messages, told], saved.model, saved.session_id, cwd=saved.cwd,
-                 task=saved.task, unfinished=saved.unfinished)
+                 task=saved.task, unfinished=saved.unfinished, goal=saved.goal)

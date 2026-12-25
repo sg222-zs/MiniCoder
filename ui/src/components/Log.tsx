@@ -1,16 +1,18 @@
 import { t } from "../i18n.ts";
 import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { checks, type Check } from "../checks.ts";
 import { apart } from "../diff.ts";
-import type { Arguments, Change, Decision, Memory, PluginParts } from "../protocol.ts";
-import { ENOUGH, SETTLED } from "../smooth.ts";
+import type { Arguments, Change, Decision, Memory, PluginParts, Spent } from "../protocol.ts";
 import { app, NO_FILES, useApp, type Prefs } from "../store.ts";
-import type { AddedMessage, Item, LlmRetry, Session, Tool, Turn } from "../state.ts";
+import type { AddedMessage, Item, Session, Tool, Turn } from "../state.ts";
 import { act, ago, alwaysLabel, changed, describe, duration, edited, failureKind, finder, isQuietTool, onDesktop, segments, short, shorten, spent, summary, verb, what, withoutPage, type Counted, type Segment } from "../tools.ts";
 import { AddedFile, Files, Fold, Icon, useCopied } from "./bits.tsx";
 import { Ansi } from "./Colored.tsx";
 import { Count, Diff } from "./Diff.tsx";
 import { FileLink, Finder, Kind } from "./FileName.tsx";
+import { LiveLine } from "./Live.tsx";
 import { Markdown } from "./Markdown.tsx";
+import { LetThrough } from "./Pinned.tsx";
 import { Parts } from "./Plugins.tsx";
 import { SWITCHES } from "./Settings.tsx";
 import { StepsList, TurnStepsToggle } from "./StepsCard.tsx";
@@ -125,8 +127,7 @@ export function Log({ session }: { session: Session }) {
             return (
               <Fragment key={turn.key}>
                 <TurnView turn={turn} running={session.running && isLast} compacting={session.compacting && isLast}
-                  stopping={stopping && isLast} focus={liveFocus} retry={session.running && isLast ? session.retry : null} writing={session.running && isLast ? session.writing : null}
-                  waiting={Boolean(session.approvals.length || session.questions.length)} id={id} cwd={cwd} names={names} steps={steps}
+                  stopping={stopping && isLast} focus={liveFocus} live={session.running && isLast ? session : null} id={id} cwd={cwd} names={names} steps={steps}
                   last={isLast} undo={!session.running && !session.compacting && session.up && i === undoable} known={isLast ? files.turn : undefined} />
                 {i === forkedAfter && <ForkedHere />}
               </Fragment>
@@ -139,9 +140,9 @@ export function Log({ session }: { session: Session }) {
     </div>
     {below && (
       <div className="jump">
-        <button type="button" aria-label={t`到最新的内容`} title={t`到最新的内容`}
+        <button type="button" className={session.running ? "now" : ""} aria-label={t`到最新的内容`} title={t`到最新的内容`}
           onClick={() => { pinned.current = true; scroll.current!.scrollTo({ top: scroll.current!.scrollHeight, behavior: "smooth" }); }}>
-          <Icon name="arrowdown" />
+          <Icon name="arrowdown" />{session.running && <LiveLine session={session} whole />}
         </button>
       </div>
     )}
@@ -205,7 +206,7 @@ function Quote({ within }: { within: React.RefObject<HTMLDivElement | null> }) {
   );
 }
 
-const TurnView = memo(({ turn, running, compacting, stopping, waiting, focus, retry, writing, steps, last, known, undo, ...about }: { turn: Turn; running: boolean; compacting: boolean; stopping: boolean; waiting: boolean; focus: string; retry: LlmRetry | null; writing: Session["writing"]; steps: Prefs["steps"]; last: boolean; known?: Change[]; undo: boolean } & About) => {
+const TurnView = memo(({ turn, running, compacting, stopping, live, focus, steps, last, known, undo, ...about }: { turn: Turn; running: boolean; compacting: boolean; stopping: boolean; /** the conversation, if this turn runs */ live: Session | null; focus: string; steps: Prefs["steps"]; last: boolean; known?: Change[]; undo: boolean } & About) => {
   const { remarks, text } = useMemo(() => apart(turn.user?.text ?? ""), [turn.user?.text]);
   const [workedOpen, setWorkedOpen] = useState(false);
   const [stepsOpen, setStepsOpen] = useState(false);
@@ -249,73 +250,11 @@ const TurnView = memo(({ turn, running, compacting, stopping, waiting, focus, re
       {list.map((s, i) => row(s, running && i === list.length - 1))}
       {stopping && (running || compacting) ? <p className="status working live-line"><span>{t`正在停止…`}</span></p>
         : compacting ? <p className="status working live-line"><span>{t`正在压缩对话，可能要一两分钟…`}</span></p>
-        : running && <ThinkingStatus retry={retry} writing={writing} items={turn.items} waiting={waiting} />}
+        : live && <LiveLine session={live} />}
       {!running && turn.user && <After turn={turn} id={about.id} cwd={about.cwd} last={last} known={known} undo={undo} />}
     </section>
   );
 });
-
-const WRITES = new Set(["write_file", "edit_file"]);
-const THINKING_SILENT_S = 8; // seconds without new reasoning tokens before treating the stream as waiting
-const TEXT_SILENT_S = 2; // seconds without new answer tokens before saying what goes on. Some services keep the rest of a sentence until the call after it is written
-
-/** The last line of a turn that runs. It keeps its place when it has nothing to say: if it came and went
- * with every call, the whole conversation would go up and down with it. waiting: for the user */
-function ThinkingStatus({ retry, writing, items, waiting }: { retry: LlmRetry | null; writing: Session["writing"]; items: Item[]; waiting: boolean }) {
-  const last = items.at(-1);
-  const thinking = last?.kind === "thinking" ? last : null;
-  const streamingText = last?.kind === "text" ? last : null;
-  const contentLen = thinking?.text.length ?? streamingText?.text.length ?? 0;
-  const calling = items.some((i) => i.kind === "tool" && i.status === "running");
-  const phase = `${calling}:${items.length}:${retry?.attempt ?? 0}:${retry?.reason ?? ""}:${last?.kind ?? ""}`;
-  const stateRef = useRef({ phase: "", contentLen: -1, startedAt: 0, activeAt: 0 });
-  const now = Date.now();
-  if (stateRef.current.phase !== phase) {
-    stateRef.current = { phase, contentLen, startedAt: now, activeAt: now };
-  } else if (stateRef.current.contentLen !== contentLen) {
-    stateRef.current.contentLen = contentLen;
-    stateRef.current.activeAt = now;
-  }
-  const [, setTick] = useState(0);
-  useEffect(() => {
-    const id = window.setInterval(() => setTick((n) => n + 1), 1000);
-    return () => window.clearInterval(id);
-  }, [phase]);
-
-  const elapsed = Math.max(0, Math.floor((now - stateRef.current.startedAt) / 1000));
-  const silent = Math.max(0, Math.floor((now - stateRef.current.activeAt) / 1000));
-
-  let label = t`正在思考…`, preview = "", note = "";
-  if (retry) {
-    const { attempt, max_attempts: most } = retry;
-    label = retry.reason === "timeout" ? t`响应超时，正在第 ${attempt}/${most} 次重连…`
-      : retry.reason === "connection" ? t`连接中断，正在第 ${attempt}/${most} 次重连…`
-      : retry.reason === "rate_limit" ? t`触发限流，正在第 ${attempt}/${most} 次重试…`
-      : t`服务暂不可用，正在第 ${attempt}/${most} 次重试…`;
-    if (elapsed >= 3) note = t`已等待 ${elapsed} 秒`;
-  } else if (writing) {
-    const file = writing.about.split(/[\\/]/).pop() ?? "";
-    label = !WRITES.has(writing.name) ? t`正在准备下一步…` : file ? t`正在写 ${file}…` : t`正在写文件…`;
-    if (writing.chars >= 400) note = t`${writing.chars.toLocaleString()} 字符`;
-  } else if (thinking) {
-    preview = thinking.text.trim().split(/\r?\n/).findLast((line) => line.trim())?.trim().slice(0, 72) ?? "";
-    note = silent >= THINKING_SILENT_S ? t`已等待 ${silent} 秒` : elapsed >= 3 ? t`已思考 ${elapsed} 秒` : "";
-  } else {
-    // its first letters are not shown yet, see smooth.ts: without this, there would be nothing at all for a moment
-    const begins = streamingText && contentLen < ENOUGH && now - stateRef.current.startedAt < SETTLED * 1000;
-    if (waiting || (streamingText && !begins && !calling && silent < TEXT_SILENT_S)) return <p className="status live-line" aria-hidden="true" />;
-    if (calling) label = t`正在执行…`;
-    else if (streamingText && !begins) label = t`正在准备下一步…`; // in the middle of a sentence it does not think
-    if (silent >= 3) note = t`已等待 ${silent} 秒`;
-  }
-  return (
-    <p className="status working live-line thinking-live">
-      <span>{label}</span>
-      {preview && <span className="thinking-preview">{preview}</span>}
-      {note && <small className="elapsed">{note}</small>}
-    </p>
-  );
-}
 
 /** The turn with the last of the `messages` of the user that a branch took along */
 function lastCopied(turns: Turn[], messages: number): number {
@@ -441,6 +380,7 @@ function Copy({ text, label }: { text: string; label: string }) {
 /** Below a turn that is over: which files it changed, and what can be done with its answer */
 function After({ turn, id, cwd, last, known, undo }: { turn: Turn; id: string; cwd: string; last: boolean; known?: Change[]; undo: boolean }) {
   const files = useMemo(() => changed(turn.items, cwd, known), [turn.items, cwd, known]);
+  const ran = useMemo(() => checks(turn.items), [turn.items]), { spent: taken } = turn;
   const answer = turn.items.slice(turn.items.findLastIndex((i) => i.kind === "tool") + 1).flatMap((i) => (i.kind === "text" ? [i.text] : [])).join("\n\n");
   return (
     <>
@@ -449,15 +389,44 @@ function After({ turn, id, cwd, last, known, undo }: { turn: Turn; id: string; c
         <p>{turn.checked.reason}</p>
       </details>}
       {files.length > 0 && <Changed files={files} cwd={cwd} scope={last && known?.length ? "turn" : "all"} />}
+      {ran.length > 0 && <Ran checks={ran} />}
       {(answer || undo || turn.at !== null) && (
         <div className="after">
           {answer && <Copy text={answer} label={t`复制回复`} />}
           <button type="button" className="quiet" aria-label={t`从这里分支`} title={t`从这里分支：新对话带着到这条回复为止的内容`} onClick={() => void app.askBranch(id, turn, "after")}><Icon name="fork" /></button>
           {undo && <button type="button" className="quiet" title={t`把这一轮改过的文件恢复原样，命令改的也算。对话保留`} onClick={() => app.send({ type: "undo_turn", session_id: id, preview: true })}><Icon name="undo" />{t`撤销文件改动`}</button>}
           {turn.at !== null && <small title={new Date(turn.at).toLocaleString()}>{ago(turn.at)}</small>}
+          {taken && <Taken spent={taken} />}
         </div>
       )}
     </>
+  );
+}
+
+const CAME_OUT = { ok: ["✓", "通过"], failed: ["✕", "没有通过"], unknown: ["?", "从输出看不出结果"] } as const;
+
+/** Which checks the turn has run, and how they came out, by what the commands said and not by what the model says */
+function Ran({ checks }: { checks: Check[] }) {
+  return (
+    <p className="ran" aria-label={t`跑过的检查`}>
+      <span>{t`检查`}</span>
+      {checks.map(({ name, outcome, stale }) => (
+        <span key={name} data-outcome={outcome} title={`${t(CAME_OUT[outcome][1])}${stale ? t`。之后又改过文件，没有再跑` : ""}`}><b aria-label={t(CAME_OUT[outcome][1])}>{CAME_OUT[outcome][0]}</b><code>{name}</code>{stale && <small>{t`之后又改过`}</small>}</span>
+      ))}
+    </p>
+  );
+}
+
+/** What the turn has taken, in a few words. The rest is in the title */
+function Taken({ spent: { steps, calls, model_ms, tools_ms, reviews, blocked, prompt_tokens: read, completion_tokens: written, cached_tokens: cached } }: { spent: Spent }) {
+  const more = [
+    t`模型 ${steps} 步，用了 ${spent(model_ms)}`, calls > 0 && t`工具调用 ${calls} 次，用了 ${spent(tools_ms)}`,
+    t`输入 ${short(read)} token${cached !== undefined && read > 0 && t`，其中 ${Math.round((cached / read) * 100)}% 命中缓存`}`, t`输出 ${short(written)} token`, t`子任务和审查用的也算在内`,
+  ];
+  return (
+    <small className="taken" title={more.filter(Boolean).join("\n")}>
+      {[steps > 1 && t`${steps} 步`, reviews > 0 && (blocked ? t`审查 ${reviews} 次，拦下 ${blocked} 次` : t`审查 ${reviews} 次`), read + written > 0 && `${short(read + written)} token`].filter(Boolean).join(" · ")}
+    </small>
   );
 }
 
@@ -481,8 +450,8 @@ function Changed({ files, cwd, scope }: { files: Counted[]; cwd: string; scope: 
 
 /** What is said at the very end is the answer, and so are notes like "interrupted". */
 function worksteps(items: Item[], answer: number): { before: Item[]; rest: Item[] } {
-  // a check of the page in between is a part of the work
-  const loud = (i: Item) => i.kind === "note" && i.note !== "page_checked";
+  // a check in between that led to more work is a part of the work, and so is the end of a command
+  const loud = (i: Item) => i.kind === "note" && i.note !== "page_checked" && i.note !== "tasks_ended" && !(i.note === "goal" && i.status === "active");
   return { before: items.slice(0, answer).filter((i) => !loud(i)), rest: [...items.slice(answer), ...items.slice(0, answer).filter(loud)] };
 }
 
@@ -490,7 +459,7 @@ function StepsLine({ tools, busy, focus, id, cwd, names }: { tools: Tool[]; busy
   const now = busy ? tools.findLast((t) => t.status === "running") : undefined;
   return (
     <>
-      <span className={busy ? "words working" : "words"}>{busy && focus ? focus : summary(tools)}</span>
+      <span className={busy ? "words now" : "words"}>{busy && focus ? focus : summary(tools)}</span>
       {now && <span className="what">{verb(now.name)} {what(now.arguments, cwd, names)}</span>}
       {busy && <JobLink tool={now ?? tools.at(-1)!} id={id} />}
       {now?.review?.decision === "running" && <ReviewMark review={now.review} />}
@@ -511,9 +480,12 @@ const ItemView = memo(({ item, live = false, ...about }: { item: Exclude<Item, A
         case "interrupted": return <p className="status">{t`已中断。`}</p>;
         case "max_rounds": return <p className="status">{t`达到单轮的工具调用上限，先停在这里。发送“继续”可以接着做。`}</p>;
         case "cut_off": return <p className="status">{t`回复连续几次超过了单次输出上限，先停在这里。可以让它分几步写，或者换一个输出上限更大的模型。`}</p>;
-        case "circling": return <p className="status">{t`它连续很多步都没有新的进展，提醒过一次还是这样，所以先停在这里。可以换个说法，或者告诉它下一步做什么。`}</p>;
+        case "circling": return <p className="status">{t`它连续几十步都没有新的进展，提醒过几次还是这样，所以先停在这里。可以换个说法，或者告诉它下一步做什么。`}</p>;
         case "history_cut": return <p className="status">{t`更早的对话已经压缩成摘要，这里不再显示。`}</p>;
         case "retry": return <p className="status">{t`验收未通过，继续处理`} · {item.text}</p>;
+        case "tasks_ended": return <p className="status">{item.tasks.map((x) => <span key={x.id}>{t`后台命令 ${t(ENDED[x.status] ?? "结束了")}`} · <code>{x.command.replace(/\s+/g, " ").slice(0, 120)}</code> </span>)}</p>;
+        case "rest_ended": return <p className="status">{t`不再等后台命令。它们还在运行，结果会随你的下一条消息告诉模型。`}</p>;
+        case "goal": return <p className="status">{item.status === "met" && <Icon name="check" />}{item.status === "met" ? " " : ""}{t(GOAL_SAYS[item.status] ?? "")} · {item.reason}</p>;
         case "compacted":
           return <p className="status"><Icon name="compact" />{item.summary ? t` 更早的对话已写成摘要，上下文从 ${short(item.before)} 降到 ${short(item.after)} token。` : t` 已清掉旧的工具结果，上下文从 ${short(item.before)} 降到 ${short(item.after)} token。`}</p>;
         case "error": return <p className="status bad">{t`出错了：${withoutPage(item.text)}`}</p>;
@@ -565,13 +537,17 @@ function Remembered({ memory, id }: { memory: Memory; id: string }) {
   );
 }
 
+const ENDED: Record<string, string> = { completed: "已完成", failed: "失败了", "timed out": "超时了", "stopped by the user": "已停止" };
+const GOAL_SAYS: Record<string, string> = {
+  active: "目标还没达到，接着做", met: "目标达到了", needs_user: "目标等你决定", impossible: "目标做不到", blocked: "连续几次核对都没有进展，先停在这里",
+};
 const MARKS = { running: ["•", "运行中"], ok: ["✓", "完成"], error: ["✕", "失败"], denied: ["⊘", "权限拦截"], interrupted: ["–", "已中断"] } as const;
 
 /** A command: while it runs, and once it went to the background, its output is in a tab of the panel */
 function JobLink({ tool: { name, status, result, arguments: args }, id }: { tool: Tool; id: string }) {
   const command = name === "bash" ? String(args.command ?? "") : "";
   const running = useApp((s) => (command && status === "running" ? s.sessions[id]?.tasks.find((x) => x.foreground && x.command === command)?.id : undefined));
-  const job = running ?? (command ? /(?:Started background task|to the background as task) (bg_\d+)/.exec(result)?.[1] : undefined);
+  const job = running ?? (command ? /(?:Started background task|(?:to|in) the background as task) (bg_\d+)/.exec(result)?.[1] : undefined);
   if (!job) return null;
   return (
     <button type="button" className="quiet job-link" title={t`在右侧打开这条命令的输出`}
@@ -598,6 +574,7 @@ export function ToolView({ tool, id, cwd, names }: { tool: Tool } & About) {
           {tool.review && <ReviewMark review={tool.review} />}
           {(failKind === "sandbox" || failKind === "permission" || failKind === "workspace_busy") && <span className="fail-tag" data-kind={failKind}>{label}</span>}
           <JobLink tool={tool} id={id} />
+          <LetThrough tool={tool} id={id} cwd={cwd} names={names} />
           <span className="time">{status === "denied" || status === "interrupted" ? (failKind === "permission" || failKind === "workspace_busy" ? "" : label) : duration(tool.duration_ms)}</span>
         </>
       }

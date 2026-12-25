@@ -93,6 +93,8 @@ class InterruptibleRunner:
         self.hides = getattr(inner, "hides", lambda command: [])
         self.explain = getattr(inner, "explain", lambda output: "")
         self.ends_all = getattr(inner, "ends_all", False)
+        self.ended_in = getattr(inner, "ended_in", lambda: None)
+        self.may_start = getattr(inner, "may_start", lambda folder: True)
         self._running: dict[int, Callable[[], None]] = {}
         self._stopped = False
 

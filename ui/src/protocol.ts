@@ -79,6 +79,12 @@ export interface Usage {
   by_purpose?: Record<string, { calls: number; prompt: number; completion: number; cached?: number } | undefined>;
 }
 
+/** What a turn has taken, see pocket_harness/tally.py. The tokens are those of all models, also of sub-agents and reviews */
+export interface Spent {
+  steps: number; calls: number; model_ms: number; tools_ms: number; reviews: number; blocked: number;
+  prompt_tokens: number; completion_tokens: number; cached_tokens?: number;
+}
+
 export type Unfinished = "crashed" | "closed";
 
 export interface TaskOptions { timeout_s: number; max_tokens: number; acceptance: string; check_command?: string; unattended: boolean }
@@ -96,11 +102,22 @@ export interface TaskInfo {
 
 export interface Constraint { name: string; text: string; id: string }
 
+/** /goal, see pocket_harness/goal.py. checking: an independent model looks whether it holds */
+export interface Goal { condition: string; status: "active" | "checking" | "met" | "needs_user" | "blocked" | "impossible" | "error"; checks: number; reason: string }
+/** Nothing is asked of the model until this has happened. until: seconds since 1970. rest: the model has answered, and is called when a command ends */
+export interface Wait { tasks: { id: string; command: string }[]; text?: string; file?: string; until?: number; rest?: boolean }
+
 interface Events {
+  goal_changed: { goal: Goal | null };
+  waiting: Wait;
+  waiting_over: object;
+  /** commands in the background have ended, and the model gets their results now */
+  tasks_ended: { tasks: { id: string; command: string; status: string }[] };
   pins_changed: { pins: Constraint[] };
   task_updated: { task: TaskInfo };
   task_closed: { task: TaskInfo };
   ready: {
+    goal?: Goal | null;
     pins?: Constraint[];
     task?: TaskInfo;
     protocol: number; model: string; cwd: string; plan_mode: boolean; mode: Mode; messages: number; uploads: string | null;
@@ -113,7 +130,7 @@ interface Events {
     skills?: { count: number; default: boolean } | null;
   };
   /** message_id: of the user_message that began it. Absent in logs of old versions */
-  turn_started: { task?: TaskInfo; turn_id: string; text: string; attachments?: Attachment[]; message_id?: string };
+  turn_started: { task?: TaskInfo; turn_id: string; text: string; attachments?: Attachment[]; message_id?: string; /** seconds since 1970 */ at?: number };
   attachments_read: { attachments: Attachment[] };
   /** id: absent in logs of old versions */
   message_refused: { id?: string; text: string; attachments: Attachment[]; reason: string; model: string };
@@ -131,6 +148,8 @@ interface Events {
   reasoning_delta: { text: string; late?: boolean };
   /** the model is writing this call. about: a file, an address, or "". chars: so many so far */
   call_delta: { name: string; about: string; chars: number };
+  /** the last line that a running command has written, by its id. Like call_delta it is in no record */
+  tasks_said: { lines: Record<string, string> };
   tool_started: { call_id: string; name: string; arguments: Arguments };
   tool_finished: {
     call_id: string; name: string; status: ToolStatus; result: string; duration_ms: number | null; attachments?: Attachment[];
@@ -157,6 +176,7 @@ interface Events {
     undo?: { commands: boolean; problem: string | null };
     /** when, in seconds since 1970 */
     at?: number;
+    spent?: Spent;
   };
   /** commands in the background: those that run, and those that have ended and the model has not been told of */
   tasks_changed: { tasks: Task[] };
@@ -285,6 +305,10 @@ export interface Listing {
   server: { command: string; url: string | null; running: boolean } | null;
   /** seq of the last turn that ended */
   finished: number;
+  /** while it waits: which call the user is asked about, or "ask_user" and the question */
+  asks?: { name: string; about: string };
+  /** how that turn has ended, and how its answer begins */
+  last?: { status: NonNullable<Events["turn_finished"]["status"]>; text: string };
 }
 
 export type HostMessage =
@@ -404,6 +428,8 @@ export interface Provider extends ProviderForm {
   key: boolean;
   /** by model, see EffortState.levels */
   efforts: Record<string, Level[] | null>;
+  /** by model: how long it usually takes to its first word, and when that was last seen. Only those that were used in the last week */
+  speed?: Record<string, { ms: number; at: number }>;
   /** which web search it brings along (pocket_harness/searchsource.py). null: not found out yet */
   search?: "api" | "server" | "none" | "checking" | null;
 }
@@ -625,6 +651,10 @@ export type Command = { session_id: string } & (
   | { type: "interrupt" }
   | { type: "compact" }
   | { type: "stop_task"; id: string }
+  /** the review has blocked this call, and the user lets it through, this very one and one time */
+  | { type: "allow_once"; name: string; arguments: Arguments }
+  /** null: no goal any more */
+  | { type: "set_goal"; condition: string | null }
   | { type: "mcp_reconnect"; name: string }
   /** a command in the foreground: the bash call stops waiting, its result comes later */
   | { type: "to_background"; id: string }

@@ -17,6 +17,7 @@ Two numbers:
 import json
 import os
 import re
+import threading
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -114,7 +115,7 @@ def read_json(file: Path) -> dict:
 def write_json(file: Path, known: dict) -> None:
     try:
         file.parent.mkdir(parents=True, exist_ok=True)
-        temporary = file.with_suffix(f".{os.getpid()}.tmp")
+        temporary = file.with_suffix(f".{os.getpid()}-{threading.get_ident()}.tmp")  # sub-agents write from several threads
         temporary.write_text(json.dumps(known, indent=2) + "\n", encoding="utf-8")
         os.replace(temporary, file)
     except OSError:

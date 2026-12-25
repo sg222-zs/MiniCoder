@@ -22,8 +22,10 @@ also shows that the address and the key are right.
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import os
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -42,6 +44,18 @@ TEXTS = ("name", "supplier", "base_url", "remark", "model", "endpoint")
 MAX_CONTEXT = 10_000_000  # tokens, more is a slip of the finger
 MAX_MODELS = 1000
 KEY_NAMES = API_KEYS
+
+
+_lock = threading.Lock()
+
+
+def _alone(change):
+    """One change at a time, from reading the file to writing it: the menu of models asks several services at once."""
+    @functools.wraps(change)
+    def locked(*args, **more):
+        with _lock:
+            return change(*args, **more)
+    return locked
 
 
 class ProviderError(ValueError):
@@ -91,6 +105,7 @@ def choose(store: dict, wanted: str | None = None) -> dict | None:
     return found.get(wanted) or found.get(store["active"]) or next(iter(found.values()), None)
 
 
+@_alone
 def save(provider: dict, key: str | None, keys: dict[str, str]) -> dict:
     """Add one or change one. Returns it. `keys` are those known so far; the
     caller puts the new one, or the absence of one, where it belongs."""
@@ -119,6 +134,7 @@ def save(provider: dict, key: str | None, keys: dict[str, str]) -> dict:
     return made
 
 
+@_alone
 def remove(provider_id: str) -> None:
     store = read()
     store["providers"] = [p for p in store["providers"] if p["id"] != provider_id]
@@ -127,12 +143,14 @@ def remove(provider_id: str) -> None:
     write(store)
 
 
+@_alone
 def hide_environment(hidden: bool) -> None:
     store = read()
     active = None if hidden and store["active"] == ENVIRONMENT else store["active"]
     write({**store, "active": active, "hidden": hidden})
 
 
+@_alone
 def activate(provider_id: str) -> None:
     store = read()
     if provider_id != ENVIRONMENT and provider_id not in {p["id"] for p in store["providers"]}:
@@ -140,6 +158,7 @@ def activate(provider_id: str) -> None:
     write({**store, "active": provider_id})
 
 
+@_alone
 def set_models(provider_id: str, endpoint: str, models: list[str]) -> None:
     store = read()
     for p in store["providers"]:

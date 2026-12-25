@@ -112,8 +112,8 @@ class Config:
     skills: bool = True
     disabled_skills: tuple = ()
     defer_tools: bool = True  # MCP tools and the browser's are loaded on demand, see tools/tool_search.py  # names the user has turned off on the settings page (U6e)
-    # F: bash accepts run_in_background; results arrive as notices
-    background: bool = False
+    # F: commands can go on beside the conversation, see background.py. Off: they are killed at their timeout
+    background: bool = True
     # I: save the conversation after every turn, always under the same session ID
     autosave: bool = False
     # I: AGENTS.md from the git root down to cwd, in the system prompt
@@ -181,7 +181,7 @@ class Config:
             skills=(os.getenv("MINICODER_SKILLS") or "1").strip() != "0",
             defer_tools=(os.getenv("MINICODER_DEFER_TOOLS") or "1").strip() != "0",
             disabled_skills=tuple(n.strip() for n in (os.getenv("MINICODER_DISABLED_SKILLS") or "").split(",") if n.strip()),
-            background=_flag("MINICODER_BACKGROUND"),
+            background=(os.getenv("MINICODER_BACKGROUND") or "1").strip() != "0",
             autosave=_flag("MINICODER_AUTOSAVE"),
             project_doc=_flag("MINICODER_PROJECT_DOC"),
             web=_flag("MINICODER_WEB") if "MINICODER_WEB" in os.environ else _flag("MINICODER_BROWSER"),

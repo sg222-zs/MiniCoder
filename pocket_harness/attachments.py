@@ -40,9 +40,9 @@ from .notes import quote
 UPLOADS = Path.home() / ".minicoder" / "uploads"
 MAX_IMAGE = 5_000_000  # bytes. Every picture is sent again with every request, and uploads are slow
 MAX_IMAGES_SENT = 5_000_000  # all pictures of one request together
-# and how many. A relay of DeepSeek takes out all but the latest 8 without a word (2026-12-24): what the model believes to have seen
-# is gone then, and with every new picture the cache ends at the one that has just gone
-MAX_PICTURES, KEPT_PICTURES = 8, 4
+# and how many, if nobody has asked the service, see vision.py. A relay of DeepSeek takes out all but the latest 8 without a word (2026-12-24):
+# what the model believes to have seen is gone then, and with every new picture the cache ends at the one that has just gone
+MAX_PICTURES = 8
 KEPT_WINDOWS = 2  # of a window (tools/computer.py) only the last ones say how it is now: so the old ones go less often, and the cache holds longer
 MAX_DOCUMENT = 50_000_000
 MAX_COUNT = 10  # per message
@@ -322,22 +322,24 @@ def stamp(messages: list[dict]) -> None:
         m["at"] = now
 
 
-_LOCAL = frozenset({"added", "user_quotes", "source_id", "task_scope", "pins", "pin_change", "at"})
+# spent: what a step of the model has taken; ms, review: how long a call ran, and what the review said. For the export
+_LOCAL = frozenset({"added", "user_quotes", "source_id", "task_scope", "pins", "pin_change", "at", "spent", "ms", "review"})
 
 
-def to_api(messages: list[dict], blind: bool = False, refused: dict[str, str] | None = None, apart: bool = False) -> tuple[list[dict], set[str]]:
+def to_api(messages: list[dict], blind: bool = False, refused: dict[str, str] | None = None, apart: bool = False,
+           most: int = MAX_PICTURES) -> tuple[list[dict], set[str]]:
     """The messages as the API wants them, and the paths of the pictures in them.
     Documents stand in front of what the user wrote about them.
 
     A picture that cannot go along is replaced by the reason, so that the model
     says so instead of guessing: the model is `blind`, the service `refused` this
     one ({path: why}, or noted in the attachment), or they have used up the room.
-    apart: pictures of tool results follow in a message of the user, see vision.py."""
+    apart: pictures of tool results follow in a message of the user, most: so many at once, see vision.py."""
     if not any(m.get("attachments") for m in messages):  # nearly always
         marked = any(not _LOCAL.isdisjoint(m) for m in messages)
         return ([_unmarked(m) for m in messages] if marked else messages), set()
     refused, sent, out = refused or {}, set(), []
-    crowded, later = set() if blind else _no_room(messages, refused), []
+    crowded, later = set() if blind else _no_room(messages, refused, most), []
     for n, message in enumerate(messages):
         parts, missing = [], []
         if later and message["role"] != "tool":  # nothing may come between the results of one reply
@@ -350,7 +352,8 @@ def to_api(messages: list[dict], blind: bool = False, refused: dict[str, str] | 
             elif problem := a.get("refused") or refused.get(path):
                 why = f"the model service did not accept it: {problem}"
             elif (n, k) in crowded:
-                why = f"left out to save space; read_file shows it again: {path}"
+                why = (f"left out, since there is room for {most} pictures and {MAX_IMAGES_SENT // 1_000_000} MB at once. If you still need it, open it again with "
+                       f"read_file, at most {max(1, most // 2)} at a time, and write down what each shows before you open more: {path}")
             else:
                 try:
                     data = Path(path).read_bytes()
@@ -378,7 +381,7 @@ def _apart(pictures: list[dict]) -> dict:
     return {"role": "user", "content": [{"type": "text", "text": "[The pictures of the tool results above, in their order. This is not a message from the user]"}, *pictures]}
 
 
-def _no_room(messages: list[dict], refused: dict[str, str]) -> set[tuple[int, int]]:
+def _no_room(messages: list[dict], refused: dict[str, str], most: int = MAX_PICTURES) -> set[tuple[int, int]]:
     """Which pictures are left out, as (message, picture in it), because all of them would be too much.
 
     When they are, the older ones go until half of the room is free. One out for each new one would
@@ -393,9 +396,9 @@ def _no_room(messages: list[dict], refused: dict[str, str]) -> set[tuple[int, in
                 kept.append((n, k, os.path.getsize(a["path"])))
                 used += kept[-1][2]
         of_tools = [picture for picture in kept if messages[picture[0]].get("role") == "tool"]
-        if len(kept) > MAX_PICTURES and of_tools and of_tools[0][0] < n:  # those of the user stay, and those just added
+        if len(kept) > most and of_tools and of_tools[0][0] < n:  # those of the user stay, and those just added
             windows = all(images(messages[p[0]])[p[1]].get("name") == "window.png" for p in of_tools)
-            for picture in [p for p in of_tools if p[0] < n][:len(kept) - (KEPT_WINDOWS if windows else KEPT_PICTURES)]:
+            for picture in [p for p in of_tools if p[0] < n][:len(kept) - (KEPT_WINDOWS if windows else most // 2)]:
                 kept.remove(picture)
                 out.add(picture[:2])
                 used -= picture[2]

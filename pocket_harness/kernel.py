@@ -40,7 +40,7 @@ class Hooks:
 
 @dataclass
 class Turn:
-    remaining: int
+    remaining: float  # model calls that are left, math.inf without a limit
     hooks: Hooks
     pending: LLMResponse | None = field(default=None, init=False)
     answer: str | None = field(default=None, init=False)

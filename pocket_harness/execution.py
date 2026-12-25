@@ -13,13 +13,13 @@ Each call goes through three phases, as in Pi:
 import concurrent.futures
 import re
 
-from .attachments import ToolResult, tool_message
+from .attachments import ToolResult
 from .events import tool_status
 from .permissions import Permission
 from .tools.agent import AgentTool
 
-# Todos, browser actions, and user-facing question tools each interact with shared state/UI.
-PARALLEL_SAFE = frozenset(n for n in Permission.CHANGES_NOTHING if n not in {"todo_write", "ask_user", "suggest_next"} and not n.startswith("browser_"))
+# Todos, browser actions, and user-facing question tools each interact with shared state/UI. What waits, waits for what came before it.
+PARALLEL_SAFE = frozenset(n for n in Permission.CHANGES_NOTHING if n not in {"todo_write", "ask_user", "suggest_next", "wait", "stop_task"} and not n.startswith("browser_"))
 
 
 def may_overlap(tc) -> bool:
@@ -88,7 +88,7 @@ def execute_batch(agent, tool_calls, pending, results, record) -> None:
     def commit():
         nonlocal committed
         while committed < len(results) and results[committed] is not None:
-            agent.messages.append(tool_message(tool_calls[committed].id, results[committed]))
+            agent.answer(tool_calls[committed].id, results[committed])
             committed += 1
 
     try:
@@ -114,7 +114,7 @@ def execute_batch(agent, tool_calls, pending, results, record) -> None:
     except (KeyboardInterrupt, Exception):
         for tc, result in zip(tool_calls[committed:], results[committed:]):
             if result is not None:
-                agent.messages.append(tool_message(tc.id, result))
+                agent.answer(tc.id, result)
         raise
 
 

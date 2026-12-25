@@ -3,8 +3,7 @@
 For multi-step work the agent writes the whole checklist at once, then
 rewrites it as tasks move from pending to in_progress to done.  The list
 lives in process memory for the session. The model has it in its own calls,
-and when the model has not touched it for a while, Agent shows it again
-(see agent._remind_of_tasks).
+and gets it again when a summary has taken their place (see agent._keep_tasks).
 
 Sub-agents receive shallow copies of the parent's tools minus `agent`, with
 their own empty checklist. Parent and worker lists therefore stay independent

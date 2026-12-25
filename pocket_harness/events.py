@@ -5,7 +5,7 @@ an eval script or a test needs more: which call finished and how, what is
 waiting for approval, how many tokens so far. Agent(on_event=...) reports all of
 that as plain dicts (see docs/mini桌面版方案.md section 4):
 
-    turn_started     turn_id, text, and attachments (id, name, kind) if there were any, message_id: see serve.py
+    turn_started     turn_id, text, at (seconds since 1970), and attachments (id, name, kind) if there were any, message_id: see serve.py
     attachments_read attachments, with `read`: all, part or failed. The documents
                      that the model was given before its first reply
     message_added    id, text, attachments: a message that the user sent while the turn ran has joined it
@@ -20,12 +20,17 @@ that as plain dicts (see docs/mini桌面版方案.md section 4):
     images_hidden    model, reason: the model gets a text instead of pictures
     page_checked     url, errors: the page in the browser was loaded again after changes. errors: new ones, or ""
     tasks_changed    tasks: the commands in the background, see BackgroundManager.describe()
+    tasks_said       lines: id -> the last line that a running command has written. Only for the moment, like call_delta
+    tasks_ended      tasks (id, command, status): commands in the background have ended, and the model gets their results now
+    waiting          tasks (id, command), text, file, until, rest: no request is made until this has happened, see tools/wait.py
+                     and rest.py. waiting_over: it goes on
+    goal_changed     goal: condition, status, checks, reason. Or None, see goal.py
     compact_started  the conversation gets too long, or the user wants it shorter, see context.py
     compact_finished status (done, nothing, failed, interrupted), error or None, before and after in tokens,
                      summary: earlier messages are a summary now. Otherwise only old results were cleared
     turn_finished    turn_id, status (done, max_rounds, cut_off, circling, interrupted, error), duration_ms, at (seconds since 1970), usage, and error if there was one.
                      undo: the files it has changed can be taken back; `commands`: also those that commands
-                     have changed, or `problem`, why not
+                     have changed, or `problem`, why not. spent: what the turn has taken, see tally.py
 
 serve.py adds its own (ready, approval_requested, ...) to the same stream.
 
@@ -88,7 +93,7 @@ class EventStream:
         self._turns += 1
         self._turn_id = f"turn_{self._turns}"
         self._began = time.monotonic()
-        self.emit("turn_started", turn_id=self._turn_id, text=text, **fields)
+        self.emit("turn_started", turn_id=self._turn_id, text=text, at=int(time.time()), **fields)
 
     def end_turn(self, status: str, **fields) -> None:
         """Close calls still open, then the turn. Does nothing without an open

@@ -145,7 +145,7 @@ class HarnessTool(Tool):
         found = export.write(target, agent.messages, self._session_id, agent.llm.model, os.getcwd(), tz)
         missing = f" {found['without_time']} older ones have no time: it was not recorded then." if found["without_time"] else ""
         return (f"Written: {target}, {found['bytes']:,} bytes. conversation.md to read, conversation.json with the same as data, files/ with {found['files']} pictures and other files. "
-                f"{found['messages']} messages, {found['thinking']} with thinking, {found['calls']} calls, up to this call; from {found['from']} to {found['to']}.{missing} "
+                f"{found['messages']} messages, {found['thinking']} with thinking, {found['calls']} calls, up to this call, with the time and tokens of each step, the permission mode and the automatic reviews; from {found['from']} to {found['to']}.{missing} "
                 "It is complete, so no need to check it. It has all that was said and read here, also paths and pictures of the screen: say so if it is for others.")
 
     def _install(self, arguments: dict) -> str:
