@@ -1230,7 +1230,11 @@ export class App {
 
   triggerFollowup(session_id: string, action: FollowupAction): void {
     this.dismissFollowup(session_id);
-    if (action.prompt.trim()) void this.#say(session_id, action.prompt);
+    if (/[:：]\s*$/.test(action.prompt)) { // "What is wrong: " is the beginning of what the user wants to say
+      const { text } = this.draft(session_id);
+      this.edit(session_id, { text: `${text ? `${text.trimEnd()}\n\n` : ""}${action.prompt}` });
+      this.focusField();
+    } else if (action.prompt.trim()) void this.#say(session_id, action.prompt);
   }
 
   interrupt(): void {

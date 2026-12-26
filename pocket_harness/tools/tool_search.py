@@ -66,6 +66,10 @@ class ToolSearchTool(Tool):
 
     def __init__(self, agent):
         self._agent = agent
+        if agent.mcp_pending:
+            # not as the last line of the system prompt: there a model took it for news, and thought about it in 65 of 147 steps
+            self.description = (f"{type(self).description} MCP servers with more tools: {', '.join(agent.mcp_pending)}. "
+                                "For those of one, search for its name; that waits until it is connected.")
 
     def execute(self, query: str) -> str:
         agent = self._agent

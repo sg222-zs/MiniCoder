@@ -5,8 +5,8 @@ import { apart } from "../diff.ts";
 import type { Arguments, Change, Decision, Memory, PluginParts, Spent } from "../protocol.ts";
 import { app, NO_FILES, useApp, type Prefs } from "../store.ts";
 import type { AddedMessage, Item, Session, Tool, Turn } from "../state.ts";
-import { act, ago, alwaysLabel, answerStart, brief, changed, describe, duration, edited, failureKind, finder, isQuietTool, onDesktop, said, segments, short, shorten, spent, summary, verb, what, withoutPage, type Counted, type Segment } from "../tools.ts";
-import { AddedFile, Files, Fold, Icon, useCopied } from "./bits.tsx";
+import { act, alwaysLabel, answerStart, brief, changed, describe, duration, edited, failureKind, finder, isQuietTool, onDesktop, percent, said, segments, short, shorten, spent, summary, verb, what, withoutPage, type Counted, type Segment } from "../tools.ts";
+import { AddedFile, Ago, Files, Fold, Icon, useCopied } from "./bits.tsx";
 import { Ansi } from "./Colored.tsx";
 import { Count, Diff } from "./Diff.tsx";
 import { FileLink, Finder, Kind } from "./FileName.tsx";
@@ -15,7 +15,7 @@ import { Markdown } from "./Markdown.tsx";
 import { LetThrough } from "./Pinned.tsx";
 import { Parts } from "./Plugins.tsx";
 import { SWITCHES } from "./Settings.tsx";
-import { StepsList, TurnStepsToggle } from "./StepsCard.tsx";
+import { atRest, StepsList, TurnStepsToggle } from "./StepsCard.tsx";
 
 /** What the lines of one conversation need to know about it */
 interface About { id: string; cwd: string; names: Record<string, string> }
@@ -241,10 +241,10 @@ const TurnView = memo(({ turn, running, compacting, stopping, live, focus, steps
                 <Icon name="chevron" />
               </button>
             )}
-            {turnSteps && <TurnStepsToggle steps={turnSteps} open={stepsOpen} onToggle={() => setStepsOpen((v) => !v)} />}
+            {turnSteps && <TurnStepsToggle steps={turnSteps} over={turn.status === "done"} open={stepsOpen} onToggle={() => setStepsOpen((v) => !v)} />}
           </div>
           {worked && workedOpen && <div className="trace">{opened(worked.before).map((s) => row(s, false))}</div>}
-          {turnSteps && stepsOpen && <div className="turn-steps-panel"><StepsList steps={turnSteps} active={false} /></div>}
+          {turnSteps && stepsOpen && <div className="turn-steps-panel"><StepsList steps={atRest(turnSteps)} active={false} /></div>}
         </div>
       )}
       {list.map((s, i) => row(s, running && i === list.length - 1))}
@@ -395,7 +395,7 @@ function After({ turn, id, cwd, last, known, undo }: { turn: Turn; id: string; c
           {answer && <Copy text={answer} label={t`复制回复`} />}
           <button type="button" className="quiet" aria-label={t`从这里分支`} title={t`从这里分支：新对话带着到这条回复为止的内容`} onClick={() => void app.askBranch(id, turn, "after")}><Icon name="fork" /></button>
           {undo && <button type="button" className="quiet" title={t`把这一轮改过的文件恢复原样，命令改的也算。对话保留`} onClick={() => app.send({ type: "undo_turn", session_id: id, preview: true })}><Icon name="undo" />{t`撤销文件改动`}</button>}
-          {turn.at !== null && <small title={new Date(turn.at).toLocaleString()}>{ago(turn.at)}</small>}
+          {turn.at !== null && <small title={new Date(turn.at).toLocaleString()}><Ago at={turn.at} /></small>}
           {taken && <Taken spent={taken} />}
         </div>
       )}
@@ -421,11 +421,11 @@ function Ran({ checks }: { checks: Check[] }) {
 function Taken({ spent: { steps, calls, model_ms, tools_ms, reviews, blocked, prompt_tokens: read, completion_tokens: written, cached_tokens: cached } }: { spent: Spent }) {
   const more = [
     t`模型 ${steps} 步，用了 ${spent(model_ms)}`, calls > 0 && t`工具调用 ${calls} 次，用了 ${spent(tools_ms)}`,
-    t`输入 ${short(read)} token${cached !== undefined && read > 0 && t`，其中 ${Math.round((cached / read) * 100)}% 命中缓存`}`, t`输出 ${short(written)} token`, t`子任务和审查用的也算在内`,
+    t`输入 ${short(read)} token${cached !== undefined && read > 0 && t`，其中 ${percent(cached, read)}% 命中缓存`}`, t`输出 ${short(written)} token`, t`子任务和审查用的也算在内`,
   ];
   return (
     <small className="taken" title={more.filter(Boolean).join("\n")}>
-      {[steps > 1 && t`${steps} 步`, reviews > 0 && (blocked ? t`审查 ${reviews} 次，拦下 ${blocked} 次` : t`审查 ${reviews} 次`), read + written > 0 && `${short(read + written)} token`, Boolean(cached) && read > 0 && t`缓存命中 ${Math.round((cached! / read) * 100)}%`].filter(Boolean).join(" · ")}
+      {[steps > 1 && t`${steps} 步`, reviews > 0 && (blocked ? t`审查 ${reviews} 次，拦下 ${blocked} 次` : t`审查 ${reviews} 次`), read + written > 0 && `${short(read + written)} token`, Boolean(cached) && read > 0 && t`缓存命中 ${percent(cached!, read)}%`].filter(Boolean).join(" · ")}
     </small>
   );
 }
@@ -456,8 +456,10 @@ function opened(work: Item[]): Segment[] {
 
 /** What is said at the very end is the answer, and so are notes like "interrupted". */
 function worksteps(items: Item[], answer: number): { before: Item[]; rest: Item[] } {
-  // a check in between that led to more work is a part of the work, and so is the end of a command
-  const loud = (i: Item) => i.kind === "note" && i.note !== "page_checked" && i.note !== "tasks_ended" && !(i.note === "goal" && i.status === "active");
+  // a check in between that led to more work is a part of the work, and so is the end of a
+  // command, and what the user has answered. What was chosen for them stays in sight
+  const loud = (i: Item) => i.kind === "note" && i.note !== "page_checked" && i.note !== "tasks_ended" && !(i.note === "goal" && i.status === "active")
+    && !(i.note === "question" && i.status !== "timed_out");
   const work = (i: Item) => i.kind === "tool" || i.kind === "thinking"; // some may stand between two parts of the answer
   return { before: [...items.slice(0, answer).filter((i) => !loud(i)), ...items.slice(answer).filter(work)], rest: [...items.slice(answer).filter((i) => !work(i)), ...items.slice(0, answer).filter(loud)] };
 }

@@ -4,8 +4,7 @@ import { createPortal } from "react-dom";
 import type { Listing, Project, SavedSession } from "../protocol.ts";
 import { headline } from "../diff.ts";
 import { app, NEW, useApp } from "../store.ts";
-import { age } from "../tools.ts";
-import { Dot, Icon, useMenu, type IconName } from "./bits.tsx";
+import { Dot, Icon, useAge, useMenu, type IconName } from "./bits.tsx";
 
 const FEW = 8; // conversations of a project shown until somebody asks for all
 
@@ -190,7 +189,7 @@ function Saved({ session: s, listing, project }: { session: SavedSession; listin
   const from = !s.forked_from ? "" : s.forked_from.gone ? t`\n分自《${s.forked_from.title}》，原对话已删除` : t`\n分自《${s.forked_from.title}》`;
   return (
     <div className="entry" onContextMenu={(e) => { e.preventDefault(); setAt({ x: e.clientX, y: e.clientY }); }}>
-      <Row id={s.id} name={name} listing={listing} title={`${name}${from}\n${s.saved_at}`} time={age(s.saved_at)} branch={s.worktree?.branch} forked={Boolean(s.forked_from)} pinned={s.pinned} disabled={!project.exists} />
+      <Row id={s.id} name={name} listing={listing} title={`${name}${from}\n${s.saved_at}`} time={useAge(s.saved_at)} branch={s.worktree?.branch} forked={Boolean(s.forked_from)} pinned={s.pinned} disabled={!project.exists} />
       <More label={t`《${name}》的更多操作`} items={sessionActions(s, listing)} at={at} onClose={() => setAt(null)} />
     </div>
   );

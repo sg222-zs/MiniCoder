@@ -351,6 +351,9 @@ function apply(s: Session, e: SessionEvent): void {
       s.focus = "";
       s.retry = null;
       s.planned = s.plan && e.status === "done";
+      // a turn that has ended by itself is over, whatever is open in its list: models forget to tick the rest off.
+      // Not so a plan, which waits for the user, and a turn that broke off, which may go on
+      if (e.status === "done" && !s.planned && !isTodoSettled(s.todos)) s.todos = [];
       if (e.usage) s.usage = e.usage;
       if (s.turns.length) Object.assign(s.turns[s.turns.length - 1]!, { status: e.status, undo: Boolean(e.undo), duration_ms: e.duration_ms ?? null, at: e.at ? e.at * 1000 : null, ...(e.spent && { spent: e.spent }) });
       if (e.task?.verification && s.turns.length) s.turns[s.turns.length - 1]!.checked = e.task.verification;
@@ -380,6 +383,7 @@ function apply(s: Session, e: SessionEvent): void {
       s.followup = null;
       s.focus = "";
       s.todos = lastTodos(s.turns.flatMap((t) => t.items));
+      if (item < 0 && s.turns.at(-1)?.status === "done" && !isTodoSettled(s.todos)) s.todos = []; // as at its end
       break;
     }
     case "memory_saved": {

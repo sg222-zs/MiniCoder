@@ -1205,6 +1205,8 @@ export const EN: Record<string, string> = {
   "关闭建议": "Dismiss suggestion",
   "等待超时，已自动选择稳妥项：{0}": "Timed out; auto-selected safe default: {0}",
   "已跳过提问，按稳妥默认继续：{0}": "Question skipped; continuing with safe default: {0}",
+  "模型勾掉了 {0} 项，后来没有再更新这份清单": "The model ticked off {0} and did not write this list again",
+  "清单 {0} 项": "List of {0}",
   "已回答确认：{0}": "Answered: {0}",
   "完成后显示后续建议": "Show follow-up suggestions after a turn",
   "任务完成且有明确下一步时，在输入框上方显示快捷操作卡片（Ctrl+Enter 一键继续）": "When a turn ends with a clear next step, show a quick action card above the composer (Ctrl+Enter to continue)",

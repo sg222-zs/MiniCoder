@@ -127,8 +127,6 @@ class Agent:
             project_doc=project_doc, window=window, searching=getattr(llm, "server_search", None) is not None,
             deferred=bool(self.deferred),
         )
-        if connecting:
-            self._system += "\nRemote MCP servers: use tool_search with a server name to discover tools and wait if needed: " + ", ".join(connecting)
         self.context.overhead = request_overhead(self._system, self._tool_schemas())
         # on_event is a callback(dict) or a ready EventStream. None: no events
         # at all. Sub-agents get none, their report is one tool result
@@ -244,7 +242,7 @@ class Agent:
             self._tool_by_name.update((t.name, t) for t in tools)
             self.deferred = self.deferred.union(t.name for t in tools if defer and not t.always_load)
             self.tools = [*self.tools, *tools]
-            # The frozen prompt already names connecting servers. tool_search can
+            # The description of tool_search names connecting servers from the start. It can
             # now find their tools. Never splice remote text into that prompt.
             self.context.overhead = request_overhead(self._system, self._tool_schemas())
         self.restore_loaded()
@@ -635,6 +633,8 @@ class Agent:
             finish=lambda response: finish(self, response, turn_start)))
         answer = turn.run()
         self.ended = turn.status
+        if turn.status == "done" and self._todo is not None and not self.plan_mode:
+            self._todo.clear()  # models forget to tick off the rest, and later it would come up again as work to do
         return answer
 
     def _add_from_hooks(self, *texts: str) -> None:

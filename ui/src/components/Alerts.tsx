@@ -3,8 +3,7 @@ import { useEffect, useState } from "react";
 import type { Alert, AlertKind } from "../alerts.ts";
 import { t } from "../i18n.ts";
 import { app, useApp } from "../store.ts";
-import { ago } from "../tools.ts";
-import { Icon, useMenu, type IconName } from "./bits.tsx";
+import { Ago, Icon, useMenu, type IconName } from "./bits.tsx";
 
 const ICONS: Record<AlertKind, IconName> = { asks: "hand", done: "done", failed: "failed", stopped: "pause" };
 const STAYS = 8000; // ms. One that asks stays until it is settled
@@ -40,7 +39,7 @@ export function Bell() {
             <div className="list">
               {alerts.map((a) => (
                 <button key={a.key} type="button" role="menuitem" data-read={a.read || undefined} onClick={() => { setOpen(false); app.openAlert(a); }}>
-                  <About alert={a} /><time>{ago(a.at)}</time>
+                  <About alert={a} /><time><Ago at={a.at} /></time>
                 </button>
               ))}
             </div>

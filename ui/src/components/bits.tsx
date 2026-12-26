@@ -1,9 +1,26 @@
 import { t } from "../i18n.ts";
-import { useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from "react";
 import type { Added } from "../files.ts";
 import type { Attachment, Status } from "../protocol.ts";
 import { app } from "../store.ts";
+import { age, ago } from "../tools.ts";
 import { Kind } from "./FileName.tsx";
+
+const clocks = new Set<() => void>(); // one timer for all of them, and none while there are none
+let clock = 0;
+function everyMinute(look: () => void): () => void {
+  if (!clocks.size) clock = window.setInterval(() => clocks.forEach((one) => one()), 20_000);
+  clocks.add(look);
+  return () => { clocks.delete(look); if (!clocks.size) clearInterval(clock); };
+}
+
+/** "2 分钟前", which goes on: it is drawn again when the words change, and only then */
+export function Ago({ at }: { at: number }) {
+  return useSyncExternalStore(everyMinute, () => ago(at));
+}
+
+/** The same in the short form of the sidebar, see age() */
+export const useAge = (saved: string): string => useSyncExternalStore(everyMinute, () => age(saved));
 
 const PATHS = {
   plus: "M8 3v10M3 8h10", search: "M7 12A5 5 0 1 0 7 2a5 5 0 0 0 0 10ZM10.8 10.8 14 14", close: "m4 4 8 8M12 4l-8 8",

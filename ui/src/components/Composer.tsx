@@ -3,7 +3,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "re
 import { pasted } from "../files.ts";
 import type { Choice, Usage } from "../protocol.ts";
 import { app, frontPage, isEmpty, NEW, NOTHING, useApp, useSession } from "../store.ts";
-import { short } from "../tools.ts";
+import { percent, short } from "../tools.ts";
 import type { Session } from "../state.ts";
 import { AddedFile, Icon, useMenu, Zoomable, type IconName } from "./bits.tsx";
 import { ModelMenu, ModeMenu } from "./Choosers.tsx";
@@ -271,7 +271,7 @@ function Spent({ usage, share, onCompact }: { usage: Usage; share: string; onCom
       <dl>
         {/* only tokens: prices differ and change, the service's own page has them.
             A service that does not report its cache gets no line, rather than a guess */}
-        <div><dt>{t`输入`}</dt><dd>{typeof hit === "number" && <small>{t`对话缓存命中 ${Math.round(hit * 100)}%`}</small>}{short(usage.prompt_tokens)}</dd></div>
+        <div><dt>{t`输入`}</dt><dd>{typeof hit === "number" && <small>{t`对话缓存命中 ${percent(hit, 1)}%`}</small>}{short(usage.prompt_tokens)}</dd></div>
         {typeof cached === "number" && <div><dt>{t`其中命中缓存`}</dt><dd>{short(cached)}</dd></div>}
         <div><dt>{t`输出`}</dt><dd>{short(usage.completion_tokens)}</dd></div>
         {extra.map(([name, n]) => <div key={name}><dt>{t`其中${t(PURPOSES[name] ?? name)}`}</dt><dd><small>{t`${n!.calls} 次`}</small>{t`输入 ${short(n!.prompt)} · 输出 ${short(n!.completion)}`}</dd></div>)}

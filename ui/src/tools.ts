@@ -238,6 +238,9 @@ export function age(saved: string, now = Date.now()): string {
   return t`${Math.floor(minutes / 43200)} 月`;
 }
 
+/** Of a hundred, rounded down: 99.6 % of the input from the cache is not all of it */
+export const percent = (part: number, whole: number): number => Math.floor((part / whole) * 100 + 1e-9);
+
 /** "2 天前" */
 export function ago(at: number, now = Date.now()): string {
   const minutes = Math.floor((now - at) / 60_000);

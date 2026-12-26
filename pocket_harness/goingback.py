@@ -74,6 +74,9 @@ def restore_tasks(agent) -> None:
         return
     written = [c for m in agent.messages for c in m.get("tool_calls") or () if c["function"]["name"] == "todo_write"]
     agent._todo.clear()
+    last = next((i for i in range(len(agent.messages) - 1, -1, -1) if not is_notice(agent.messages[i])), None)
+    if last is not None and _answered(agent.messages, last):
+        return  # that turn is over, and its list with it, see Agent._turn
     if written:
         with contextlib.suppress(ValueError, TypeError):
             agent._todo.execute(**json.loads(written[-1]["function"]["arguments"]))

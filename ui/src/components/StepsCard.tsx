@@ -124,9 +124,21 @@ export function StepsCard({ session }: { session: Session }) {
   );
 }
 
-/** Inline toggle badge placed beside "Worked for X >" on finished turns. */
-export function TurnStepsToggle({ steps, open, onToggle }: { steps: Todo[]; open: boolean; onToggle: () => void }) {
+/** The list of a turn that is over: nothing in it goes on any more */
+export const atRest = (steps: Todo[]): Todo[] => steps.map((s) => (s.status === "in_progress" ? { ...s, status: "pending" } : s));
+
+/** Inline toggle badge placed beside "Worked for X >" on finished turns. over: the turn has ended by itself. Then steps
+ * that are not ticked off say only that the model did not write the list again, not that something is missing. */
+export function TurnStepsToggle({ steps, over, open, onToggle }: { steps: Todo[]; over: boolean; open: boolean; onToggle: () => void }) {
   const done = resolved(steps), total = steps.length;
+  if (over && !isTodoSettled(steps) && !steps.some((s) => s.status === "failed")) {
+    return (
+      <button type="button" className="turn-steps-toggle" aria-expanded={open} title={t`模型勾掉了 ${done} 项，后来没有再更新这份清单`} onClick={onToggle}>
+        <Icon name="plan" />
+        <span>{t`清单 ${total} 项`}</span>
+      </button>
+    );
+  }
   return (
     <button
       type="button"
