@@ -241,6 +241,7 @@ class SuggestNextTool(Tool):
     description = (
         "Queue a non-blocking follow-up card shown beneath your final reply when there is one clear, "
         "concrete next step (e.g. start the next planned item, close a test window, run full tests or commit). "
+        "Write the complete final reply first and call this in the same message: the turn ends with it. "
         "Skip this for simple Q&A, incomplete work, or Plan mode."
     )
     parameters: ClassVar[dict] = {
@@ -278,4 +279,4 @@ class SuggestNextTool(Tool):
         if agent is None or agent.is_worker or agent.plan_mode or (agent.run and agent.run.unattended) or not getattr(agent, "suggest_next_enabled", True):
             return "Follow-up card skipped in current mode."
         agent._pending_suggestion = suggestion
-        return "Follow-up card queued for after your reply. Finish your reply concisely without repeating the buttons."
+        return "Follow-up card queued. If your final reply is not written yet, write it now, without repeating the buttons."

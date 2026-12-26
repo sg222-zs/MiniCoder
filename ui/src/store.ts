@@ -382,7 +382,7 @@ export class App {
     if (found.kind === "done" && !prefs.notifyDone) return;
     const one = { ...found, key: Date.now() + Math.random(), session, title: this.title(session), at: Date.now(), read: false };
     this.set({ alerts: withAlert(alerts, one), ...(front && prefs.notifyBanner && { banners: [one.key, ...banners] }) });
-    if (!front && prefs.notifySystem) this.shell?.notify(one.heading, [one.title, one.text].filter(Boolean).join("\n"), session, one.kind === "asks");
+    if (!front && prefs.notifySystem) this.shell?.notify(one.heading, [one.title, one.text].filter(Boolean).join("\n"), session, one.kind === "asks").catch(console.warn); // the bell has it
   }
 
   /** What it asked is answered: nobody has to be told any more. */
@@ -414,8 +414,14 @@ export class App {
   }
 
   /** To see whether the system shows them at all */
-  tryNotification(): void {
-    this.shell?.notify(t`通知正常`, t`对话做完了，或者需要你决定时，会这样告诉你。`, this.state.view === NEW ? "" : this.state.view, false);
+  async tryNotification(): Promise<void> {
+    try {
+      await this.shell?.notify(t`通知正常`, t`对话做完了，或者需要你决定时，会这样告诉你。`, this.state.view === NEW ? "" : this.state.view, false);
+      this.toast(t`已经交给系统。没看到弹出来的话，看看系统是不是开着“请勿打扰”`);
+    } catch (error) {
+      const why = error instanceof Error ? error.message : String(error);
+      this.toast(why === "off" ? t`系统里关掉了所有通知。在系统设置的“通知”里打开` : why === "off-here" ? t`系统里关掉了 Pocket Harness 的通知。在系统设置的“通知”里打开` : t`系统没有收下通知：${why}`);
+    }
   }
 
   #keep(session: Session): void {

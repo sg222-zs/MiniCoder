@@ -28,6 +28,8 @@ Agent 最核心的代码其实非常短。Pocket Harness 把**“控制流状态
 | `cut_off` | `_cut_off` | 处理输出达到 `max_tokens` 被截断的情况（文本自动续写，工具调用丢弃并要求拆分） |
 | `finish` | `gates.py` 的 `finish` | 后台命令没结束就歇着等（`rest.py` 的 `rest`，不请求模型），然后是页面修改自动检查（`page_gate`）、`/goal` 核对（`goal_gate`）或独立验收门禁（`verification.gate`） |
 
+还有一种情况也算回答完了：正文已经写好，同一条消息里只多了一张“后续建议”卡片（`suggest_next`），也许还勾掉了任务列表。这时 `run_tools` 返回 `ANSWERED`，直接走 `finish`，不再请求模型。否则要把整段对话重读一遍，只换来一句“上面已经说完了”。判断在 `gates.py` 的 `answers`。
+
 ### 为什么要这样拆？
 
 把状态机抽成独立的 `Turn` 类之后，**每一轮只请求一次、提交一次**，异常和中断不会把消息历史弄成半残状态（如果工具执行中途抛出中断，`_answer_pending_tool_calls` 会给所有未完成的 `tool_call` 补齐中断结果，保证下次发给 LLM 时协议依然合法）。

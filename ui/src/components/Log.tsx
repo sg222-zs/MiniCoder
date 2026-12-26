@@ -5,7 +5,7 @@ import { apart } from "../diff.ts";
 import type { Arguments, Change, Decision, Memory, PluginParts, Spent } from "../protocol.ts";
 import { app, NO_FILES, useApp, type Prefs } from "../store.ts";
 import type { AddedMessage, Item, Session, Tool, Turn } from "../state.ts";
-import { act, ago, alwaysLabel, changed, describe, duration, edited, failureKind, finder, isQuietTool, onDesktop, segments, short, shorten, spent, summary, verb, what, withoutPage, type Counted, type Segment } from "../tools.ts";
+import { act, ago, alwaysLabel, answerStart, brief, changed, describe, duration, edited, failureKind, finder, isQuietTool, onDesktop, said, segments, short, shorten, spent, summary, verb, what, withoutPage, type Counted, type Segment } from "../tools.ts";
 import { AddedFile, Files, Fold, Icon, useCopied } from "./bits.tsx";
 import { Ansi } from "./Colored.tsx";
 import { Count, Diff } from "./Diff.tsx";
@@ -211,9 +211,9 @@ const TurnView = memo(({ turn, running, compacting, stopping, live, focus, steps
   const [workedOpen, setWorkedOpen] = useState(false);
   const [stepsOpen, setStepsOpen] = useState(false);
   // when a turn is over, its answer matters. How it got there is behind one line
-  const answer = turn.items.findLastIndex((i) => i.kind === "tool" || i.kind === "thinking") + 1; // a note may stand behind it
+  const answer = answerStart(turn.items); // a note may stand behind it
   // what the user said in between stays where it was said, so the work is not folded up then
-  const hasVisibleWork = turn.items.slice(0, answer).some((i) => (i.kind === "tool" && !isQuietTool(i)) || i.kind === "thinking");
+  const hasVisibleWork = turn.items.some((i) => (i.kind === "tool" && !isQuietTool(i)) || i.kind === "thinking");
   const worked = steps === "grouped" && !running && turn.user && hasVisibleWork && !turn.items.some((i) => i.kind === "added")
     ? worksteps(turn.items, answer) : null;
   const turnSteps = !running && turn.steps?.length ? turn.steps : null;
@@ -243,7 +243,7 @@ const TurnView = memo(({ turn, running, compacting, stopping, live, focus, steps
             )}
             {turnSteps && <TurnStepsToggle steps={turnSteps} open={stepsOpen} onToggle={() => setStepsOpen((v) => !v)} />}
           </div>
-          {worked && workedOpen && <div className="trace">{segments(worked.before).map((s) => row(s, false))}</div>}
+          {worked && workedOpen && <div className="trace">{opened(worked.before).map((s) => row(s, false))}</div>}
           {turnSteps && stepsOpen && <div className="turn-steps-panel"><StepsList steps={turnSteps} active={false} /></div>}
         </div>
       )}
@@ -381,7 +381,7 @@ function Copy({ text, label }: { text: string; label: string }) {
 function After({ turn, id, cwd, last, known, undo }: { turn: Turn; id: string; cwd: string; last: boolean; known?: Change[]; undo: boolean }) {
   const files = useMemo(() => changed(turn.items, cwd, known), [turn.items, cwd, known]);
   const ran = useMemo(() => checks(turn.items), [turn.items]), { spent: taken } = turn;
-  const answer = turn.items.slice(turn.items.findLastIndex((i) => i.kind === "tool") + 1).flatMap((i) => (i.kind === "text" ? [i.text] : [])).join("\n\n");
+  const answer = said(turn.items.slice(answerStart(turn.items)));
   return (
     <>
       {turn.checked && <details className="check-record">
@@ -425,7 +425,7 @@ function Taken({ spent: { steps, calls, model_ms, tools_ms, reviews, blocked, pr
   ];
   return (
     <small className="taken" title={more.filter(Boolean).join("\n")}>
-      {[steps > 1 && t`${steps} 步`, reviews > 0 && (blocked ? t`审查 ${reviews} 次，拦下 ${blocked} 次` : t`审查 ${reviews} 次`), read + written > 0 && `${short(read + written)} token`].filter(Boolean).join(" · ")}
+      {[steps > 1 && t`${steps} 步`, reviews > 0 && (blocked ? t`审查 ${reviews} 次，拦下 ${blocked} 次` : t`审查 ${reviews} 次`), read + written > 0 && `${short(read + written)} token`, Boolean(cached) && read > 0 && t`缓存命中 ${Math.round((cached! / read) * 100)}%`].filter(Boolean).join(" · ")}
     </small>
   );
 }
@@ -448,11 +448,18 @@ function Changed({ files, cwd, scope }: { files: Counted[]; cwd: string; scope: 
   );
 }
 
+/** If all of the work is one line of steps, they are shown at once: it would take a second click to see anything. */
+function opened(work: Item[]): Segment[] {
+  const found = segments(work), [only] = found;
+  return found.length === 1 && only!.type === "steps" ? only!.items.map((item) => ({ type: "item", item }) as const) : found;
+}
+
 /** What is said at the very end is the answer, and so are notes like "interrupted". */
 function worksteps(items: Item[], answer: number): { before: Item[]; rest: Item[] } {
   // a check in between that led to more work is a part of the work, and so is the end of a command
   const loud = (i: Item) => i.kind === "note" && i.note !== "page_checked" && i.note !== "tasks_ended" && !(i.note === "goal" && i.status === "active");
-  return { before: items.slice(0, answer).filter((i) => !loud(i)), rest: [...items.slice(answer), ...items.slice(0, answer).filter(loud)] };
+  const work = (i: Item) => i.kind === "tool" || i.kind === "thinking"; // some may stand between two parts of the answer
+  return { before: [...items.slice(0, answer).filter((i) => !loud(i)), ...items.slice(answer).filter(work)], rest: [...items.slice(answer).filter((i) => !work(i)), ...items.slice(0, answer).filter(loud)] };
 }
 
 function StepsLine({ tools, busy, focus, id, cwd, names }: { tools: Tool[]; busy: boolean; focus?: string } & About) {
@@ -460,7 +467,7 @@ function StepsLine({ tools, busy, focus, id, cwd, names }: { tools: Tool[]; busy
   return (
     <>
       <span className={busy ? "words now" : "words"}>{busy && focus ? focus : summary(tools)}</span>
-      {now && <span className="what">{verb(now.name)} {what(now.arguments, cwd, names)}</span>}
+      {now && <span className="what">{verb(now.name)} {brief(now.arguments, cwd, names)}</span>}
       {busy && <JobLink tool={now ?? tools.at(-1)!} id={id} />}
       {now?.review?.decision === "running" && <ReviewMark review={now.review} />}
     </>
@@ -570,7 +577,7 @@ export function ToolView({ tool, id, cwd, names }: { tool: Tool } & About) {
           <span className="mark" data-status={status} data-error-kind={failKind ?? undefined} title={label}>{mark}</span>
           <span className="name" title={name}>{verb(name)}</span>
           {path ? <span className="what named"><FileLink path={path}>{shorten(path, cwd)}</FileLink>{name === "read_file" && (from > 1 || to) && <small>#L{from}{to && `-${to}`}</small>}{counts && <Count add={counts.add} del={counts.del} />}</span>
-            : <span className="what">{name === "todo_write" ? "" : what(tool.arguments, cwd, names).replace(/\s+/g, " ")}</span>}
+            : <span className="what">{name === "todo_write" ? "" : brief(tool.arguments, cwd, names)}</span>}
           {tool.review && <ReviewMark review={tool.review} />}
           {(failKind === "sandbox" || failKind === "permission" || failKind === "workspace_busy") && <span className="fail-tag" data-kind={failKind}>{label}</span>}
           <JobLink tool={tool} id={id} />

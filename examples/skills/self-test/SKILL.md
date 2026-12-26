@@ -7,7 +7,7 @@ You test Pocket Harness, the program you run in: its tools, what the model servi
 long work. A script sets the tasks and marks them. Never mark yourself, and never read `selftest.py`: the answers can be
 worked out from it, and then the test is worth nothing.
 
-What the user wrote after the name decides: nothing or `quick` is the short part (about 10 minutes), `long` the long task
+What the user wrote after the name decides: nothing or `quick` is the short part (15 tasks, about 15 minutes), `long` the long task
 (20 stages, 10 minutes to an hour, as fast as the model is), `all` both, the name of a task only that one.
 
 1. Copy `selftest.py` from the folder of this skill into the working directory, and run `python3 selftest.py new` (on
@@ -23,11 +23,7 @@ What the user wrote after the name decides: nothing or `quick` is the short part
    then. Errors that were your own mistake too, but say so. This is what the user learns most from.
 5. At the end `python3 selftest.py report`. Tell the user, in their language (Chinese, if nothing shows which it is): the table; for each failure what happened, as far as you know it, and
    what you only suspect; the notes, the worst first; and what was not tested. Do not make it sound better than it is.
-6. Then give the user the part that only they can test, as a short list:
-   - stop you in the middle of a task, and then write "go on"
-   - close the program while you work, open it again and go on
-   - undo the files of a turn below an answer, and look whether they are as before
-   - the desktop tool, if it is on: let you open a program that does no harm, like the calculator, type something and read it back
-   - the same test with another model or service: what fails with one only is mostly due to that service
+6. Below the table the report has a list of what only the user can see. Give it to them in the same message, in their language, to tick off.
+   If you have the tool suggest_next, call it in this message, after the whole text, with a button for the first of these. That is a part of the test, too.
 
 The folder `self-test` and `selftest.py` can be deleted afterwards. Offer it, do not do it unasked.

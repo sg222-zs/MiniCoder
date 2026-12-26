@@ -10,6 +10,7 @@ from . import checkpoints, constraints
 from .attachments import tool_message, typed_text
 from .background import is_notice
 from .events import STOPPED
+from .gates import answers
 from .goal import GOAL
 from .notes import note, quote
 
@@ -84,7 +85,7 @@ def recover(agent, reason: str) -> list[str] | None:
     a note of what happened. Returns the calls that did not finish, or None if there is nothing to go on
     with: the turn had ended but for its last lines."""
     last = next((i for i in range(len(agent.messages) - 1, -1, -1) if not is_notice(agent.messages[i])), None)
-    stopped = last is None or (agent.messages[last]["role"] == "assistant" and not agent.messages[last].get("tool_calls"))
+    stopped = last is None or _answered(agent.messages, last)
     if last is None or (stopped and (agent.goal is None or not agent.goal.active)):
         return None
     calls: list[str] = []
@@ -105,6 +106,14 @@ def recover(agent, reason: str) -> list[str] | None:
     agent.resumed = text + ("\nCommands in the background have stopped, and so have servers they started. If you go on with "
                            "the work, first look at the files it touched, then continue with the step that was not finished.")
     return calls
+
+
+def _answered(messages: list[dict], last: int) -> bool:
+    """Is what stands there the end of a reply, and not of a step?"""
+    if messages[last]["role"] == "tool":
+        asked = next((i for i in range(last, -1, -1) if messages[i].get("tool_calls")), None)
+        return asked is not None and answers(messages[asked]) and last - asked == len(messages[asked]["tool_calls"])
+    return messages[last]["role"] == "assistant" and not messages[last].get("tool_calls")
 
 
 def _described(call: dict) -> str:

@@ -115,6 +115,12 @@ function BlockView({ block }: { block: Block }): ReactNode {
   }
 }
 
+/** How a cell may break. A few words stay on one line, or a narrow column takes "~390 题" apart. Only what is too long for any column, like a path, breaks within a word. */
+function breaks(text: string): string {
+  const width = (s: string) => [...s].reduce((n, c) => n + (c > "\u2e7f" ? 2 : 1), 0);
+  return width(text) <= 16 ? "tight" : text.split(/[\s\u2e80-\uffff]+/).some((word) => word.length > 24) ? "" : "words";
+}
+
 const NUMERIC = /^[\s$¥€£+-]*\d[\d,._]*(?:\s*%|\s*[kKmMgGtT][bB]?)?$/;
 
 function TableView({ head, rows, align }: Omit<Extract<Block, { type: "table" }>, "type">) {
@@ -131,8 +137,8 @@ function TableView({ head, rows, align }: Omit<Extract<Block, { type: "table" }>
           {rows.map((row, i) => (
             <tr key={i}>
               {row.map((cell, j) => {
-                const num = NUMERIC.test(plain(cell).trim());
-                const cls = [align[j], num && "num"].filter(Boolean).join(" ") || undefined;
+                const text = plain(cell).trim();
+                const cls = [align[j], NUMERIC.test(text) && "num", breaks(text)].filter(Boolean).join(" ") || undefined;
                 return <td key={j} className={cls}>{inlines(cell)}</td>;
               })}
             </tr>

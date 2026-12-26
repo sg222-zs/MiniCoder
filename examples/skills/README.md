@@ -22,13 +22,21 @@ cp -r examples/skills/debug ~/.minicoder/skills/
 出题和判分都由脚本 `selftest.py` 完成，模型不能给自己打分；用什么模型、什么系统跑都一样，结果可以互相比较。
 
 ```bash
-cp -r examples/skills/self-test ~/.minicoder/skills/
+# Linux
+mkdir -p ~/.minicoder/skills && cp -r examples/skills/self-test ~/.minicoder/skills/
+```
+
+```powershell
+# Windows，在项目文件夹里运行。旧的会被覆盖
+New-Item -ItemType Directory -Force "$HOME\.minicoder\skills" | Out-Null; Copy-Item -Recurse -Force examples\skills\self-test "$HOME\.minicoder\skills\"
 ```
 
 然后在对话里发一句：
 
-- `/self-test`：10 道短题（改代码、长输出、大文件、中文文件、后台命令、网页、看图、上网），约 5～10 分钟
+- `/self-test`：15 道短题（改代码、长输出、大文件、中文文件、后台命令、超时转后台、内联脚本、删文件夹、Word 文档、子 agent、网页、看图、上网），约 15 分钟
 - `/self-test long`：一个程序分 20 关写完，过一关才给下一关，前面的功能每关都重测；开头给的 4 条规则和一个词，最后才检查还记不记得
 - `/self-test all`：两个都跑
+
+最后它会列出只有你能看的部分：通知弹不弹、回答是不是完整可见、关掉程序再接着做。
 
 它只在你自己发命令时启动，平时不占 token。报告在 `self-test/` 里。

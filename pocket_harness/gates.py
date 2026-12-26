@@ -18,10 +18,19 @@ MAX_PAGE_CHECKS = 3  # of one turn
 PAGE_CHECK_PREFIX = "[page check]"
 
 
+def answers(message: dict) -> bool:
+    """Is the reply of the turn in this message although it has calls? Beside the text there is only the card with what could
+    come next, and perhaps the list of tasks ticked off. To ask the model again would read the whole conversation once more,
+    for a sentence that says that everything has been said."""
+    names = {c["function"]["name"] for c in message.get("tool_calls") or ()}
+    return "suggest_next" in names and names <= {"suggest_next", "todo_write"} and bool((message.get("content") or "").strip())
+
+
 def finish(agent, response, turn_start) -> str | None:
-    """The model has answered without a call. None: the turn is over. "retry" or "background": it goes on."""
-    final = response.message
-    agent.messages.append(final)
+    """The model has answered. None: the turn is over. "retry" or "background": it goes on."""
+    if not response.tool_calls:  # else it is there already, with the results, see answers()
+        agent.messages.append(response.message)
+    final = agent.messages[-1]
     if rest(agent, final):
         return "background"
     verification = agent.run.verification if agent.run else None
@@ -44,6 +53,7 @@ def finish(agent, response, turn_start) -> str | None:
             verdict = goal_gate(agent) or stop_gate(agent)
     if verdict is not None:
         agent.messages.append(note("check", verdict))
+        agent._pending_suggestion = None  # it was about what is not done yet
         return "retry"
     agent._extract_memories(turn_start)
     return None

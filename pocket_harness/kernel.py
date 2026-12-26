@@ -2,7 +2,7 @@
 
     prepare ──> stream ──┬─ cut off ──> cut_off ──────────────┐
        ^                 ├─ tool calls ──> run_tools ─────────┤ (True: going in circles, stop)
-       │                 └─ text ──> finish ── None: answer ──┼──> done
+       │                 └─ text ──> finish ── None: answer ──┼──> done   (also ANSWERED: a text with a card beside it)
        │                                  └─ "retry" ─────────┤
        └──────────────────────────────────────────────────────┘
 
@@ -27,13 +27,14 @@ from dataclasses import dataclass, field
 from .llm import LLMResponse
 
 MAX_CUTS = 3
+ANSWERED = "answered"  # from run_tools: the reply was written beside the calls, and they need no other
 
 
 @dataclass
 class Hooks:
     prepare: Callable[[], None]
     stream: Callable[[], LLMResponse]
-    run_tools: Callable[[LLMResponse], bool]  # True when going in circles
+    run_tools: Callable[[LLMResponse], bool | str]  # True when going in circles, or ANSWERED
     cut_off: Callable[[LLMResponse], None]
     finish: Callable[[LLMResponse], str | None]  # None accepts; "retry" starts the text over; other: keep the text
 
@@ -63,17 +64,24 @@ class Turn:
         if response.cut_off:
             self._cut_off(response)
         elif response.tool_calls:
+            why = self.hooks.run_tools(response)
+            if why == ANSWERED:
+                self._finish(response)
+                return
             self._cuts, self._prefix = 0, ""
-            if why := self.hooks.run_tools(response):  # True, or a status of its own
+            if why:  # True, or a status of its own
                 self.status = why if isinstance(why, str) else "circling"
                 self.answer = "(stopped: many steps without anything new)"
         else:
-            self._cuts = 0
-            decision = self.hooks.finish(response)
-            if decision is None:
-                self.answer = self._prefix + response.content
-            elif decision == "retry":
-                self._prefix = ""
+            self._finish(response)
+
+    def _finish(self, response: LLMResponse) -> None:
+        self._cuts = 0
+        decision = self.hooks.finish(response)
+        if decision is None:
+            self.answer = self._prefix + response.content
+        elif decision == "retry":
+            self._prefix = ""
 
     def _cut_off(self, response: LLMResponse) -> None:
         """A text that reached the limit goes on in the next reply; tool calls are dropped."""

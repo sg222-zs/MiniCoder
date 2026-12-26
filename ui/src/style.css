@@ -204,7 +204,7 @@ main { container: stage / inline-size; position: relative; display: flex; flex: 
 .kind[data-color=orange] { color: light-dark(#b4530d, #ec9a5b); }
 .kind[data-color=red] { color: light-dark(#b3261e, #f08a80); }
 .kind::before { content: attr(data-label); }
-.file-link { padding: 1px 6px; border-radius: 5px; background: var(--chip-bg); color: var(--chip-fg); cursor: pointer; overflow-wrap: anywhere; font-family: var(--mono); font-size: .8125rem; transition: filter .12s; }
+.file-link { display: inline-block; max-width: 100%; padding: 0 6px; border-radius: 5px; background: var(--chip-bg); color: var(--chip-fg); cursor: pointer; overflow-wrap: anywhere; font-family: var(--mono); font-size: .8125rem; transition: filter .12s; }
 .file-link .kind { margin: 0 4px 0 0; }
 .named .file-link { display: inline-flex; align-items: baseline; min-width: 0; }
 .named .file-link > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -314,6 +314,8 @@ main { container: stage / inline-size; position: relative; display: flex; flex: 
 .md tr:last-child td { border-bottom: 0; }
 .md tbody tr:hover td { background: color-mix(in oklab, var(--raise) 45%, transparent); }
 .md th, .md td { padding: 8px 16px 8px 8px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+.md td.tight { white-space: nowrap; }
+.md td.words { overflow-wrap: break-word; }
 .md th.center, .md td.center { text-align: center; }
 .md th.right, .md td.right { text-align: right; }
 .md p.raw { white-space: pre-wrap; }

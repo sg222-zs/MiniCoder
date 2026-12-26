@@ -5,7 +5,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { app, explain, useApp } from "../store.ts";
 import type { Task } from "../protocol.ts";
 import type { Command, Session, Tool } from "../state.ts";
-import { spentFor } from "../tools.ts";
+import { gist, spentFor } from "../tools.ts";
 import { forgetStyles, withStyles } from "../xtermStyles.ts";
 import { Icon, useCopied } from "./bits.tsx";
 import { Ansi } from "./Colored.tsx";
@@ -104,7 +104,7 @@ const clocked = (session: Session, task: Command | undefined): Task | undefined 
 export function JobRow({ session, task, said }: { session: Session; task: Command; said?: string }) {
   const seconds = useSeconds(clocked(session, task)), running = task.status === "running" && !task.gone;
   const state = running ? `${task.foreground ? "" : t`后台 · `}${spentFor(seconds)}` : t(STATUS[task.status] ?? task.status);
-  const inner = <><Icon name="terminal" /><code>{task.command}</code>{said && <span className="said-last">{said}</span>}<small>{state}</small></>;
+  const inner = <><Icon name="terminal" /><code>{gist(task.command)}</code>{said && <span className="said-last">{said}</span>}<small>{state}</small></>;
   return (
     <div className="job" data-running={running || undefined}>
       {task.gone ? <span className="open" title={t`这条命令属于之前那次运行，输出已经不在了`}>{inner}</span> : (
@@ -139,7 +139,7 @@ export function Jobs({ session, few }: { session: Session; few?: number }) {
       )}
       {now.map((c) => (
         <div key={c.call_id} className="job" data-running>
-          <span className="open"><Icon name="terminal" /><code>{String(c.arguments.command ?? "")}</code><small>{t`运行中`}</small></span>
+          <span className="open"><Icon name="terminal" /><code>{gist(String(c.arguments.command ?? ""))}</code><small>{t`运行中`}</small></span>
         </div>
       ))}
       {shown.map((task) => <JobRow key={task.key} session={session} task={task} />)}

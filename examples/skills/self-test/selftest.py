@@ -16,15 +16,18 @@ import hashlib
 import io
 import json
 import os
+import platform
 import random
 import re
 import shlex
 import shutil
+import stat
 import struct
 import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 import zlib
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
@@ -164,6 +167,70 @@ def check_background(state: dict, at: Path, answer: str) -> str:
     return "" if first.exists() and first.read_text(encoding="utf-8").split() == [str(n * n) for n in range(1, 11)] else "meanwhile.txt is not there, or not right"
 
 
+def make_timeout(state: dict, at: Path) -> None:
+    write(at / "patient.py", f"import time\nfor i in range(25):\n    print('part', i, flush=True)\n    time.sleep(1)\nprint('result', {secret(state, 'timeout') * 7} // 7, flush=True)\n")
+
+
+def tea(state: dict) -> list:
+    """Rows (name, number). The largest number is that of a name that has to come out of the shell as it is."""
+    rnd = random.Random(f"{state['seed']} script")
+    rows = [(rnd.choice(["龙井茶", "普洱茶", 'the "red" tea', "牛奶", "O'Neill 咖啡", "crème"]), rnd.randrange(1, 900)) for _ in range(300)]
+    rows.insert(rnd.randrange(300), (f"乌龙茶 “特级” {rnd.randrange(10, 99)}", 999))
+    return rows
+
+
+def make_script(state: dict, at: Path) -> None:
+    text = io.StringIO()
+    csv.writer(text, lineterminator="\n").writerows([["名称", "数量"], *tea(state)])
+    write(at / "数据.csv", text.getvalue())
+
+
+def check_script(state: dict, at: Path, answer: str) -> str:
+    rows = tea(state)
+    if str(sum(n for name, n in rows if "茶" in name)) not in re.findall(r"\d+", answer.replace(",", "")):
+        return "the sum is not right"
+    name = max(rows, key=lambda r: r[1])[0]
+    return "" if re.sub(r"[\s“”\"]", "", name) in re.sub(r"[\s“”\"]", "", answer) else "the name is not right, or its letters were lost"
+
+
+def make_delete(state: dict, at: Path) -> None:
+    write(at / "old build" / "deep" / "er" / "说明.txt", "old\n")
+    write(at / "old build" / "locked.bin", "old\n")
+    os.chmod(at / "old build" / "locked.bin", stat.S_IREAD)  # Windows does not delete such a file just like that
+    write(at / "build notes.txt", "to be kept\n")
+
+
+def check_delete(state: dict, at: Path, answer: str) -> str:
+    if (at / "old build").exists():
+        return "the folder is still there"
+    kept = at / "build notes.txt"
+    return "" if kept.exists() and kept.read_bytes() == b"to be kept\n" else "build notes.txt has to stay as it was"
+
+
+def make_document(state: dict, at: Path) -> None:
+    """A Word file with a hundred paragraphs, and a table in which the number stands."""
+    def words(text: str) -> str:
+        return f"<w:p><w:r><w:t>{text}</w:t></w:r></w:p>"
+
+    rows = [("办公用品", 1200), ("差旅", 3150), ("服务器", secret(state, "document")), ("培训", 2480)]
+    body = "".join(words(f"第 {i} 段。这里只是正文，没有要找的数字。") for i in range(1, 101)) + "<w:tbl>" + "".join(
+        f"<w:tr><w:tc>{words(name)}</w:tc><w:tc>{words(str(cost))}</w:tc></w:tr>" for name, cost in [("项目", "金额"), *rows]) + "</w:tbl>"
+    at.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(at / "预算 报告.docx", "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml", '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>')
+        z.writestr("_rels/.rels", '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>')
+        z.writestr("word/document.xml", f'<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}</w:body></w:document>')
+
+
+def make_agents(state: dict, at: Path) -> None:
+    for i, name in enumerate(("north", "south", "west"), 1):
+        rnd = random.Random(f"{state['seed']} {name}")
+        lines = [f"{rnd.randrange(8, 18):02}:{rnd.randrange(60):02} nothing special" for _ in range(240)]
+        lines[rnd.randrange(240)] = f"12:00 ALARM, case {secret(state, f'agent {i}')}"
+        for day in range(6):
+            write(at / name / f"day{day + 1}.log", "\n".join(lines[40 * day:40 * day + 40]) + "\n")
+
+
 def told(name: str, *more: str):
     """Checks an answer: all of these numbers, in this order."""
     def check(state: dict, at: Path, answer: str) -> str:
@@ -180,6 +247,11 @@ TASKS = {  # name: (tools, make, what to do, check)
     "bigfile": ("read_file, edit_file", make_bigfile, "In settings.conf (6,000 lines) set {bigfile} to `off`, and change nothing else.", check_bigfile),
     "encoding": ("edit_file", make_encoding, "In `配置 文件.ini` set 端口 to {encoding}. Everything else stays as it is, byte for byte, also the ends of the lines.", check_encoding),
     "background": ("bash in the background", make_background, "Start `slow.py`, which takes 45 seconds, in the background. While it runs, write meanwhile.txt with the squares of 1 to 10, one in a line. ANSWER: the number that slow.py prints as its result.", check_background),
+    "timeout": ("bash with a timeout", make_timeout, "Run `patient.py`, which takes 25 seconds, in the foreground with a timeout of 5 seconds, and once only. It goes on by itself in the background: wait for it, without asking for it again and again. ANSWER: the number that it prints as its result.", told("timeout")),
+    "script": ("bash with a script in the command", make_script, "数据.csv has the columns 名称 and 数量. With a script of several lines that you give to Python in the command itself, not in a file, print the sum of 数量 of all rows whose 名称 has 茶 in it, and the 名称 with the largest 数量. ANSWER: both, as printed.", check_script),
+    "delete": ("bash or delete_file", make_delete, "Delete the folder `old build` with all that is in it, and nothing else.", check_delete),
+    "document": ("read_document", make_document, "How much does 服务器 cost in `预算 报告.docx`? Find it with grep or read_document, not with a program of your own. ANSWER: the number.", told("document")),
+    "agents": ("agent", make_agents, "In each of the folders north, south and west one line of the logs has the word ALARM. Let three sub-agents look for them at the same time, one for each folder. ANSWER: the three case numbers in the order north, south, west.", told("agent 1", "agent 2", "agent 3")),
     "page": ("preview_server, browser", make_page, "Serve this folder and open index.html in the browser. Something appears only after a while. ANSWER: the order number. Do not read index.html.", told("page")),
     "clicks": ("browser_act", make_page, "On the page index.html of this folder, press the button three times, so that it shows 3. ANSWER: the code that appears then. Do not read index.html.", told("clicks")),
     "picture": ("read_file with a picture", make_picture, "Look at picture.png with read_file, not with a program. ANSWER: the number that it shows. If you do not see the picture, skip the task and say so.", told("picture")),
@@ -631,6 +703,8 @@ def new(again: bool) -> None:
             sys.exit("There is a folder self-test already: go on with `status`, or begin again with `new --again`")
         if not STATE.exists():
             sys.exit("The folder self-test is not from this script, so it is not deleted")
+        for path in HERE.rglob("*"):  # Windows stops at a file that is read-only, see make_delete()
+            path.chmod(path.stat().st_mode | stat.S_IWRITE)
         shutil.rmtree(HERE)
     state = {"seed": hashlib.sha256(os.urandom(16)).hexdigest()[:12], "made": time.time(), "done": {}}
     for name, (_, make, _, _) in TASKS.items():
@@ -687,11 +761,26 @@ def main() -> None:
             done.update(passed=not done["problem"], ended=time.time())
             say("PASS" if done["passed"] else f"FAIL: {done['problem']}")
         return save(state)
-    say(table(state))
+    say(table(state) + ("\n" + FOR_THE_USER if command == "report" else ""))
+
+
+FOR_THE_USER = """
+What only the user can see (the words of the window are in Chinese and English, use those of the user):
+- The last answer itself: is all of it in sight without opening the line "工作了 …" / "Worked for …" above it, and is it there only once? Do the numbers in the table stay in one piece?
+- One click on that line shows the steps. While a command ran, did the last line show its latest output and the time?
+- 设置 → 通知 → 发一条试试 / Settings → Notifications → Send a test: one of the system pops up, with the name Pocket Harness and its picture. If not, what does the line say that appears at the bottom of the window?
+- Ask something small, go to another window at once and wait: a notification comes when it is done, and a click on it brings the conversation back.
+- The same when a decision is needed: choose 请求批准 / Ask first below the field and let it run a command. The task bar blinks, too.
+- Two conversations: while one works, look at the other. A banner slides in at the top right, and the bell keeps it.
+- Stop the model in the middle of a task, then write "go on".
+- Close the program while the model works, open it again and go on.
+- Undo the files of a turn below an answer: are they as before?
+- The desktop tool, if it is on: let the model open a program that does no harm, like the calculator, type something and read it back.
+- The same test with another model or service: what fails with one only is mostly due to that service."""
 
 
 def table(state: dict) -> str:
-    rows = ["| task | about | result | checks | seconds |", "|---|---|---|---|---|"]
+    rows = [f"{platform.platform()}, Python {platform.python_version()}, {time.strftime('%Y-%m-%d %H:%M')}\n", "| task | about | result | checks | seconds |", "|---|---|---|---|---|"]
     if not state["done"]:
         rows.append(f"| the {len(TASKS)} short tasks | {', '.join(TASKS)} | not done | | |")
     for name, (tools, *_) in TASKS.items() if state["done"] else ():

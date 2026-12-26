@@ -126,7 +126,7 @@ export function Settings() {
         {page === "notify" && (
           <>
             <header><div><h2>{t`通知`}</h2><p>{t`你没在看的对话做完了、出错了，或者在等你决定时，告诉你一声。都会记在顶栏的铃铛里`}</p></div>
-              {app.shell && <button type="button" onClick={() => app.tryNotification()}>{t`发一条试试`}</button>}</header>
+              {app.shell && <button type="button" onClick={() => void app.tryNotification()}>{t`发一条试试`}</button>}</header>
             {([["notifySystem", t`系统通知`, t`窗口不在前面时，由系统弹出。需要你决定的，任务栏也会提醒`], ["notifyBanner", t`窗口里的横幅`, t`窗口在前面、但你在看别的对话时，从右上角滑出来`],
               ["notifyDone", t`做完了也通知`, t`关掉后，只在需要你决定、出错或停下来时通知`]] as const).map(([name, label, text]) => (name !== "notifySystem" || app.shell) && (
               <label key={name} className="switch">

@@ -12,7 +12,6 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 keyring = "4"
-notify-rust = "4"
 open = "5"
 portable-pty = "0.9" # the terminal in the panel, also ConPTY on Windows
 serde = { version = "1", features = ["derive"] }
@@ -25,6 +24,10 @@ tauri-plugin-window-state = "2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.19" # must be the one that tauri uses
+notify-rust = "4"
+
+[target.'cfg(windows)'.dependencies]
+tauri-winrt-notification = "0.8" # what notify-rust uses there. By itself it does not lose the click on one that has moved to the list
 
 [profile.release]
 lto = true

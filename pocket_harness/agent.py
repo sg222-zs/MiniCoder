@@ -24,9 +24,9 @@ from .context import ContextManager, request_overhead
 from .effort import LEVELS
 from .events import EventStream, tool_status
 from .execution import may_overlap, run_calls
-from .gates import finish
+from .gates import answers, finish
 from .goal import GOAL, GOAL_ENDS, GoalController
-from .kernel import Hooks, Turn
+from .kernel import ANSWERED, Hooks, Turn
 from .limits import ContextTooLong
 from .llm import LLM, LateThinking, purpose
 from .notes import is_note, note, tell, told
@@ -683,6 +683,8 @@ class Agent:
         over, hint = self.circles.look(response.tool_calls, results, waited)
         if hint:
             self.messages.append(note("circle", hint))
+        if not over and answers(request) and all(tool_status(tc.name, r) == "ok" for tc, r in zip(response.tool_calls, results)):
+            return ANSWERED
         return over
 
     def _announce(self, tc, on_tool) -> None:

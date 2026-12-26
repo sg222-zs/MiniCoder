@@ -31,6 +31,21 @@ export function what(args: Arguments, cwd: string, names: Record<string, string>
   return names[value.split(/[\\/]/).pop()!] ?? shorten(value, cwd);
 }
 
+const FED = /^\s*(?:cd\s+(?:"[^"]*"|'[^']*'|\S+)\s*(?:&&|;)\s*)?(?:\S*[\\/])?(python[\d.]*|py|node)(?:\.exe)?\s+(?:-u\s+)?(?:-\s*)?(?:<<-?\s*(['"]?)(\w+)\2[^\n]*\n([\s\S]*)|-[ce]\s+["']\s*\n([\s\S]*))$/;
+const SAYS_NOTHING = /^\s*(?:$|#!|import\s|from\s+\S+\s+import\b|sys\.stdout\.|(?:const|let|var)\s.*\brequire\(|["']use strict)/;
+
+/** A command where there is room for a few words. Of a script that is fed into python or node, its first line that says
+ * something: by "python - <<'EOF' import re" nobody can tell one from the next */
+export function gist(command: string): string {
+  const [, program, , mark, fed, given] = FED.exec(command) ?? [];
+  const line = (fed ?? given)?.split("\n").find((l) => !SAYS_NOTHING.test(l) && l.trim() !== mark)?.trim().replace(/^(?:#|\/\/)\s*/, "");
+  return line ? `${program} · ${line}` : command.replace(/\s+/g, " ").trim();
+}
+
+/** what(), in a few words */
+export const brief = (args: Arguments, cwd: string, names: Record<string, string>): string =>
+  (typeof args.command === "string" && args.action === undefined ? gist(args.command) : what(args, cwd, names).replace(/\s+/g, " "));
+
 const WAITS = new Set(["task", "text", "file", "seconds", "until"]);
 
 /** What a wait is for, see pocket_harness/tools/wait.py. Nothing: only for a time */
@@ -130,7 +145,28 @@ export function summary(tools: Tool[]): string {
 export type Segment = { type: "item"; item: Item } | { type: "steps"; key: number; items: Item[]; tools: Tool[] };
 
 /** Tools whose updates are shown in dedicated UI cards rather than inline tool rows. */
-export const isQuietTool = (item: Item): boolean => item.kind === "tool" && item.name === "todo_write";
+export const isQuietTool = (item: Item): boolean => item.kind === "tool" && (item.name === "todo_write" || (item.name === "suggest_next" && item.status !== "error"));
+
+/** Where the answer of a turn begins: behind the last call or thought. But the card with what could come next, and the list
+ * of tasks ticked off, are no work: many models write the whole answer, make these calls, and then only say "see above". */
+export function answerStart(items: Item[]): number {
+  const isWork = (i: Item | undefined) => i?.kind === "tool" || i?.kind === "thinking";
+  let start = items.findLastIndex(isWork) + 1;
+  for (let at = start, card = false, list = false; at > 0;) {
+    const item = items[--at]!;
+    if (item.kind === "tool" && item.name === "suggest_next") card = true;
+    else if (item.kind === "tool" && item.name === "todo_write") list = true;
+    else if (item.kind === "text" && (card || (list && item.text.length > said(items.slice(start)).length))) {
+      while (items[at - 1]?.kind === "text") at--;
+      start = at;
+      card = list = false;
+    } else if (item.kind !== "thinking") break;
+  }
+  return start;
+}
+
+/** The words among these */
+export const said = (items: Item[]): string => items.flatMap((i) => (i.kind === "text" && i.text.trim() ? [i.text] : [])).join("\n\n");
 
 /** What the automatic review has blocked in a turn, and what has not been done after that. Each once */
 export function blocked(items: Item[]): Tool[] {

@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { t } from "../i18n.ts";
 import { ENOUGH, SETTLED } from "../smooth.ts";
 import type { Session, Tool } from "../state.ts";
-import { spent, spentFor, verb, waitsFor, what } from "../tools.ts";
+import { brief, spent, spentFor, verb, waitsFor } from "../tools.ts";
 
 const WRITES = new Set(["write_file", "edit_file"]);
 const THINKING_SILENT_S = 8; // seconds without new reasoning tokens before treating the stream as waiting
@@ -70,7 +70,7 @@ function says(session: Session, whole: boolean): Says | null {
     const task = command ? session.tasks.find((x) => x.foreground && x.status === "running" && x.command === command) : undefined;
     const seconds = task?.at ? task.seconds + (now - task.at) / 1000 : elapsed;
     return {
-      label: whole ? `${verb(tool.name)} ${cut(what(tool.arguments, cwd, names))}` : t`正在执行…`,
+      label: whole ? `${verb(tool.name)} ${cut(brief(tool.arguments, cwd, names))}` : t`正在执行…`,
       preview: task && session.said[task.id], note: seconds >= 3 ? spentFor(Math.floor(seconds)) : "",
     };
   }

@@ -13,6 +13,7 @@
 mod host;
 mod job;
 mod keychain;
+mod notify;
 mod pty;
 mod terminal;
 
@@ -192,25 +193,15 @@ fn read_dropped(shell: State<Shell>, id: usize) -> Result<Response, String> {
 }
 
 #[tauri::command(async)]
-fn notify(app: AppHandle, title: String, body: String, session_id: String, urgent: bool) {
+fn notify(app: AppHandle, title: String, body: String, session_id: String, urgent: bool) -> Result<(), String> {
     if let (true, Some(window)) = (urgent, app.get_webview_window("main")) {
         let _ = window.request_user_attention(Some(tauri::UserAttentionType::Critical));
     }
-    let mut note = notify_rust::Notification::new();
-    note.summary(&title).body(&body.replace('&', "&amp;").replace('<', "&lt;")); // may contain markup on Linux
-    #[cfg(target_os = "linux")]
-    note.appname("Pocket Harness").icon("pocket-harness-desktop").action("default", &app.state::<Shell>().say("打开", "Open"));
-    #[cfg(windows)]
-    note.app_id(&app.config().identifier);
-    std::thread::spawn(move || {
-        let Ok(shown) = note.show() else { return };
-        let _ = shown.wait_for_response(|response: &notify_rust::NotificationResponse| {
-            if response.is_default_action() {
-                show(&app);
-                app.state::<Shell>().host.tell_page(json!({ "type": "show_session", "session_id": session_id }));
-            }
-        });
-    });
+    let (open, to) = (app.state::<Shell>().say("打开", "Open"), app.clone());
+    notify::show(&app, &title, &body, &open, move || {
+        show(&to);
+        to.state::<Shell>().host.tell_page(json!({ "type": "show_session", "session_id": session_id }));
+    })
 }
 
 #[tauri::command(async)]
@@ -407,6 +398,11 @@ fn main() {
             set_language
         ])
         .setup(move |app| {
+            #[cfg(windows)]
+            {
+                let app = app.handle().clone();
+                std::thread::spawn(move || notify::register(&app)); // before the first one is due
+            }
             if let Some(image) = image {
                 std::env::set_current_dir(image)?;
             }
